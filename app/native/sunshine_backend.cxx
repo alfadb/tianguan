@@ -1108,6 +1108,193 @@ bool waitServerFree(tg::sunshine::NvHttpClient& client, const SunshineHost& host
   return true;
 }
 
+// 分辨率跟随的续播（/resume）重试：停流后主机要先拆掉旧会话才会处理 /resume，
+// 真机实测约 10.5 s；而 /resume 的超时继承自该 client 的 io_timeout_ms（首连
+// 10000、之后 5000，见 makeClientOptions），正好卡在它上面——一次超时就连锁到
+// cancel + launch（那时主机端口还没释放，RTSP 握手又连败 ~20 s）。所以调用方给
+// 这次 /resume 一个专用长超时（15000 ms）的 client，这里再做有限重试。
+// 预算不能放大：主机其实已结束流时，重试白等的时间会直接加到回退之前。
+// 返回 false 表示被 stop/换代打断，调用方应立即结束本次尝试；预算（budgetMs）
+// 或次数用尽时把最后一次的异常原样抛出，由调用方原有的 cancel + launch 兜底。
+enum ResumeRetryOutcome {
+  ResumeRetryOk = 0,           // /resume 成功
+  ResumeRetryStopped = 1,      // 被 stop 打断
+  ResumeRetryRestarted = 2,    // 被换代打断
+  ResumeRetryKeepPaused = 3,   // 应用在后台（或再次转后台）：保持暂停
+  ResumeRetryFailed = 4        // 前台情况下重试用尽/失败，由调用方回退
+};
+
+bool resumeGenerationExpired(const SunshineHost& host, int generation) {
+  return host.generation != nullptr && host.generation(host.user) != generation;
+}
+
+bool resumeForeground(const SunshineHost& host) {
+  return host.confirmForeground == nullptr || host.confirmForeground(host.user);
+}
+
+// 分辨率跟随/暂停续播的 /resume 重试：停流后主机要先拆掉旧会话才会处理
+// /resume，真机实测约 10.5 s；专用 client 的 io 超时 15000 ms，这里再做有限
+// 重试。每次**实际发包前**核对三件事：stop/换代归属、应用是否仍在前台
+// （后台 -> KeepPaused，绝不发请求）、以及重试预算（睡醒后可能已过 deadline）。
+// 预算不能放大：主机其实已结束流时，重试白等的时间会直接加到回退之前。
+ResumeRetryOutcome resumeWithRetry(const SunshineHost& host, int generation,
+                                   tg::sunshine::NvHttpClient& client,
+                                   const tg::sunshine::LaunchOptions& options,
+                                   tg::sunshine::SessionLaunch* launch,
+                                   int budgetMs, const char* tag,
+                                   const char* progressText,
+                                   std::string* errorText) {
+  const int kMaxAttempts = 8;
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  const std::chrono::steady_clock::time_point deadline =
+      start + std::chrono::milliseconds(budgetMs);
+  for (int attempt = 1;; ++attempt) {
+    if (host.stopRequested(host.user)) return ResumeRetryStopped;
+    if (resumeGenerationExpired(host, generation)) return ResumeRetryRestarted;
+    // 每次实际发包前核对意图：后台时 confirmForeground 会登记
+    // streamPaused=true，调用方据此转回暂停等待。
+    if (!resumeForeground(host)) return ResumeRetryKeepPaused;
+    // 睡醒后重试的截止时间复核：已经到点就绝不再发一次完整请求。
+    if (attempt > 1 && std::chrono::steady_clock::now() >= deadline)
+      return ResumeRetryFailed;
+    try {
+      *launch = client.resume(options);
+      // D3: the HTTP round trip can take the whole 15 s client timeout. A stop,
+      // a manual reconnect or a background transition that arrived meanwhile
+      // owns this attempt: discard the result instead of starting a stream that
+      // no longer belongs to the current state.
+      if (host.stopRequested(host.user)) return ResumeRetryStopped;
+      if (resumeGenerationExpired(host, generation))
+        return ResumeRetryRestarted;
+      if (!resumeForeground(host)) return ResumeRetryKeepPaused;
+      const long long elapsedMs = static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start).count());
+      logWarn(formatText("sunshine: %s via /resume ok (attempt %d, %lld ms)", tag,
+                         attempt, elapsedMs));
+      return ResumeRetryOk;
+    } catch (const tg::sunshine::PinMismatchError&) {
+      throw;  // 指纹不一致由调用边界处理（绝不降级为 cancel + launch）
+    } catch (const std::exception& error) {
+      // 终审第 3 项：请求在飞的时候 stop/换代发生，这次异常不属于本代，
+      // 直接丢弃（调用方按 stop/换代处理），不进入重试或 cancel+launch。
+      if (host.stopRequested(host.user)) return ResumeRetryStopped;
+      if (resumeGenerationExpired(host, generation))
+        return ResumeRetryRestarted;
+      // 首次失败后回后台：不要继续在后台重试。
+      if (!resumeForeground(host)) return ResumeRetryKeepPaused;
+      if (errorText != nullptr) *errorText = error.what();
+      const std::chrono::steady_clock::time_point now =
+          std::chrono::steady_clock::now();
+      const long long elapsedMs = static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
+              .count());
+      const long long leftMs = static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count());
+      logWarn(formatText(
+          "sunshine: %s /resume failed (attempt %d, %lld ms elapsed, %lld ms "
+          "left): %s",
+          tag, attempt, elapsedMs, leftMs > 0 ? leftMs : 0, error.what()));
+      // 重试预算：首次尝试总是允许；之后每次重试必须能容下完整的 500ms
+      // 重试间隔，否则不再发（避免截止前 100ms 失败、睡完又发一次完整请求）。
+      if (now + std::chrono::milliseconds(500) >= deadline ||
+          attempt >= kMaxAttempts)
+        return ResumeRetryFailed;
+      setHostPhase(host, SunshinePhaseReconnecting, progressText, "network", 500);
+      // sleepUnlessStopped() 在「手动换代」时也返回 false（它同时是
+      // forceReconnect 的唤醒点）。不能一律当成停止：换代要丢弃结果、不
+      // cancel、交给调用方进入新 attempt；只有真正 stop 才是 Stopped。
+      if (!host.sleepUnlessStopped(host.user, 500)) {
+        return host.stopRequested(host.user) ? ResumeRetryStopped
+                                             : ResumeRetryRestarted;
+      }
+    }
+  }
+}
+
+enum ResumeStreamOutcome {
+  ResumeStreamOk = 0,          // /resume 成功，*launch 有效
+  ResumeStreamStopped = 1,     // 被 stop 打断：调用方走停止清理（尽力 /cancel）
+  ResumeStreamRestarted = 2,   // 被换代打断：丢弃结果，不 cancel、不领 continuation
+  ResumeStreamKeepPaused = 3,  // 应用在后台：保持暂停，绝不发新请求
+  ResumeStreamFailed = 4       // 前台情况下重试用尽/失败，调用方回退 cancel + launch
+};
+
+// 停流后的续播公共路径（/resume + resumeWithRetry + 专用 15 s client）。
+// 「分辨率跟随」与「应用回前台」两条路径共用它，失败出口仍是调用方的
+// cancel + launch；tag 只影响 W 级日志（"resize" / "paused stream"）。
+// 每个出口在产生调用方可见副作用之前复核 stop / generation / 后台意图：
+// 停止交给调用方的关闭清理，换代只丢弃结果，后台保持暂停。
+ResumeStreamOutcome resumeStoppedStream(
+    const SunshineHost& host, int generation, const SunshineOptions& current,
+    uint16_t savedHttpsPort, const tg::sunshine::LaunchOptions& options,
+    const char* tag, const char* progressText,
+    tg::sunshine::SessionLaunch* launch) {
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  std::string retryError;
+  try {
+    const uint16_t httpsPort =
+        savedHttpsPort != 0
+            ? savedHttpsPort
+            : (current.port > 5 ? static_cast<uint16_t>(current.port - 5) : 0);
+    std::unique_ptr<tg::sunshine::NvHttpClient> resumeClient(
+        new tg::sunshine::NvHttpClient(
+            makeClientOptions(current, httpsPort, 15000)));
+    const ResumeRetryOutcome retry =
+        resumeWithRetry(host, generation, *resumeClient, options, launch, 12000,
+                        tag, progressText, &retryError);
+    if (retry == ResumeRetryKeepPaused) return ResumeStreamKeepPaused;
+    if (retry == ResumeRetryStopped) return ResumeStreamStopped;
+    if (retry == ResumeRetryRestarted) return ResumeStreamRestarted;
+    if (retry == ResumeRetryFailed) {
+      if (host.stopRequested(host.user)) return ResumeStreamStopped;
+      if (resumeGenerationExpired(host, generation))
+        return ResumeStreamRestarted;
+      if (!resumeForeground(host)) return ResumeStreamKeepPaused;
+      const long long failedMs = static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start).count());
+      logWarn(formatText(
+          "sunshine: %s /resume failed after %lld ms (%s); falling back to "
+          "cancel + launch",
+          tag, failedMs,
+          retryError.empty() ? "resume retry budget exhausted"
+                             : retryError.c_str()));
+      return ResumeStreamFailed;
+    }
+    // ResumeRetryOk：再复核一次归属与意图（HTTP 返回后状态可能已变化）。
+    if (host.stopRequested(host.user)) return ResumeStreamStopped;
+    if (resumeGenerationExpired(host, generation))
+      return ResumeStreamRestarted;
+    if (!resumeForeground(host)) return ResumeStreamKeepPaused;
+    const long long resumeMs = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    logWarn(formatText(
+        "sunshine: %s via /resume ok in %lld ms; starting new stream", tag,
+        resumeMs));
+    return ResumeStreamOk;
+  } catch (const tg::sunshine::PinMismatchError&) {
+    throw;
+  } catch (const std::exception& error) {
+    // 异常出口先复核归属与意图，再决定是否记「失败并回退」。
+    if (host.stopRequested(host.user)) return ResumeStreamStopped;
+    if (resumeGenerationExpired(host, generation)) return ResumeStreamRestarted;
+    if (!resumeForeground(host)) return ResumeStreamKeepPaused;
+    const long long failedMs = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    logWarn(formatText(
+        "sunshine: %s /resume failed after %lld ms (%s); falling back to "
+        "cancel + launch",
+        tag, failedMs, error.what()));
+    return ResumeStreamFailed;
+  }
+}
+
 // cancel -> 等空闲 -> 启动。cancel 后若服务端仍指向同一个应用，用 /resume 接管
 // （参数与 /launch 相同），否则 /launch。返回 false 表示被 stop/换代打断；内部
 // launch/resume 的异常原样抛出，调用方只会兜底一次。
@@ -1116,8 +1303,18 @@ bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& h
                        int appId, tg::sunshine::ServerInfo info,
                        tg::sunshine::SessionLaunch* launch, bool* resumed) {
   if (resumed != nullptr) *resumed = false;
+  // 终审第 1 项：应用在后台时绝不 cancel / launch；返回 false 让调用方按
+  // aborted 结束本次尝试（回到循环顶部的后台闸门等待回前台）。
+  if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
+    logWarn("sunshine: application is in the background; not cancelling or launching");
+    return false;
+  }
   cancelServerSession(client);
   if (!waitServerFree(client, host, generation, &info)) return false;
+  if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
+    logWarn("sunshine: application went to the background while waiting; not launching");
+    return false;
+  }
   if (info.current_game == appId) {
     *launch = client.resume(options);
     if (resumed != nullptr) *resumed = true;
@@ -1172,6 +1369,12 @@ PickLaunchOutcome pickAndLaunchApp(
       }
     }
     *resumed = serverBusy(*info) && info->current_game == *cachedAppId;
+    // 终审第 1 项：控制面期间转入后台时不要再 resume/launch（尤其不能
+    // cancel+launch）。返回 aborted 让外层回到后台闸门等待回前台。
+    if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
+      logWarn("sunshine: application is in the background; not launching the app");
+      return PickLaunchAborted;
+    }
     try {
       if (*resumed) {
         // 同一个应用还在跑：/resume 接管续播，参数与 /launch 相同。
@@ -1221,12 +1424,13 @@ PickLaunchOutcome pickAndLaunchApp(
 struct MediaOutcome {
   MediaOutcome()
       : stopped(false), connected(false), restart(false), resize(false),
-        resizeWidth(0), resizeHeight(0), terminationCode(0), pictureMs(0),
-        failedStage(0) {}
+        paused(false), resizeWidth(0), resizeHeight(0), terminationCode(0),
+        pictureMs(0), failedStage(0) {}
   bool stopped;    // 宿主已要求停止
   bool connected;  // LiStartConnection 成功过
   bool restart;    // generation 变化（手动重连），应立即进入下一次尝试
   bool resize;     // 客户端请求按新尺寸重启（窗口调整分辨率）
+  bool paused;     // 应用退到后台：已主动停流，等回前台续播（不发 /cancel）
   int resizeWidth;
   int resizeHeight;
   std::string text;  // 启动失败或终止原因
@@ -1507,6 +1711,21 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
 
   outcome.connected = true;
 
+  // 上一次后台事件可能发生在连接/续播途中（暂停请求在非 connected 相位只记
+  // 意图、不排队）：连上后立刻按暂停处理，绝不让新流在后台跑起来。输入线程
+  // 即使已经建立，也会在下面的 teardown 里退出。
+  // 只做**一次** desk 锁内的 confirmForeground 裁决：它为真→前台，照常继续；
+  // 为假→仍在后台，同时已登记 streamPaused=true（之后的前台事件能排 resume），
+  // 这时才拆流进入暂停等待。不能再先读 appInBackground 再忽略返回值：前台
+  // 可能恰好在两步之间清掉后台位，导致等一个已经错过的前台事件。
+  if (host.confirmForeground != nullptr && !host.confirmForeground(host.user)) {
+    logWarn(
+        "sunshine: stream connected while the application is in the background; "
+        "pausing immediately");
+    setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+    outcome.paused = true;
+  }
+
   // 输入线程：10ms 节拍把共享队列翻译成 Moonlight 输入事件。它只调用宿主的
   // drainInput（取会话 input 锁、换出队列、逐条回调），不碰会话线程的 socket。
   const unsigned appliedRelease = host.prepareInput != nullptr
@@ -1716,40 +1935,69 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
     logWarn("sunshine: cannot create the input thread; input disabled for this stream");
   }
 
-  // 连接期间的等待循环：停止、对端终止、换代（手动重连）或分辨率调整。
-  int resizePollTicks = 0;
-  while (!host.stopRequested(host.user) && !media.terminated.load()) {
+  // 连接期间的等待循环：停止、对端终止、换代（手动重连）、分辨率调整或
+  // 应用退到后台的暂停请求。
+  int pollTicks = 0;
+  while (!outcome.paused && !host.stopRequested(host.user) &&
+         !media.terminated.load()) {
     const int currentGeneration =
         host.generation != nullptr ? host.generation(host.user) : generation;
     if (currentGeneration != generation) {
       outcome.restart = true;
       break;
     }
-    // 每 200ms（20 个 10ms 节拍）取一次客户端主动分辨率请求。take 之后请求槽
-    // 处于 in-flight，处理期间再来的请求只覆盖待发槽（最后一个生效），下一次
-    // 轮询会再处理——与 RDP 的请求槽语义一致。
-    if (host.takeDesktopSizeRequest != nullptr && ++resizePollTicks >= 20) {
-      resizePollTicks = 0;
-      int resizeWidth = 0;
-      int resizeHeight = 0;
-      if (host.takeDesktopSizeRequest(host.user, &resizeWidth, &resizeHeight)) {
-        if (resizeWidth == options.width && resizeHeight == options.height) {
-          // 和当前流尺寸相同：不需要重启，直接 ack。
-          if (host.finishDesktopSizeRequest != nullptr)
-            host.finishDesktopSizeRequest(host.user, generation, resizeWidth,
-                                          resizeHeight, true);
-        } else {
-          // 立即进入 reconnecting（适配层在 take 时已写好 resize 标记）；真正的
-          // 停流/重新 launch 由外层循环完成。
-          logWarn(formatText("sunshine: resize request %dx%d (current %dx%d)",
-                             resizeWidth, resizeHeight, options.width,
-                             options.height));
-          setHostPhase(host, SunshinePhaseReconnecting,
-                       "正在按窗口调整分辨率…", "none", 0);
-          outcome.resize = true;
-          outcome.resizeWidth = resizeWidth;
-          outcome.resizeHeight = resizeHeight;
+    // 每 200ms（20 个 10ms 节拍）取一次客户端请求。
+    if (++pollTicks >= 20) {
+      pollTicks = 0;
+      // 应用整体退到后台：主动停流，但**不发 /cancel**（主机上的应用继续运行），
+      // 会话保持 connected（statusJson 的 streamPaused=true），由外层循环等待
+      // 回前台后的续播请求。停流顺序与外层 resize 分支完全一致。
+      if (host.takePauseRequest != nullptr && host.takePauseRequest(host.user)) {
+        // 仲裁（终审第 2 项）：取到暂停后立刻再读一次真实终止。主机可能刚好
+        // 结束串流并已回调 terminated；此时这次暂停不成立，必须沿真实终止路径
+        // 返回，否则回前台会把主机已结束的应用重新 /resume 起来。
+        // LiStopConnection() 自身不会触发该回调：common-c 在它入口就把
+        // alreadyTerminated 置真（Connection.c:69-71、158-170），本地的主动
+        // 停流不会被当成对端终止。
+        if (media.terminated.load()) {
+          logWarn(formatText(
+              "sunshine: pause request dropped; the stream terminated concurrently "
+              "(code %d)",
+              media.terminationCode.load()));
           break;
+        }
+        logWarn(
+            "sunshine: pause requested; stopping the stream for the background "
+            "application");
+        setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+        outcome.paused = true;
+        break;
+      }
+      // 客户端主动分辨率请求。take 之后请求槽处于 in-flight，处理期间再来的
+      // 请求只覆盖待发槽（最后一个生效），下一次轮询会再处理——与 RDP 的请求槽
+      // 语义一致。
+      if (host.takeDesktopSizeRequest != nullptr) {
+        int resizeWidth = 0;
+        int resizeHeight = 0;
+        if (host.takeDesktopSizeRequest(host.user, &resizeWidth, &resizeHeight)) {
+          if (resizeWidth == options.width && resizeHeight == options.height) {
+            // 和当前流尺寸相同：不需要重启，直接 ack。
+            if (host.finishDesktopSizeRequest != nullptr)
+              host.finishDesktopSizeRequest(host.user, generation, resizeWidth,
+                                            resizeHeight, true);
+          } else {
+            // 立即进入 reconnecting（适配层在 take 时已写好 resize 标记）；真正的
+            // 停流/重新 launch 由外层循环完成。
+            logWarn(formatText("sunshine: resize request %dx%d (current %dx%d)",
+                               resizeWidth, resizeHeight, options.width,
+                               options.height));
+            setHostPhase(host, SunshinePhaseReconnecting,
+                         "正在按窗口调整分辨率…", "none", 0);
+            outcome.resize = true;
+            outcome.resizeWidth = resizeWidth;
+            outcome.resizeHeight = resizeHeight;
+            break;
+          }
         }
       }
     }
@@ -1768,6 +2016,16 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   LiStopConnection();
   media.active.store(false);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  // 终审第 2 项的后备仲裁：如果真实终止回调在「取暂停」之后、停流之前到达，
+  // 这次暂停必须让位给真实终止（terminated 只会由对端终止回调写入；
+  // LiStopConnection 自身不会触发它，见上面的 alreadyTerminated 说明）。
+  if (outcome.paused && media.terminated.load()) {
+    logWarn(formatText(
+        "sunshine: pause superseded by the concurrent stream termination (code %d)",
+        media.terminationCode.load()));
+    outcome.paused = false;
+  }
 
   outcome.stopped = host.stopRequested(host.user);
   {
@@ -1993,18 +2251,229 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   // （beginAttempt 会清 desktopPending/desktopAwaiting，而 in-flight 与处理期间
   // 到达的最新请求必须保留）。
   bool resizeContinuation = false;
+  // 续跑来自哪条路径：只用于下一次迭代的 W 级日志（"resize" / "pause"）。
+  const char* continuationTag = "resize";
   // 分辨率调整续播成功后，下一次迭代直接用它起流（跳过 identity/probe/applist）。
   bool pendingResumeLaunch = false;
+  // 这份 /resume 凭据属于哪一代：消费前必须与当前会话 generation 相等，
+  // 否则（例如等前台期间用户手动重连）必须丢弃并进入新 attempt。
+  int resumeLaunchGeneration = -1;
   tg::sunshine::SessionLaunch resumeLaunch;
   std::string resumeAppVersion;
   std::string resumeGfeVersion;
   int resumeCodecSupport = 0;
+  // 暂停等待状态：串流已按暂停请求停掉，会话保持 connected，等续播/停止/换代。
+  // 这段等待放在循环顶部，resize 失败转暂停等路径也复用它。
+  bool pausedWaiting = false;
+  // 本会话是否已经走到过 /launch（或 /resume 拿到会话）：停止时据此决定是否
+  // 尽力 /cancel；后台闸门在停流前退出时也用它。
+  bool launched = false;
+  // 最近一次串流的 appversion/gfeversion/codec 能力：暂停等待在循环顶部，
+  // 这里留一份副本供 /resume 使用（info 只活在单次迭代里）。
+  std::string lastAppVersion;
+  std::string lastGfeVersion;
+  int lastCodecSupport = 0;
   // 客户端跨迭代保留：续播路径不重建它（后续的 cancel/launch 还要用）。
   std::unique_ptr<tg::sunshine::NvHttpClient> client;
   while (!host.stopRequested(host.user)) {
+    // 终审第 1 项：应用在后台时不发起任何新的控制面/串流尝试（更不允许在
+    // 后台 cancel+launch）。回前台后再继续；已有串流的暂停由 runMediaStream
+    // 的等待循环处理，暂停中的续播由下面的 pausedWaiting 处理。
+    if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
+      logWarn(
+          "sunshine: application is in the background; deferring the stream "
+          "attempt");
+      if (!host.waitForForeground(host.user)) {
+        if (launched && client != nullptr) cancelServerSession(*client);
+        break;
+      }
+      logWarn(
+          "sunshine: application returned to the foreground; continuing the "
+          "stream attempt");
+    }
+    if (pausedWaiting) {
+      // 暂停等待是「保持 connected + streamPaused」的状态（resize 失败转进来
+      // 时也要恢复这个相位）。续播调用在主 try 之外，PinMismatchError 绝不能
+      // 逃出会话线程入口（std::thread 会 std::terminate），所以就地成对处理。
+      setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+      const int waitResult = host.waitForPauseResume(host.user, generation);
+      if (waitResult == PauseWaitStillBackground) {
+        logWarn(
+            "sunshine: resume request dropped because the application is still in "
+            "the background");
+        continue;
+      }
+      if (waitResult == PauseWaitAborted) {
+        if (host.stopRequested(host.user)) {
+          logWarn(
+              "sunshine: session closed while the stream was paused; cancelling "
+              "the host session");
+          if (launched && client != nullptr) cancelServerSession(*client);
+          break;
+        }
+        logWarn(
+            "sunshine: reconnect requested while the stream was paused; "
+            "restarting the attempt");
+        pausedWaiting = false;
+        continue;  // 手动换代：回到循环顶部的 beginAttempt
+      }
+      // 领到续播请求：再原子复核一次应用是否仍在前台（后台事件可能刚发生）。
+      if (!host.confirmForeground(host.user)) {
+        logWarn(
+            "sunshine: application went back to the background before the resume; "
+            "staying paused");
+        continue;
+      }
+      logWarn(
+          "sunshine: resume requested (application in foreground); resuming the "
+          "stream");
+      setHostPhase(host, SunshinePhaseReconnecting, "正在恢复串流…", "none", 0);
+      tg::sunshine::LaunchOptions pauseResumeOptions;
+      pauseResumeOptions.app_id = cachedAppId;
+      pauseResumeOptions.width = current.width;
+      pauseResumeOptions.height = current.height;
+      pauseResumeOptions.fps = current.fps;
+      tg::sunshine::SessionLaunch pausedResumeLaunch;
+      ResumeStreamOutcome pauseResume = ResumeStreamFailed;
+      try {
+        pauseResume = resumeStoppedStream(
+            host, generation, current, savedHttpsPort, pauseResumeOptions,
+            "paused stream", "正在恢复串流…", &pausedResumeLaunch);
+      } catch (const tg::sunshine::PinMismatchError& error) {
+        // 与主循环相同的指纹终态：先裁决 stop/换代，有效代才进入
+        // failed/fingerprint-mismatch；绝不降级为 cancel + launch。
+        if (host.stopRequested(host.user)) {
+          logWarn(
+              "sunshine: session closed during a paused resume with a certificate "
+              "mismatch; cancelling the host session");
+          if (launched && client != nullptr) cancelServerSession(*client);
+          break;
+        }
+        if (resumeGenerationExpired(host, generation)) {
+          logWarn(
+              "sunshine: certificate mismatch on an old generation while resuming "
+              "a paused stream; discarding");
+          pausedWaiting = false;
+          continue;
+        }
+        pausedWaiting = false;
+        // 本次尝试已经 /launch 过（暂停续播必然如此）：进入 failed 前按既有
+        // 「走到过 /launch 就尽力 cancel」规则通知主机结束会话。证书已换时
+        // 这次 cancel 多半也会失败；cancelServerSession 内部吞掉并打日志。
+        if (launched && client != nullptr) {
+          logWarn(
+              "sunshine: certificate mismatch during a paused resume; cancelling "
+              "the host session (best effort)");
+          cancelServerSession(*client);
+        }
+        setHostPhase(host, SunshinePhaseFailed,
+                     std::string("服务端证书指纹与已配对记录不一致，需要重新配对（") +
+                         error.what() + "）",
+                     "fingerprint-mismatch", 0);
+        host.waitForReconnect(host.user);
+        if (host.stopRequested(host.user)) {
+          if (launched && client != nullptr) cancelServerSession(*client);
+          break;
+        }
+        continue;
+      } catch (const std::exception& error) {
+        // 兜底：暂停分支的其它异常也绝不能逃出会话线程入口。
+        const std::string message =
+            formatText("Sunshine 会话错误：%s", error.what());
+        logWarn(message);
+        if (host.stopRequested(host.user)) {
+          if (launched && client != nullptr) cancelServerSession(*client);
+          break;
+        }
+        pausedWaiting = false;
+        setHostPhase(host, SunshinePhaseReconnecting, message, "network",
+                     backoffMs);
+        if (!host.sleepUnlessStopped(host.user, backoffMs)) {
+          if (host.stopRequested(host.user)) {
+            if (launched && client != nullptr) cancelServerSession(*client);
+            break;
+          }
+        }
+        backoffMs = std::min(backoffMs * 2, 4000);
+        continue;
+      }
+      if (pauseResume == ResumeStreamKeepPaused) {
+        logWarn(
+            "sunshine: application in the background before the pause resume; "
+            "staying paused");
+        setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+        continue;  // streamPaused 已由 confirmForeground 置真
+      }
+      if (pauseResume == ResumeStreamOk) {
+        // 终审第 1b 项：/resume 途中又回后台时不领 continuation（否则会在
+        // 后台起新流）；回到暂停等待，回前台后重新续播。
+        if (!host.confirmForeground(host.user)) {
+          logWarn(
+              "sunshine: backgrounded during the pause resume; keeping the stream "
+              "paused instead of starting the new stream");
+          setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+          continue;
+        }
+        pausedWaiting = false;
+        resumeLaunch = pausedResumeLaunch;
+        resumeLaunchGeneration = generation;
+        resumeAppVersion = lastAppVersion;
+        resumeGfeVersion = lastGfeVersion;
+        resumeCodecSupport = lastCodecSupport;
+        pendingResumeLaunch = true;
+        resizeContinuation = true;
+        continuationTag = "pause";
+        continue;
+      }
+      if (pauseResume == ResumeStreamStopped) {
+        logWarn(
+            "sunshine: session closed while resuming the paused stream; "
+            "cancelling the host session");
+        if (launched && client != nullptr) cancelServerSession(*client);
+        break;
+      }
+      if (pauseResume == ResumeStreamRestarted) {
+        logWarn(
+            "sunshine: reconnect requested while resuming the paused stream; "
+            "discarding the old result");
+        pausedWaiting = false;
+        continue;  // 手动换代：无 cancel、无 continuation，进入新 attempt
+      }
+      // ResumeStreamFailed：回退 cancel+launch 前复核后台意图。
+      if (!host.confirmForeground(host.user)) {
+        logWarn(
+            "sunshine: backgrounded during the pause resume; keeping the stream "
+            "paused instead of cancel + launch");
+        setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+        continue;
+      }
+      if (launched && client != nullptr) cancelServerSession(*client);
+      pausedWaiting = false;
+      resizeContinuation = true;
+      continuationTag = "pause";
+      continue;
+    }
+    // 续播凭据带代次：后台闸门可能等了很久，期间用户手动重连会让这份
+    // /resume sessionUrl/rikey 过期。丢弃它并让本轮走新的 beginAttempt。
+    if (pendingResumeLaunch) {
+      const int liveGeneration =
+          host.generation != nullptr ? host.generation(host.user) : generation;
+      if (resumeLaunchGeneration != liveGeneration) {
+        logWarn(
+            "sunshine: discarding resume credentials from an older generation");
+        pendingResumeLaunch = false;
+        resizeContinuation = false;
+      }
+    }
     const bool continuation = resizeContinuation;
     resizeContinuation = false;
-    if (!continuation) generation = host.beginAttempt(host.user, &lastApplied);
+    if (!continuation) {
+      generation = host.beginAttempt(host.user, &lastApplied);
+      // 新一轮尝试从「还没拿到 /launch / /resume 会话」开始。launched 只描述
+      // 本次尝试：不能把上一代残留的 true 带进本轮的探测/配对阶段，否则
+      // 探测阶段就遇到 pin 错（或用户停止）时会误发一次 /cancel。
+      launched = false;
+    }
     // 自动重连窗口里不要先跳回 connecting：UI 的「正在重新连接…」只在
     // reconnecting 状态显示，探测/重试期间保持该状态直到真正连上。分辨率调整
     // 同理，保持 reconnecting 直到新尺寸的串流建立。
@@ -2021,13 +2490,16 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       if (pendingResumeLaunch) {
         pendingResumeLaunch = false;
         resumedFastPath = true;
+        // 这次起流用的是上一轮 /resume 已拿到的会话（同一 generation 的
+        // continuation，不经过 beginAttempt）：本次尝试同样算「已启动」。
+        launched = true;
         launch = resumeLaunch;
         info.appversion = resumeAppVersion;
         info.gfe_version = resumeGfeVersion;
         info.server_codec_mode_support = static_cast<uint32_t>(resumeCodecSupport);
         logWarn(formatText(
-            "sunshine: resize continuation (%dx%d) uses the /resume session",
-            current.width, current.height));
+            "sunshine: %s continuation (%dx%d) uses the /resume session",
+            continuationTag, current.width, current.height));
         startReady = true;
       }
       if (!startReady) {
@@ -2209,6 +2681,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         host.waitForReconnect(host.user);
         continue;
       }
+      // /launch（或 /resume 接管）已成功：从这一刻起本次尝试持有主机会话，
+      // 停止/换代时必须按「走到过 /launch」的规则尽力 /cancel。
+      launched = true;
       logWarn(formatText("sunshine launch: app=\"%s\" (id %d), resumed=%d, sessionUrl set=%d",
                          cachedAppTitle.c_str(), cachedAppId, resumed ? 1 : 0,
                          launch.session_url0.empty() ? 0 : 1));
@@ -2217,6 +2692,10 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       logWarn(formatText("sunshine stream start: %dx%d @ %d fps, %d kbps, resume=%d",
                          current.width, current.height, current.fps,
                          current.bitrate, resumedFastPath ? 1 : 0));
+      // 留存 /resume 需要的服务端版本信息（launched 已在拿到会话的路径置真）。
+      lastAppVersion = info.appversion;
+      lastGfeVersion = info.gfe_version;
+      lastCodecSupport = static_cast<int>(info.server_codec_mode_support);
 
       // 7. 串流（阻塞到终止 / 停止 / 换代）。
       const MediaOutcome outcome =
@@ -2225,6 +2704,16 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                          launch.session_url0, launch.rikey, launch.rikeyid,
                          generation);
       backoffMs = 1000;
+      // 应用退到后台：runMediaStream 已按暂停请求停流（顺序与 resize 分支相同），
+      // 没有向主机发 /cancel，会话保持 connected。等待/续播逻辑在循环顶部的
+      // pausedWaiting 块（resize 失败转暂停也用同一条路径）。
+      if (outcome.paused && !outcome.stopped) {
+        logWarn(
+            "sunshine: stream paused (application in background); waiting for "
+            "resume");
+        pausedWaiting = true;
+        continue;
+      }
       // 分辨率调整（窗口拖动/最大化/全屏）：停流 -> /cancel -> 用新尺寸重新
       // launch（Moonlight 的分辨率只能在 launch 时指定）。整个调整沿用同一个
       // generation（不重置请求槽），也不计入 network 重连次数。
@@ -2268,39 +2757,75 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         resumeOptions.width = newWidth;
         resumeOptions.height = newHeight;
         resumeOptions.fps = current.fps;
-        const std::chrono::steady_clock::time_point resumeStart =
-            std::chrono::steady_clock::now();
-        try {
-          const tg::sunshine::SessionLaunch resumedLaunch =
-              client->resume(resumeOptions);
-          const long long resumeMs = static_cast<long long>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - resumeStart).count());
-          logWarn(formatText(
-              "sunshine: resize via /resume ok in %lld ms; starting new stream",
-              resumeMs));
+        // 停流后主机要拆掉旧会话才会处理 /resume（真机约 10.5 s），而共享 client
+        // 的超时继承自首连/重连（10 s / 5 s），正好卡在它上面：超时 -> cancel +
+        // launch -> 主机端口还没释放、RTSP 握手连败。所以这次 /resume 用一个专用
+        // client（io 超时 15000 ms）交给 resumeWithRetry 重试；用完即弃，不改
+        // makeClientOptions 的全局默认值（首连与重连的既有节奏保持不变）。
+        // 专用 client 的构造也放在 resumeStoppedStream 的 try 里：这一段的任何
+        // 失败都走原有的 cancel + launch 回退，而不是落到外层「会话错误 + 退避重连」。
+        tg::sunshine::SessionLaunch resumedLaunch;
+        const ResumeStreamOutcome resizeResume = resumeStoppedStream(
+            host, generation, current, savedHttpsPort, resumeOptions, "resize",
+            "正在恢复分辨率…", &resumedLaunch);
+        if (resizeResume == ResumeStreamKeepPaused) {
+          logWarn(
+              "sunshine: application in the background before the resize resume; "
+              "keeping the stream paused");
+          pausedWaiting = true;
+          setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+          continue;  // streamPaused 已由 confirmForeground 置真
+        }
+        if (resizeResume == ResumeStreamOk) {
+          // 终审第 1b 项：/resume 途中又回后台时不领 continuation、不 cancel，
+          // 只回到暂停等待；回前台后由暂停路径重新续播。
+          if (!host.confirmForeground(host.user)) {
+            logWarn(
+                "sunshine: backgrounded during the resize resume; keeping the "
+                "stream paused instead of starting the new stream");
+            pausedWaiting = true;
+            setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+            continue;
+          }
           resumeLaunch = resumedLaunch;
+          resumeLaunchGeneration = generation;
           resumeAppVersion = info.appversion;
           resumeGfeVersion = info.gfe_version;
           resumeCodecSupport = static_cast<int>(info.server_codec_mode_support);
           pendingResumeLaunch = true;
           resizeContinuation = true;
+          continuationTag = "resize";
           continue;
-        } catch (const tg::sunshine::PinMismatchError&) {
-          throw;
-        } catch (const std::exception& error) {
-          // 续播失败（HTTP 非 200、nv_status_code 4xx、超时等）：退回原路径
-          // 「/cancel -> 等 FREE -> /launch」，保留陈旧会话清理逻辑。
-          const long long failedMs = static_cast<long long>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - resumeStart).count());
-          logWarn(formatText(
-              "sunshine: resize /resume failed after %lld ms (%s); falling back to "
-              "cancel + launch",
-              failedMs, error.what()));
         }
-        if (client != nullptr) cancelServerSession(*client);
+        if (resizeResume == ResumeStreamStopped) {
+          // 终审第 3 项：/resume 期间被停止（含成功后的 D3 复核），丢弃结果，
+          // 走停止清理（尽力 /cancel）。
+          logWarn(
+              "sunshine: session closed while resuming the resized stream; "
+              "cancelling the host session");
+          if (launched && client != nullptr) cancelServerSession(*client);
+          break;
+        }
+        if (resizeResume == ResumeStreamRestarted) {
+          // 终审第 3 项：旧代结果直接丢弃：不 cancel、不领 continuation，
+          // 回到循环顶部按新代重连。
+          logWarn(
+              "sunshine: reconnect requested while resuming the resized stream; "
+              "discarding the old result");
+          continue;
+        }
+        // ResumeStreamFailed：回退 cancel+launch 前复核后台意图。
+        if (!host.confirmForeground(host.user)) {
+          logWarn(
+              "sunshine: backgrounded during the resize resume; keeping the stream "
+              "paused instead of cancel + launch");
+          pausedWaiting = true;
+          setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
+          continue;
+        }
+        if (launched && client != nullptr) cancelServerSession(*client);
         resizeContinuation = true;
+        continuationTag = "resize";
         continue;
       }
       // 主机已经结束串流（0/-1）时它自己已经清理过会话，再 /cancel 只会白等一次
@@ -2428,6 +2953,22 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       backoffMs = std::min(backoffMs * 2, 4000);
     } catch (const tg::sunshine::PinMismatchError& error) {
       // 已固定的服务端证书与本次 TLS 握手不一致：拒绝连接，要求重新配对。
+      // 与暂停分支同一裁决：被停止直接结束，换代丢弃旧结果进入新 attempt，
+      // 有效代才进入 failed/fingerprint-mismatch（绝不降级为 cancel+launch）。
+      if (host.stopRequested(host.user)) break;
+      if (resumeGenerationExpired(host, generation)) {
+        logWarn(
+            "sunshine: certificate mismatch on an old generation; discarding");
+        continue;
+      }
+      // 本次尝试走到过 /launch（或 /resume 拿到会话）时，按既有规则尽力
+      // cancel 主机会话；证书已换时多半失败，cancelServerSession 内部吞掉。
+      if (launched && client != nullptr) {
+        logWarn(
+            "sunshine: certificate mismatch; cancelling the host session (best "
+            "effort)");
+        cancelServerSession(*client);
+      }
       setHostPhase(
           host, SunshinePhaseFailed,
           std::string("服务端证书指纹与已配对记录不一致，需要重新配对（") +

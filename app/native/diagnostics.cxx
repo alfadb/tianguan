@@ -1269,6 +1269,21 @@ struct SessionState {
   bool resizeActive = false;   // desk
   int resizeWidth = 0;         // desk
   int resizeHeight = 0;        // desk
+  // Sunshine only: app-level pause (the application moved to the background).
+  // pausePending: the NAPI thread accepted a pause request the session thread has
+  // not taken yet. streamPaused: the stream was stopped on purpose and the
+  // session is still connected (published as statusJson().streamPaused). Only
+  // the session thread clears it (beginAttempt resets all three, and the wrapper
+  // clears them when the backend returns).
+  bool pausePending = false;   // desk
+  bool streamPaused = false;   // desk
+  bool resumePending = false;  // desk: resume accepted, session thread not taken
+  // Latest application-level foreground intent (desk). Unlike the three flags
+  // above it is NOT cleared when the phase leaves connected: it is the session's
+  // remembered "the application is in the background" state, written only by
+  // pauseSunshineStream()/resumeSunshineStream() and cleared when the session
+  // ends. A paused session is (re)paused as soon as it would connect again.
+  bool appInBackground = false;  // desk
   PerfStats perf;    // own mutex; timing summaries only
 
   std::atomic<bool> stop;
@@ -2120,6 +2135,11 @@ int beginAttempt(SessionState& state, int& lastApplied) {
     state.desktopHeight = 0;
     state.desktopPending = false;
     state.desktopAwaiting = false;
+    // A pause belongs to the stream of one attempt; a fresh attempt starts
+    // unpaused (the session thread also clears these when its pause wait ends).
+    state.pausePending = false;
+    state.streamPaused = false;
+    state.resumePending = false;
   }
   return generation;
 }
@@ -2985,6 +3005,16 @@ void sunshineHostSetPhase(void* user, int phase, const char* error,
     state.resizeActive = false;
     state.desktopAwaiting = false;
   }
+  // The pause state only exists while the session reports connected. Any other
+  // phase (reconnecting while the resume starts, failed, disconnected, ...) ends
+  // it; leaving stale flags here would publish streamPaused under a state where
+  // no stream is being held for the user.
+  if (phase != tianguan::SunshinePhaseConnected) {
+    std::lock_guard<std::mutex> lock(state.desk);
+    state.pausePending = false;
+    state.streamPaused = false;
+    state.resumePending = false;
+  }
 }
 
 // requestDesktopSize() adapter for Sunshine: the session thread takes the newest
@@ -3042,6 +3072,86 @@ void sunshineFinishDesktopSizeRequest(void* user, int generation, int width,
   state.desktopAwaiting = false;
   state.resizeActive = false;
   if (applied && wasAwaiting) state.resizeSupport = ResizeSupportOk;
+}
+
+// pauseSunshineStream() adapter: the session thread consumes the request in its
+// 200 ms poll while connected, then stops the media without a /cancel.
+bool sunshineHostTakePauseRequest(void* user) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.desk);
+  if (!state.pausePending) return false;
+  state.pausePending = false;
+  return true;
+}
+
+// Wait (stop/generation aware, 100 ms poll like waitForReconnect) for the user to
+// bring the app back to the foreground. A resume request that arrives while the
+// application is still in the background is discarded here (the caller logs it
+// and keeps waiting): the latest foreground/background intent wins, so a rapid
+// foreground->background must not leave a resume that runs in the background.
+tianguan::PauseWaitResult sunshineHostWaitForPauseResume(void* user, int generation) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  for (;;) {
+    if (state.stop.load()) break;
+    if (state.generation.load() != generation) break;
+    {
+      std::lock_guard<std::mutex> lock(state.desk);
+      if (state.resumePending) {
+        state.resumePending = false;
+        if (state.appInBackground) {
+          // Keep streamPaused: the session is still paused and must stay so.
+          return tianguan::PauseWaitStillBackground;
+        }
+        state.streamPaused = false;
+        return tianguan::PauseWaitResume;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  // Stop or reconnect: the pause no longer exists. A later attempt starts from a
+  // clean state (beginAttempt() repeats this reset). appInBackground is kept:
+  // it describes the application, not this attempt.
+  std::lock_guard<std::mutex> lock(state.desk);
+  state.pausePending = false;
+  state.streamPaused = false;
+  state.resumePending = false;
+  return tianguan::PauseWaitAborted;
+}
+
+bool sunshineHostAppInBackground(void* user) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.desk);
+  return state.appInBackground;
+}
+
+// Atomic "may we start/keep a stream now?" check used right before a new stream,
+// a /resume fallback or a continuation is committed. When the application is in
+// the background it re-marks the session as paused (so a later foreground will
+// resume it) and drops any unconsumed pause/resume request.
+bool sunshineHostConfirmForeground(void* user) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.desk);
+  if (!state.appInBackground) return true;
+  state.streamPaused = true;
+  state.pausePending = false;
+  state.resumePending = false;
+  return false;
+}
+
+// Wait until the application returns to the foreground (or the session stops).
+// Used at the top of the attempt loop so no control-plane/stream work (and in
+// particular no cancel+launch) happens while the application is in the
+// background.
+bool sunshineHostWaitForForeground(void* user) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  for (;;) {
+    if (state.stop.load()) return false;
+    {
+      std::lock_guard<std::mutex> lock(state.desk);
+      if (!state.appInBackground) return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
 }
 
 bool sunshineHostSleepUnlessStopped(void* user, int milliseconds) {
@@ -3346,6 +3456,11 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
   bridge.releaseExternalSource = sunshineReleaseExternalSource;
   bridge.takeDesktopSizeRequest = sunshineTakeDesktopSizeRequest;
   bridge.finishDesktopSizeRequest = sunshineFinishDesktopSizeRequest;
+  bridge.takePauseRequest = sunshineHostTakePauseRequest;
+  bridge.waitForPauseResume = sunshineHostWaitForPauseResume;
+  bridge.appInBackground = sunshineHostAppInBackground;
+  bridge.confirmForeground = sunshineHostConfirmForeground;
+  bridge.waitForForeground = sunshineHostWaitForForeground;
   bridge.takeCursorHiddenRequest = sunshineTakeCursorHiddenRequest;
   bridge.noteCursorHidden = sunshineNoteCursorHidden;
   bridge.prepareInput = sunshinePrepareInput;
@@ -3360,10 +3475,15 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
     state->hasPendingPin = false;
   }
   {
-    // No in-flight resize can survive the session thread.
+    // No in-flight resize or pause can survive the session thread.
     std::lock_guard<std::mutex> lock(state->desk);
     state->resizeActive = false;
     state->desktopAwaiting = false;
+    state->pausePending = false;
+    state->streamPaused = false;
+    state->resumePending = false;
+    // The session is ending: its remembered foreground intent dies with it.
+    state->appInBackground = false;
   }
   {
     std::lock_guard<std::mutex> lock(state->meta);
@@ -3917,12 +4037,14 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   int resizeSupport = ResizeSupportUnknown;
   bool resizeActive = false;
   int resizeWidth = 0, resizeHeight = 0;
+  bool streamPaused = false;
   {
     std::lock_guard<std::mutex> lock(state->desk);
     resizeSupport = state->resizeSupport;
     resizeActive = state->resizeActive;
     resizeWidth = state->resizeWidth;
     resizeHeight = state->resizeHeight;
+    streamPaused = state->streamPaused;
   }
   bool remoteCursorHidden = false;
   {
@@ -4025,6 +4147,16 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
     out += ",\"resize\":{\"width\":" + std::to_string(resizeWidth) +
            ",\"height\":" + std::to_string(resizeHeight) + "}";
   }
+  // Additive, Sunshine only: a pause was accepted and the session is waiting for
+  // the resume request to be taken by the session thread (streamPaused means
+  // "pause accepted, resume not yet claimed", not "the media is already torn
+  // down"). state stays "connected" (the host app keeps running, no /cancel is
+  // sent). Cleared when the session thread claims the resume, when the phase
+  // leaves connected, or when the session ends. Absent means false.
+  // Additive, Sunshine only, and only while connected (a transition window may
+  // already have re-marked streamPaused while the phase is still reconnecting).
+  if (state->protocol == "sunshine" && phase == PhaseConnected && streamPaused)
+    out += ",\"streamPaused\":true";
   // Additive, Sunshine only: the locally recorded host-cursor state (the host's
   // display_cursor is process-global and cannot be queried). The UI persists it
   // in the connection entry and passes it back as sunshineHostCursorHidden.
@@ -4780,6 +4912,61 @@ bool tianguan::requestDesktopSize(const std::string& sessionId, int width,
   state->desktopWidth = width;
   state->desktopHeight = height;
   state->desktopPending = true;
+  return true;
+}
+
+// Sunshine only: pause the stream because the application moved to the
+// background. Accepted only for a connected session that is not already paused
+// or resuming; the session thread then stops the media WITHOUT /cancel and
+// keeps the session connected until resumeSunshineStream().
+bool tianguan::pauseSunshineStream(const std::string& sessionId) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return false;
+  // Lock order meta -> desk, the same order beginAttempt/statusJson use.
+  std::lock_guard<std::mutex> metaLock(state->meta);
+  if (state->protocol != "sunshine") return false;
+  std::lock_guard<std::mutex> deskLock(state->desk);
+  // Record the LATEST application intent regardless of the current phase: a
+  // connecting/reconnecting session must remember that it has to pause as soon
+  // as it would otherwise start a stream (the session thread re-checks this at
+  // the attempt gate and again right after connecting).
+  state->appInBackground = true;
+  // Only a live, currently running stream accepts a pause request. While paused
+  // or while a resume is queued there is nothing new to queue (a queued resume
+  // will be discarded by the session thread when it sees appInBackground).
+  if (!state->connected) return false;
+  if (state->pausePending || state->streamPaused || state->resumePending)
+    return false;
+  state->pausePending = true;
+  // Published immediately: the UI needs to know a resume will be required even
+  // if the user returns before the next status poll.
+  state->streamPaused = true;
+  return true;
+}
+
+// Sunshine only: resume a paused stream. The session thread performs the actual
+// /resume (falling back to cancel + launch); the status leaves streamPaused as
+// soon as that request is taken (accepted == pause queued, resume not yet taken).
+bool tianguan::resumeSunshineStream(const std::string& sessionId,
+                                    bool windowVisible) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return false;
+  std::lock_guard<std::mutex> metaLock(state->meta);
+  if (state->protocol != "sunshine") return false;
+  std::lock_guard<std::mutex> deskLock(state->desk);
+  // The latest intent wins even when the session is not paused (this also
+  // cancels a pending attempt deferral): never leaves a stale "background".
+  // This must happen regardless of windowVisible, otherwise a connecting
+  // session with no window would stay blocked at the background gate.
+  state->appInBackground = false;
+  // A resume without a visible window must not start a stream: the native
+  // renderer would fall back to Buffer mode with no surface. Keep the session
+  // paused; when the user opens the window the page resumes it with a surface.
+  if (!windowVisible) return false;
+  // Only one request at a time: a duplicate foreground callback while the
+  // first resume is still queued is a no-op.
+  if (!state->streamPaused || state->resumePending) return false;
+  state->resumePending = true;
   return true;
 }
 

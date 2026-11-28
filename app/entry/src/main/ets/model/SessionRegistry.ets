@@ -16,6 +16,13 @@ const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
 const POLL_INTERVAL_MS: number = 2000;
 
+/**
+ * AppStorage key holding the process-level foreground state. EntryAbility's
+ * ApplicationContext listener owns the writes (true/false); Remote only reads it
+ * for its pause/resume safety nets. Absent means true (the app starts in front).
+ */
+export const APP_FOREGROUND_KEY: string = 'app.inForeground';
+
 /** What the UI needs to know about one live session. */
 export interface RuntimeSession {
   sessionId: string;
@@ -28,6 +35,8 @@ export interface RuntimeSession {
   fingerprint: string;
   retryInMs: number;
   windowOpen: boolean;
+  /** Sunshine only: the stream is paused while the application is in the background. */
+  streamPaused: boolean;
 }
 
 export type SessionsChangeListener = () => void;
@@ -73,7 +82,8 @@ export function registerSession(sessionId: string, connectionId: string, name: s
     errorText: '',
     fingerprint: '',
     retryInMs: 0,
-    windowOpen: false
+    windowOpen: false,
+    streamPaused: false
   });
   notifyChanged();
 }
@@ -257,7 +267,8 @@ function refreshOnce(): void {
         errorText: '',
         fingerprint: '',
         retryInMs: 0,
-        windowOpen: false
+        windowOpen: false,
+        streamPaused: false
       });
       changed = true;
     }
@@ -292,6 +303,11 @@ function refreshOnce(): void {
     const nextRetry = status.retryInMs === undefined ? 0 : status.retryInMs;
     if (item.retryInMs !== nextRetry) {
       item.retryInMs = nextRetry;
+      changed = true;
+    }
+    const nextPaused = status.streamPaused === true;
+    if (item.streamPaused !== nextPaused) {
+      item.streamPaused = nextPaused;
       changed = true;
     }
   });

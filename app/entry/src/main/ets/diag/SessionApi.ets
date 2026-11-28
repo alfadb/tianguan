@@ -143,6 +143,16 @@ export interface SessionStatus {
    * entry whenever it changes.
    */
   remoteCursorHidden?: boolean;
+  /**
+   * Sunshine only, optional and only while state="connected": a pause was
+   * accepted and the session is waiting for the resume request to be claimed by
+   * the session thread (not "the media is already torn down"). The backend
+   * stopped the stream on purpose because the application moved to the
+   * background (no /cancel was sent; the app on the host keeps running). The
+   * page resumes it with resumeSunshineStream() when the application returns to
+   * the foreground. Absent/false means not paused.
+   */
+  streamPaused?: boolean;
   /** Sunshine only: the /applist title that was actually launched. */
   app?: string;
 }
@@ -436,6 +446,51 @@ export function setRemoteCursorHidden(sessionId: string, hidden: boolean,
   }
 }
 
+/**
+ * Sunshine only: record that the application moved to the background and pause
+ * the stream when one is running. Mobile devices are put under a background
+ * network constraint and frozen by the OS a few seconds later, which kills the
+ * stream socket. The latest intent is kept per session even when the session is
+ * connecting/reconnecting: such a session will not start a new stream in the
+ * background and pauses immediately after a connection. Pausing stops the media
+ * WITHOUT sending /cancel (the app on the host keeps running) and keeps the
+ * session connected; sessionStatus().streamPaused becomes true until the resume
+ * request is claimed. Synchronous boolean: true when a pause request was newly
+ * queued; false for an unknown / non-Sunshine session or when only the intent
+ * was recorded (already paused, connecting, ...).
+ */
+export function pauseSunshineStream(sessionId: string): boolean {
+  try {
+    return diag.pauseSunshineStream(sessionId) === true;
+  } catch (error) {
+    warn('pauseSunshineStream', error);
+    return false;
+  }
+}
+
+/**
+ * Sunshine only: record that the application returned to the foreground and
+ * resume a paused stream through the same /resume path as a window resize
+ * (falling back to cancel + launch only while the application is in the
+ * foreground). The background intent is cleared even when no resume is queued
+ * (a connecting session must not stay stuck at the background gate). When
+ * windowVisible is false (the session has no page/window) the session stays
+ * paused: a stream started without a surface would fall back to Buffer mode; the
+ * page resumes it (default windowVisible=true) once its surface exists.
+ * Synchronous boolean: true when a resume request was newly queued; false for an
+ * unknown / non-Sunshine session, one that is not paused / already resuming, or
+ * a call with windowVisible=false.
+ */
+export function resumeSunshineStream(sessionId: string,
+  windowVisible: boolean = true): boolean {
+  try {
+    return diag.resumeSunshineStream(sessionId, windowVisible) === true;
+  } catch (error) {
+    warn('resumeSunshineStream', error);
+    return false;
+  }
+}
+
 /** Raw takeFrame result: 'NONE', 'ERROR:…', or frame metadata JSON. */
 export function takeFrameRaw(sessionId: string, buffer: ArrayBuffer, afterVersion: number,
   forceFull: boolean): string {
@@ -623,9 +678,24 @@ export function attachRenderSurface(sessionId: string, surfaceId: string,
   }
 }
 
-export function detachRenderSurface(sessionId: string): string {
+/**
+ * Unbinds this session's XComponent surface from the native render thread.
+ * surfaceId is the XComponent surface the caller currently holds: pass the same
+ * decimal string attachRenderSurface received (the id is uint64, so a number may
+ * lose precision above 2^53; a number is still accepted). While the renderer
+ * owns a live zero-copy source it only goes headless and keeps its EGL context
+ * for the next attach. Native ignores the call when the renderer is bound to a
+ * different surface (a late callback from an already destroyed window) or a
+ * rebind/retry for another surface is in flight, so a stale notification cannot
+ * black out the window attached in the meantime. A surface that is only a
+ * pending/in-flight/retry target is cancelled without touching the current
+ * binding. 0 (or an unparsable string) = no identity check, the behaviour before
+ * this parameter existed. reason is only used for logging.
+ */
+export function detachRenderSurface(sessionId: string, surfaceId: string | number,
+  reason: string = 'detach'): string {
   try {
-    return diag.detachRenderSurface(sessionId);
+    return diag.detachRenderSurface(sessionId, surfaceId, reason);
   } catch (error) {
     warn('detachRenderSurface', error);
     return 'ERROR:' + String(error);

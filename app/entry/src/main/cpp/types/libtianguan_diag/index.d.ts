@@ -75,6 +75,27 @@ export const submitPin: (sessionId: string, pin: string) => boolean;
 // comparison and always send one toggle (the record may be inverted). Without
 // force the chord is only sent when the record differs (automatic alignment).
 export const setRemoteCursorHidden: (sessionId: string, hidden: boolean, force?: boolean) => boolean;
+// Sunshine/Moonlight only: record that the application moved to the background
+// and pause a running stream. Mobile devices get a background network constraint
+// and are frozen by the OS a few seconds later, which kills the stream socket.
+// The latest intent is remembered per session even while connecting/reconnecting
+// (such a session will not start a stream in the background and pauses right
+// after connecting). The backend stops the media WITHOUT sending /cancel (the app
+// on the host keeps running) and keeps the session connected
+// (sessionStatus().streamPaused becomes true until the resume request is
+// claimed). Synchronous boolean: true when a pause request was newly queued;
+// false for an unknown / non-Sunshine session or when only the intent was
+// recorded (already paused, not connected, ...).
+export const pauseSunshineStream: (sessionId: string) => boolean;
+// Sunshine/Moonlight only: record that the application returned to the
+// foreground and resume a paused stream through the same /resume path as a
+// window resize (falling back to cancel + launch only in the foreground). The
+// background intent is always cleared. windowVisible (default true) gates the
+// resume: false keeps the session paused because a stream started without a
+// surface falls back to Buffer mode. Synchronous boolean: true when a resume
+// request was newly queued; false for an unknown / non-Sunshine session, one
+// that is not paused / already resuming, or windowVisible=false.
+export const resumeSunshineStream: (sessionId: string, windowVisible?: boolean) => boolean;
 // RDP only: set the remote CapsLock/NumLock toggle state to the given absolute
 // values through the Client Synchronize Event (Sync PDU). The key events
 // themselves are not forwarded on RDP. VNC is a no-op. Returns "OK" or
@@ -117,7 +138,22 @@ export const takeRegion: (buffer: ArrayBuffer) => string;
 // window is hidden).
 export const attachRenderSurface: (sessionId: string, surfaceId: string,
   startSuspended?: boolean) => string;
-export const detachRenderSurface: (sessionId: string) => string;
+// Unbinds the XComponent surface from this session's native render thread.
+// surfaceId is the surface the caller currently holds (the one its XComponent
+// reported): pass the same decimal string attachRenderSurface received — the id
+// is uint64, so a JS number may lose precision above 2^53; a number is still
+// accepted for compatibility. While the thread owns a live zero-copy source it
+// only goes headless and keeps the EGL context for the next attach. The call is
+// ignored when the renderer is bound to a different surface, or a rebind/retry
+// for another surface is in flight — a late callback from an already replaced
+// window must not black out the window attached in the meantime (returns
+// 'OK:IGNORED'). A surface that is only a pending/in-flight/retry target is
+// cancelled without touching the current binding. 0 (or an unparsable string)
+// skips that identity check (legacy behaviour). reason is optional and only
+// labels the native log lines; 'OK:NOT_ATTACHED' when the session has no
+// renderer.
+export const detachRenderSurface: (sessionId: string, surfaceId: string | number,
+  reason?: string) => string;
 // JSON stats: state/fps/uploads/skips/surface+texture size/EGL error plus the
 // presented geometry (contentLeft/contentTop/contentScale/contentScaleY/
 // contentW/contentH/zoom/panX/panY/maxZoom); ArkTS maps input from those

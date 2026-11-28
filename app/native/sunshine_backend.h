@@ -105,11 +105,17 @@ struct SunshineInputSink {
   void (*release)(void* ctx) = nullptr;
 };
 
+// 暂停等待的结果。
+enum PauseWaitResult {
+  PauseWaitResume = 0,          // 领到续播请求（streamPaused 已清）
+  PauseWaitAborted = 1,         // stop 或换代（调用方用 stopRequested 区分）
+  PauseWaitStillBackground = 2  // 续播到达时应用仍在后台：请求已丢弃，保持暂停
+};
+
 // 会话侧桥。除 stopRequested()/generation() 可在任意线程查询外，全部回调都由
 // 后端在会话线程或后端自开的输入线程里调用；宿主实现只用各自会话锁做短临界区，
 // 因此从非会话线程调用是安全的（见 diagnostics.cxx 适配层的注释）。
-struct SunshineHost {
-  void* user = nullptr;
+struct SunshineHost {  void* user = nullptr;
 
   bool (*stopRequested)(void* user) = nullptr;
   int (*generation)(void* user) = nullptr;
@@ -158,6 +164,23 @@ struct SunshineHost {
   // 与 resize 标记，不改 resizeSupport（保持 unknown）。
   void (*finishDesktopSizeRequest)(void* user, int generation, int width,
                                    int height, bool applied) = nullptr;
+
+  // 应用整体退到后台的暂停请求（NAPI pauseSunshineStream()）：会话线程在已连接、
+  // 串流进行中每 200 ms 取一次。true = 取到一个尚未处理的暂停请求（取走即清）；
+  // 停流后不向服务端发 /cancel，主机上的应用继续运行。
+  bool (*takePauseRequest)(void* user) = nullptr;
+  // 暂停期间等待续播请求（NAPI resumeSunshineStream()）。消费续播时若
+  // appInBackground 仍为真，返回 PauseWaitStillBackground 并保留 streamPaused
+  // （由调用方记录并继续等待）；返回 PauseWaitAborted 表示被 stop 或换代打断。
+  PauseWaitResult (*waitForPauseResume)(void* user, int generation) = nullptr;
+  // 应用后台意图（desk 锁）：只由 pause/resume NAPI 改写，不随相位清除。
+  bool (*appInBackground)(void* user) = nullptr;
+  // 起流/续播副作用前的原子复核：应用在后台时返回 false，并把会话重新标记为
+  // 暂停（streamPaused=true，丢弃未消费的暂停/续播请求）。调用方必须回到暂停
+  // 等待，绝不能在这个状态下发新流或 cancel+launch。
+  bool (*confirmForeground)(void* user) = nullptr;
+  // 后台时等回前台（100 ms 轮询）；返回 false 表示被 stop 打断。
+  bool (*waitForForeground)(void* user) = nullptr;
 
   // 主机光标（本地光标模式）：Sunshine 的光标画在视频里，延迟等于视频链路，
   // 所以用「Ctrl+Alt+Shift+N」切换主机全局 display_cursor（Sunshine input.cpp

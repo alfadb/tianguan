@@ -152,6 +152,26 @@ std::string requestFullFrame(const std::string& sessionId);
 // JSON field resizeSupport ("unknown" / "ok" / "rejected"; RDP has no reject
 // answer and stays "unknown" when the request is ignored).
 bool requestDesktopSize(const std::string& sessionId, int width, int height);
+// Sunshine only: record that the application moved to the background and, when a
+// stream is currently running, pause it. The latest intent is stored per session
+// (appInBackground) even when the phase does not allow pausing right now
+// (connecting / reconnecting): the session thread then refuses to start a new
+// stream, and pauses immediately after a connection if the application is still
+// in the background. Pausing stops the media WITHOUT sending /cancel (the app on
+// the host keeps running) and keeps the session connected; statusJson().streamPaused
+// becomes true until the resume request is claimed. Returns true only when a
+// pause request was newly queued; false for an unknown / non-Sunshine session or
+// when the intent was only recorded.
+bool pauseSunshineStream(const std::string& sessionId);
+// Sunshine only: record that the application returned to the foreground. The
+// background intent is always cleared (even for a connecting session, which
+// must not stay stuck at the background gate). A resume is queued only when the
+// session is paused, no resume is in flight and windowVisible is true; without
+// a visible window the session stays paused (a stream started now would have no
+// surface and fall back to Buffer mode). Returns true when a resume request was
+// newly queued.
+bool resumeSunshineStream(const std::string& sessionId,
+                          bool windowVisible = true);
 
 // Legacy single-session wrappers. They resolve the "default" session that
 // startSession() creates, so the existing ArkTS pages keep compiling until they

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdint>
 #include <string>
 // native_window/external_window.h 的 `typedef struct NativeWindow OHNativeWindow;`
 // 的全局前置声明：本头文件不引入 OHOS 头，签名里用 NativeWindow*。
@@ -48,7 +49,22 @@ namespace tianguan {
 // returns void* so headers stay free of EGL includes.
 std::string attachRenderSurface(const std::string& sessionId, const std::string& surfaceId,
                                 bool startSuspended = false);
-std::string detachRenderSurface(const std::string& sessionId);
+// Unbinds the XComponent surface from this session's render thread. surfaceId is
+// the surface the caller holds (the one its XComponent reported), passed as its
+// decimal string by ArkTS so the uint64 id stays exact. While the thread owns a
+// live zero-copy source the call is resolved against the complete target set —
+// pending request, in-flight rebind, retry target and current binding:
+//   - a pending/in-flight/retry target is cancelled (and the attach handshake
+//     waiting for it is acked as failed), so the thread never keeps binding a
+//     window that has already been destroyed;
+//   - the current binding goes headless (or, without a live source, is stopped
+//     and reaped) unless a newer target supersedes it;
+//   - a surface none of these is a late callback from an already replaced
+//     window: it is ignored, so it cannot black out the window attached meanwhile.
+// surfaceId == 0 skips that identity check (the behaviour before it existed).
+// reason only labels the log lines.
+std::string detachRenderSurface(const std::string& sessionId, uint64_t surfaceId,
+                                const char* reason = "detach");
 // JSON snapshot for diagnostics: state, fps, uploads, skipped polls, surface
 // and texture size, EGL error, and the presented geometry (contentLeft/
 // contentTop/contentScale/contentScaleY/contentW/contentH/zoom/panX/panY/
@@ -108,10 +124,22 @@ RenderFramePerf renderFramePerf();
 // 线程调用，会阻塞），然后在渲染线程（GL 上下文当前）建 OES 纹理与 OH_NativeImage，
 // 返回纹理 id 与给 OH_VideoDecoder_SetSurface 用的窗口。失败返回 false，调用方必须
 // 回退到 Buffer 模式。成功后该会话的渲染线程不再读 BGRA 镜像。
+// 挂起（suspended，页面不可见）**不是**失败条件：挂起只是 park，不解除 EGL 上下文；
+// 建源命令通过 hasPendingTask() 唤醒线程、在循环顶部执行，完成后线程重新 park，不取帧
+// 不 swap；页面恢复可见后直接消费零拷贝帧。只有 stopRequested / retiring /
+// loopFinished / surfaceLost 才拒绝建源（surfaceLost 时没有窗口可呈现，等 attach 后重试）。
 // renderSetExternalSourceSize: 视频路径报告有效画面尺寸，作为 contain 几何的纹理
 // 尺寸（同时发布 texWidth/texHeight，坐标映射继续走 renderStats）。可在任意线程调。
 // renderReleaseExternalSource: 在渲染线程销毁 NativeImage 与纹理；调用方必须已经
 // 停止解码器（否则解码器会向已销毁的窗口提交帧）。会话没有渲染器时是空操作。
+//
+// 渲染器生命周期（持有外部源时跨窗口存活）：只要渲染线程还持有一个活着的零拷贝源，
+// 销毁或重开 XComponent 就不再销毁这条线程。detach 让线程进入无窗待命（切到 1x1
+// pbuffer 保住 EGL 上下文，NativeImage 与解码器绑定的生产者窗口都不动，不取帧、不
+// 绘制、不 swap）；attach 则把新 surfaceId 交给同一条线程，在同一个 EGL 上下文里
+// 换绑到新表面。解码器的输出窗口因此自始至终不变：换页面（气泡/列表/卡片之间来回）
+// 不再黑屏，切后台再回同一窗口也不会让解码器报错。源被释放（或线程失败/停止）后，
+// attach/detach 回到原有的「替换 + 新建」逻辑。
 bool renderCreateExternalSource(const std::string& sessionId, unsigned int* textureId,
                                 NativeWindow** nativeWindow);
 void renderSetExternalSourceSize(const std::string& sessionId, int width, int height);
@@ -131,7 +159,10 @@ std::string setViewTransform(const std::string& sessionId, double zoom, double p
                              double panY);
 // true = park the render thread (window hidden), false = resume (window
 // shown). Returns OK even when no renderer is attached; that state has no
-// thread to park.
+// thread to park. Parking only blocks frame consumption/drawing: the thread
+// still wakes for control commands (create/release external source, rebind
+// request, suspend flag changes), runs them at the top of the loop with the
+// EGL context still current and re-parks without reading or swapping frames.
 std::string setRenderSurfaceSuspended(const std::string& sessionId, bool suspended);
 // The process-wide EGLDisplay (EGL_NO_DISPLAY as nullptr on failure).
 void* SharedEGLDisplay();

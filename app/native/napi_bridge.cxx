@@ -2,6 +2,7 @@
 #include "diagnostics.h"
 #include "render.h"
 #include <napi/native_api.h>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <string>
@@ -288,6 +289,43 @@ napi_value RequestDesktopSize(napi_env env, napi_callback_info info) {
   if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
   return result;
 }
+// Sunshine only: pauseSunshineStream(sessionId) -> boolean. True means the pause
+// request was queued for the session thread (the stream is stopped without a
+// /cancel, the host app keeps running); false means the session is unknown, not
+// Sunshine, not connected, or already paused/resuming.
+napi_value PauseSunshineStream(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  std::string id;
+  bool accepted = false;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+      argc >= 1 && GetStringArg(env, argv[0], 256, id))
+    accepted = tianguan::pauseSunshineStream(id);
+  napi_value result = nullptr;
+  if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
+  return result;
+}
+// Sunshine only: resumeSunshineStream(sessionId, windowVisible?) -> boolean.
+// True means the resume was queued for a paused stream; the session thread
+// re-runs /resume. windowVisible=false keeps the session paused (the background
+// intent is still cleared) because a stream started without a surface falls
+// back to Buffer mode.
+napi_value ResumeSunshineStream(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  std::string id;
+  bool windowVisible = true;
+  bool accepted = false;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+      argc >= 1 && GetStringArg(env, argv[0], 256, id)) {
+    if (argc >= 2 && napi_get_value_bool(env, argv[1], &windowVisible) != napi_ok)
+      return nullptr;
+    accepted = tianguan::resumeSunshineStream(id, windowVisible);
+  }
+  napi_value result = nullptr;
+  if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
+  return result;
+}
 napi_value CreateSession(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -505,14 +543,48 @@ napi_value AttachRenderSurface(napi_env env, napi_callback_info info) {
     startSuspended = false;
   return MakeString(env, tianguan::attachRenderSurface(sessionId, surfaceId, startSuspended));
 }
+// detachRenderSurface(sessionId, surfaceId?, reason?): surfaceId identifies the
+// XComponent surface the caller currently holds. Prefer the same decimal string
+// attachRenderSurface received — the id is uint64 and a JS number would lose
+// precision above 2^53; a number is still accepted for compatibility. Native
+// only honours the detach when it names a target the renderer actually knows
+// (pending/in-flight/retry/bound), so a late callback from a destroyed window
+// cannot black out the window that was attached in the meantime. 0, an
+// unparsable string or no argument skips that identity check.
+// reason is optional and only labels the native log lines.
+namespace {
+uint64_t ParseSurfaceIdArg(napi_env env, napi_value value) {
+  napi_valuetype type = napi_undefined;
+  if (napi_typeof(env, value, &type) != napi_ok) return 0;
+  if (type == napi_string) {
+    std::string text;
+    if (!GetStringArg(env, value, 32, text) || text.empty()) return 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] < '0' || text[i] > '9') return 0;
+    }
+    return std::strtoull(text.c_str(), nullptr, 10);
+  }
+  if (type == napi_number) {
+    double number = 0.0;
+    if (!GetDoubleArg(env, value, number) || !(number >= 0.0) ||
+        number >= 18446744073709551616.0)
+      return 0;
+    return static_cast<uint64_t>(number);
+  }
+  return 0;
+}
+}  // namespace
 napi_value DetachRenderSurface(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1];
+  size_t argc = 3;
+  napi_value argv[3];
   std::string sessionId;
+  std::string reason = "detach";
   if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 1 ||
       !GetStringArg(env, argv[0], 256, sessionId))
     return MakeString(env, "INVALID_SESSION");
-  return MakeString(env, tianguan::detachRenderSurface(sessionId));
+  const uint64_t surfaceId = argc >= 2 ? ParseSurfaceIdArg(env, argv[1]) : 0;
+  if (argc >= 3 && !GetStringArg(env, argv[2], 64, reason)) reason = "detach";
+  return MakeString(env, tianguan::detachRenderSurface(sessionId, surfaceId, reason.c_str()));
 }
 napi_value RenderStats(napi_env env, napi_callback_info info) {
   size_t argc = 1;
@@ -562,6 +634,8 @@ napi_value Init(napi_env env, napi_value exports) {
     {"sendKey", nullptr, SendKey, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"requestFullFrame", nullptr, RequestFullFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"requestDesktopSize", nullptr, RequestDesktopSize, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"pauseSunshineStream", nullptr, PauseSunshineStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"resumeSunshineStream", nullptr, ResumeSunshineStream, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"copyRegion", nullptr, CopyRegion, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"copyCursor", nullptr, CopyCursor, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"takeRegion", nullptr, TakeRegion, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -587,7 +661,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 33, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 35, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

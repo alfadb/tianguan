@@ -400,9 +400,19 @@ GL 模式下远程画面支持双指手势：两指捏合缩放、两指拖动�
 
 - **`app/native/sunshine/`**：控制面公共层，`identity`（客户端自签证书、私钥、uniqueid 的生成与落盘）、`xml_util`（够用的极简 XML）、`nv_http`（六个 nvhttp 端点）、`pairing`（`/pair` 五阶段与 TOFU 指纹固定），命名空间 `tg::sunshine`。由 `experiments/sunshine-core/src/common` 迁入，为 API 26 的 C++11 目标做了少量适配（去掉 `<filesystem>` / `std::make_unique`，状态目录改为必填）。
 - **`app/native/sunshine_backend.cxx`**：一次连接尝试的主流程（identity → `/serverinfo` → 配对 → `/applist` → `/launch` → `LiStartConnection` → 等待终止/停止/换代 → `/cancel` → 退避），以及输入翻译（会话的 keysym / 指针队列 → Win32 VK、绝对坐标、按键与滚轮，10 ms 节拍）和启动阶段的看门狗（`stop` 时只调 `LiInterruptConnection()` 打断阻塞握手，`LiStopConnection()` 始终由持流线程调用）。
-- **`app/native/sunshine_video.cxx`**：OHOS AVCodec 硬解（`video/avc` / `video/hevc`）。2026-11-28 起渲染器已 attach 时优先走零拷贝 Surface 模式：`OH_VideoDecoder_SetSurface` 把帧写进 `OH_NativeImage` 的外部纹理，渲染线程按 OES 纹理采样上屏，没有 NV12/NV21→BGRA 的 CPU 转换与镜像拷贝；渲染表面未就绪（最多等 10 秒）、窗口隐藏或 `SetSurface` / `Configure` / `Prepare` 失败时回退原来的 Buffer 模式（Buffer 模式 → NV12/NV21 经 libswscale 转 BGRA → `resizeFrame` / `commitFrame`，复用既有帧镜像、EGL 渲染、缩放与坐标换算）。两种模式的细节与统计口径见 [docs/napi-contract.md](../docs/napi-contract.md) 的「零拷贝（Surface 模式）视频路径」。
+- **`app/native/sunshine_video.cxx`**：OHOS AVCodec 硬解（`video/avc` / `video/hevc`）。2026-11-28 起渲染器已 attach 时优先走零拷贝 Surface 模式：`OH_VideoDecoder_SetSurface` 把帧写进 `OH_NativeImage` 的外部纹理，渲染线程按 OES 纹理采样上屏，没有 NV12/NV21→BGRA 的 CPU 转换与镜像拷贝；渲染表面未就绪（最多等 10 秒）、`SetSurface` / `Configure` / `Prepare` 失败、或渲染线程无窗待命（`surfaceLost`）/停止/退役时回退原来的 Buffer 模式（Buffer 模式 → NV12/NV21 经 libswscale 转 BGRA → `resizeFrame` / `commitFrame`，复用既有帧镜像、EGL 渲染、缩放与坐标换算）；页面不可见（挂起）**不是**回退条件：挂起时仍可建零拷贝源，线程挂起不消费帧，恢复可见后直接显示。两种模式的细节与统计口径见 [docs/napi-contract.md](../docs/napi-contract.md) 的「零拷贝（Surface 模式）视频路径」。
 - **`app/native/sunshine_audio.cxx`**：libopus 多流解码 → 交织 S16 PCM → 环形缓冲（约 0.5 秒，满时丢最旧）→ `OH_AudioRenderer` 拉模式写回调；约 80 ms 预缓冲，欠载后退回预缓冲，解码失败只计数限频记日志。
 - **依赖与脚本**：`scripts/fetch-moonlight.sh` 按固定提交拉 moonlight-common-c 并校验 enet / nanors 子模块；`scripts/build-sunshine-deps.sh ohos` 用固定 OHOS SDK 交叉编译成 AArch64 静态 PIC 归档，装到 `.work/sunshine-deps/ohos/prefix`。`app/native/CMakeLists.txt` 的 OHOS 目标定义 `TIANGUAN_WITH_SUNSHINE=1` 并静态链接 `libmoonlight-common-c.a` / `libenet.a` / `libopus.a` 与 AVCodec 系统库（`native_media_vdec` / `native_media_core` / `native_media_codecbase` / `native_buffer`）；前缀缺失时编译或链接直接失败，不会静默回退到 VNC 循环。host 目标不编译 Sunshine，`protocol=sunshine` 在 host 上明确失败。
+
+### 渲染器生命周期（跨窗口存活，2026-11-28）
+
+- **问题（V-B1）**：零拷贝（Surface 模式）下解码器把帧写进 `OH_NativeImage` 的窗口，渲染线程持有这条外部纹理源。旧实现里页面重开（手机「气泡 → 主列表 → 卡片打开」）或 XComponent 表面重建会销毁渲染器，外部源随渲染器释放，解码器继续向已失效的窗口提交，画面永久黑屏，只能等重新建立串流（重连）才恢复。
+- **现行为**：只要渲染线程还持有活着的零拷贝源，`detachRenderSurface` 就不再销毁线程——线程进入**无窗待命**（切 1x1 pbuffer 保住 EGL 上下文，`OH_NativeImage` 与解码器绑定的生产者窗口都不动，不取帧、不绘制、不 swap），下一次 `attachRenderSurface` 把新表面换绑到同一条线程。解码器的输出窗口自始至终不变，页面重开 / 表面重建后画面不等重连即可恢复。
+- **挂起（页面不可见）不是回退条件**：渲染线程因页面隐藏而 park 时仍接受建源命令（控制命令会叫醒它，EGL 上下文保持 current），建好后重新 park、不取帧、不 swap；页面恢复可见后直接消费零拷贝帧。原生 `renderCreateExternalSource` 的拒绝条件是 `stopRequested` / `retiring` / `loopFinished` / `surfaceLost`（表面等待 attach 超过 10 秒或建源命令槽被占用同样失败）；只有无窗待命、线程停止/退役或解码器 `SetSurface` / `Configure` / `Prepare` 失败才回退 Buffer 模式。
+- **无窗待命与自动重试**：换绑暂时失败（窗口尺寸或交换连续报错）时保留重试目标，无窗待命期间每 100 ms 自动重试一次，恢复不依赖宿主再 attach 一次。
+- **窗口身份核对**：detach 带 `surfaceId`（ArkTS 传 attach 收到的十进制字符串），按「待绑 / 在途换绑 / 重试目标 / 已绑定」完整目标集合裁决；不命中任何目标、且线程还绑着别的活表面时，视为迟到的旧窗口通知——只记日志、返回 `OK:IGNORED`，不会把新窗口标成丢失，也不会摘表。
+- **并发修正**：建源命令带身份（`taskId`；命令被放弃时渲染线程自行回滚，不发布生产者窗口），释放带源代次（迟到的释放请求只记日志，绝不销毁后来的源），EGL 上下文丢失（`EGL_CONTEXT_LOST`）直接按失败处理，不带着坏上下文继续呈现。
+- **边界**：VNC / RDP（`externalOwned=false`）与 Sunshine 的 Buffer 回退路径行为不变：detach 仍置停止请求、摘表并异步回收。只有持活源的 Surface 模式线程跨窗口存活；源被释放或线程失败/停止后，attach/detach 回到原有的「替换 + 新建」逻辑。接口与返回值见 [docs/napi-contract.md](../docs/napi-contract.md) 的「原生渲染器 detach（表面身份核对）」。
 
 ### 协议与会话
 
@@ -425,8 +435,17 @@ GL 模式下远程画面支持双指手势：两指捏合缩放、两指拖动�
 
 - 默认开启，连接表单可关；关闭后分辨率仍由画质档位决定、画面等比缩放。主机侧需 Sunshine 打开 `dd_configuration_option`，否则主机不切分辨率，客户端只能把画面缩放到窗口大小。
 - 内置 74 条主机模式表（16:9 / 16:10 / 3:2 / 4:3 / 21:9 / 32:9 / 竖屏 / 手机 / 平板 / 折叠屏），按「黑边面积最小 + 缩放最接近 1:1」为目标窗口选档，目标尺寸不一定等于窗口像素；拖动、最大化、全屏后停稳 700 ms 触发一次，防抖期间只保留最后一个目标。
-- 调整过程：会话进入 `state=reconnecting` 且状态 JSON 出现 `resize: {width, height}`，界面显示「正在按窗口调整分辨率…」；原生停流后直接 `/resume` 以新尺寸续播（实测停流 → 首帧约 11.4 秒），`/resume` 失败才退回 `/cancel` → 等空闲 → `/launch`。一次调整约 13–15 秒，其中约 9 秒是主机切换显示配置的固有耗时；整次调整计入本会话，不计入「主机结束且无画面」的自动重连次数。
+- 调整过程：会话进入 `state=reconnecting` 且状态 JSON 出现 `resize: {width, height}`，界面显示「正在按窗口调整分辨率…」；原生停流后直接 `/resume` 以新尺寸续播，`/resume` 失败才退回 `/cancel` → 等空闲 → `/launch`。本轮把 `/resume` 改用专用 15 秒超时的 client + 有限重试（12 秒预算、500 ms 退避、最多 8 次），消除「`/resume` 超时 → cancel → RTSP 握手连败」的连锁：PC 真机三次重启均首次 `/resume ok`（主机侧 8.9–10.0 秒），从 resize 请求到新流首帧 11.7–12.5 秒（此前约 20 秒），全屏 / 退出全屏从点击到画面恢复约 14 秒；其中约 9 秒是主机切换显示配置的固有耗时。整次调整计入本会话，不计入「主机结束且无画面」的自动重连次数。
 - 码率随像素比缩放：`base × (像素比)^0.8 × (HEVC ? 0.7 : 1)`，四舍五入到 1000 kbps 后钳在 15–80 Mbps，帧率与编码不变。
+
+### 应用退后台暂停 / 回前台续播（仅非 2in1，2026-11-28）
+
+- **原因**：手机等非 2in1 设备上，应用整体退到后台后系统会施加后台网络约束并冻结进程（应用没有长时任务），串流套接字被本机中止（`errno 103` = `ECONNABORTED`），串流以错误终止、回前台只能重连。2026-11-28 手机实测（PLA-AL10，同 `vb1fix7` 包）：退后台后系统日志出现 `ConstrainedNetwork AppStateChanged`，约 3 秒后 `Freeze pid … success` / `FROZEN_AFTER_ENTER_BG`，约 8 秒后主机 Sunshine 日志 `CLIENT DISCONNECTED`；客户端以错误码 103 结束（`phase connected -> reconnecting`），回前台自动重连；两次实测中第一次回前台还连带了一次 1260×2720 的分辨率重启。
+- **行为**：由 **EntryAbility** 在 `onCreate` 注册 `ApplicationContext` 的 `applicationStateChange` 监听（`onDestroy` 注销），后台/前台事件对每个活会话调用 `pauseSunshineStream` / `resumeSunshineStream`（原生按 `protocol=sunshine` 过滤；调用条件为 `deviceType !== '2in1'`，PC 的后台行为不变）。监听放在 Ability 而不是页面：会话可以比页面活得久（重开 / 关窗的间隙 Session 仍在；「气泡 → 主列表」时页面只是被挂起、渲染线程 park）；页面可见性不能代替应用前后台（「气泡 → 主列表」也会让会话页隐藏，但应用仍在前台，不得暂停）。
+- **暂停**：停流但**不发 `/cancel`**（主机上的应用继续运行），会话保持 `state=connected`、状态 JSON 出现 `streamPaused: true`、`error` 为「已暂停（应用在后台）」。后台期间不发起任何控制面请求（不新起流、不 `cancel + launch`）；会话线程领取续播请求时若应用仍在后台，就丢弃该续播、保持暂停（快速「后台 → 前台 → 后台」不会在后台完成 `/resume`）；之后的后台事件也能撤销尚未被领取的续播。
+- **续播**：回前台走与分辨率调整相同的 `/resume` 路径（专用 15 秒超时 client + 有限重试），`/resume` 失败才回退 `cancel + launch`，且只在应用仍在前台时回退；成功后按原尺寸与码率起新流并清除 `streamPaused`。页面只是不可见（挂起、会话页仍存在）时照常续播，新流仍是零拷贝 Surface 模式；会话页已销毁（`windowOpen=false`，没有 surface）时只清后台意图、不排续播，等用户点「打开」、表面就绪后由页面续播，避免无 surface 时落入 Buffer 模式。`onPageShow` 只在平台漏发前台事件时，按进程级 `AppStorage` 前台标志补一次续播。
+- **实测（2026-11-29，PLA-AL10，`vb1fix14`）**：Home 后 1.0–1.6 秒暂停生效（1.43 / 1.44 / 1.50 秒；较早一轮页面已销毁时 1.06 秒）；回前台 `/resume` 60–100 毫秒（73 / 74 / 75 毫秒），新流为零拷贝 `surface mode (zero-copy)`；续播后 20–30 秒内 `resize request` 0 次（此前版本会在续播后误触发一次约 15 秒的分辨率重启，已修）。
+- **边界**：只对 Sunshine 会话生效，状态字段与契约见 [docs/napi-contract.md](../docs/napi-contract.md) 的「应用前后台与串流暂停（Sunshine）」；VNC / RDP 不适用（原生按协议过滤）。
 
 ### 光标（2026-11-28）
 
@@ -456,9 +475,9 @@ GL 模式下远程画面支持双指手势：两指捏合缩放、两指拖动�
 
 ### 验证边界（2026-11-27 / 11-28，鸿蒙 PC SLM-W32 + Windows 主机 Sunshine）
 
-- **已验证**：配对一次成功；默认均衡档协商到 HEVC 1920×1080@60，首帧约 2 秒；H.264 与 HEVC 均出画；键盘可解锁 Windows 锁屏、鼠标可用（用户实测）；音频可听，20 Mbps 时为高音质档（约 200 包/秒、每声道 256 kbps）；强杀应用后重连自动接管残留会话（约 4 秒出画）；档位切换生效；VNC 卡片回归正常。2026-11-28 追加（同机同主机）：零拷贝 3000×2000 全屏 CPU 转换 25.6 ms→0、送解码到出帧 P95 82–94 ms→4–5 ms；跟随窗口分辨率拖动 / 最大化 / 全屏三步，远端与目标一致、无黑边，每次 13–15 秒；有线与蓝牙 Xbox Series 手柄，《暗黑破坏神 2》内按键、双摇杆、扳机与十字键可用；全黑 3 秒提示与最多 3 次自动重连；两级菜单 Symbol 图标居中 ≤1 px；延迟度量（输入侧约 1 ms）。
+- **已验证**：配对一次成功；默认均衡档协商到 HEVC 1920×1080@60，首帧约 2 秒；H.264 与 HEVC 均出画；键盘可解锁 Windows 锁屏、鼠标可用（用户实测）；音频可听，20 Mbps 时为高音质档（约 200 包/秒、每声道 256 kbps）；强杀应用后重连自动接管残留会话（约 4 秒出画）；档位切换生效；VNC 卡片回归正常。2026-11-28 追加（同机同主机）：零拷贝 3000×2000 全屏 CPU 转换 25.6 ms→0、送解码到出帧 P95 82–94 ms→4–5 ms；跟随窗口分辨率拖动 / 最大化 / 全屏三步，远端与目标一致、无黑边，从 resize 请求到新流首帧 11.7–12.5 秒（此前约 20 秒）；有线与蓝牙 Xbox Series 手柄，《暗黑破坏神 2》内按键、双摇杆、扳机与十字键可用；全黑 3 秒提示与最多 3 次自动重连；两级菜单 Symbol 图标居中 ≤1 px；延迟度量（输入侧约 1 ms）。
 - **未实现**：剪贴板（Moonlight 协议没有剪贴板通道，common-c 也没有对应收发接口）、手柄震动（鸿蒙没有震动输出通道，`rumble` 回调只记日志）、手机 / 平板上的手柄、相对鼠标、UTF-8 文本直接输入（common-c 有 `LiSendUtf8TextEvent`，未接）、AV1、HDR / 10-bit（P010 被显式跳过）、应用列表选择（只能按标题匹配，表单不列出 `/applist`）。
-- **未验证**：手机 / 平板、长稳、多会话（进程级单例本身限制同时只有一路）、网络中断类的退避重连（主机结束类已验，纯网络中断未单测）、5.1 / 7.1 声道、蓝牙手柄在其它系统版本上的映射完整性、有线手柄的震动。
+- **未验证**：平板（手机已于 2026-11-28 验证，见「验证边界」）、长稳、多会话（进程级单例本身限制同时只有一路）、网络中断类的退避重连（主机结束类已验，纯网络中断未单测；应用退后台的 103 已由暂停/续播规避，见「应用退后台暂停 / 回前台续播」）、5.1 / 7.1 声道、蓝牙手柄在其它系统版本上的映射完整性、有线手柄的震动。
 
 ### 已知限制与排查提示
 
@@ -498,7 +517,7 @@ GL 模式下远程画面支持双指手势：两指捏合缩放、两指拖动�
 
 ### 画面
 
-- 默认呈现路径：`XComponent(SURFACE)` + 原生 EGL/GLES 渲染线程（`USE_GL_RENDER = true`，每会话一条，`app/native/render.cxx`）。`attachRenderSurface(sessionId, surfaceId, startSuspended)` 把 surface 绑定到该会话的原生渲染器，surface 重建/销毁或页面释放时 `detachRenderSurface(sessionId)`；窗口隐藏时 `suspendRenderSurface(sessionId, true)` 停住渲染线程，恢复可见时置 false 并请求一次全帧。GL 模式下 ArkTS **不调用** `takeFrame`，原生渲染线程是唯一帧消费者，避免两条路径同时分配纹理。
+- 默认呈现路径：`XComponent(SURFACE)` + 原生 EGL/GLES 渲染线程（`USE_GL_RENDER = true`，每会话一条，`app/native/render.cxx`）。`attachRenderSurface(sessionId, surfaceId, startSuspended)` 把 surface 绑定到该会话的原生渲染器，surface 重建/销毁或页面释放时 `detachRenderSurface(sessionId, surfaceId, reason?)`：`surfaceId` 优先传 `attachRenderSurface` 收到的那个十进制字符串（surface id 是 uint64，JS number 在 > 2^53 时会把相邻 id 取成同一个值），`0` 表示不核对；持源的渲染线程在 detach 时无窗待命、attach 时换绑（见「Sunshine 接入（2026-11-27）」的「渲染器生命周期（跨窗口存活）」）；窗口隐藏时 `suspendRenderSurface(sessionId, true)` 挂起渲染线程的取帧与绘制（控制命令仍会执行），恢复可见时置 false 并请求一次全帧。GL 模式下 ArkTS **不调用** `takeFrame`，原生渲染线程是唯一帧消费者，避免两条路径同时分配纹理。
 - 原生取帧与上传：渲染线程经 `takeFrameStruct` 读该会话的 BGRA 镜像（与 `takeFrame` 同一把 pix 锁、同一交付基线与 `takenVersion`/`pixEpoch` 语义，但不序列化 JSON），只把自上次成功交付以来的变化矩形拷入 staging。首帧、整帧或分辨率变化时用 `glTexImage2D` 重建整幅纹理，否则 `glTexSubImage2D` 只上传变化矩形；全程一张纹理。BGRA 字节按 `GL_RGBA` 上传，fragment shader 用 `vec4(texel.bgr, 1.0)` 还原颜色。contain 缩放与黑边每帧按 `eglQuerySurface` 的实际尺寸重算；`eglSwapInterval(1)` 跟随 vsync，没有新版本时 4 ms 轮询且不 swap。
 - 状态轮询：GL 模式前台每 250 ms 轮询 `sessionStatus(sessionId)`（JSON），驱动状态文本、指纹确认面板、光标形状/版本与剪贴板版本；Canvas 模式保持 30 ms。输入映射与本地光标位置改用 `renderStats()` 的 `texWidth/texHeight`（实际呈现的纹理尺寸），远端分辨率变化时立即对齐，不等状态轮询。页面/窗口不可见时降为 1 s 只读状态，释放按键/按钮并 park 原生渲染器。
 
@@ -583,7 +602,7 @@ PC、手机与平板都可以让远端桌面跟随会话窗口大小改变分辨
 - **构建要求**：RDP 的动态分辨率需要 FreeRDP 依赖编入 disp 通道。`scripts/build-rdp-deps.sh` 已改为打开该通道（`-DCHANNEL_DISP=ON`、client 侧 ON、server 侧 OFF），并在校验段断言 `libfreerdp-client3.a` 含 `disp_main.c.o` / `disp_common.c.o`、`config.h` 定义 `CHANNEL_DISP` 与 `CHANNEL_DISP_CLIENT` 且未打开 `CHANNEL_DISP_SERVER`，防止依赖重建时静默丢掉它。打包必须使用含该接口的原生库，即 `bash app/build.sh <libtianguan_diag.so 路径>`。
 - **诊断**：hilog 关键字 `remote resize request`（形态 `form=pc|mobile`、本次画面区域物理像素 `area`、上一次请求时的画面区域物理像素 `prevArea`、发出的目标与请求前远端尺寸，旋转前后可直接对照）、`remote resize settled`（成功与前后尺寸）、`remote resize attempt failed`（超时 / 接口失败时的 `target=WxH`、`reason=` 与不同目标累计 `failures=N/3`）、`remote resize follow disabled`（停用原因与 `lifetime=permanent|generation`）、`remote resize follow paused`（`reason=multi-session count=N`，同一 VNC 端点会话数升到 ≥2）、`remote resize follow resumed`（降回 1 个会话）、`remote resize follow reset for reconnect`（generation 变化后清掉旧连接的已请求目标与失败计数）与 `remote resize follow re-enabled for reconnect`（重连解除代次停用）；另有 `remote fullscreen`、`remote bubble menu` 与 FreeRDP 的 `disp:` 通道日志。
 
-## 验证边界（2026-11-27；p2–p6：分辨率跟随的重连 / 超时 / 多会话，手机主列表与 PC 最小化冒烟）
+## 验证边界（2026-11-27；p2–p6：分辨率跟随的重连 / 超时 / 多会话，手机主列表与 PC 最小化冒烟；2026-11-28 追加 Sunshine 零拷贝重开与后台暂停实测；2026-11-29 追加暂停/续播、挂起建源与 PC 拖窗重启最终验收）
 
 设备为 SLM-W32（HarmonyOS 7.0.0.111 / API 26，调试签名，`192.168.50.180:43833`）与手机 PLA-AL10（`192.168.50.199:37193`，屏幕 1316×2832、density 3.5，即 376×809 vp）。以下按“真机验证过”和“未做/受限”分开，避免把构建通过当成功能通过。
 
@@ -617,9 +636,16 @@ PC、手机与平板都可以让远端桌面跟随会话窗口大小改变分辨
 - **重连后重新评估并允许同一目标再次请求（2026-11-27，p2，PC SLM-W32 display 0，RDP 12）**：RDP 12 动态改分辨率后约 0.25 s 出现服务端 `ERRINFO_GRAPHICS_SUBSYSTEM_FAILED` 并自动重连；重连后 hilog 出现 `remote resize follow reset for reconnect`，随后对同一目标（1620×1024）重新 `remote resize request` 并 settled，画面不再留边，主路径通过。4 次新建连接中 3 次自然触发了这种报错重连。同一轮还测到服务端应用新尺寸偏慢：一次 request→settled 2.94 s，另一次恰在 3.000 s 被判 `no-size-change-within-timeout` 并永久停用（本版据此把超时放宽到 5 秒、并把这类停用改为按连接代次）。证据目录 `.work/multisession-verify/`（p2-*，不入库）。
 - **超时 5 秒与代次级停用的真机结果（2026-11-27，p3，PC SLM-W32 display 0，RDP 12 + VNC 62）**：RDP 12 五轮中 3 轮正常；1 轮重连后重新请求 5 秒无响应、1 轮连续快速改 8 次尺寸后最后一次 5.001 秒未结算，两次都正确记为 `lifetime=generation`、**0 次 permanent**；VNC 62 回归通过。p3 也暴露了新的问题：慢服务端上超时一次后，本代次内再拖窗口也不再请求、画面持续留边（重连不是随时会发生），本版据此把超时 / 接口失败改为「按不同目标累计 3 次才停用本代次」（此前是首次失败即停用）；该新规则已在 p4 部分实测（见下一条 p4 记录）。证据目录 `.work/multisession-verify/`（p3-*，不入库）。
 - **按目标计数的失败规则（2026-11-27，p4，PC SLM-W32 display 0，RDP 12 + VNC 62）**：包 `.work/tianguan-signed/tianguan-1.0.0-debug-multisession-p4-signed.hap`。RDP 12 五轮 **5/5 正常**，最终远端 = 目标 1620×1024、无留边；其中 2 次服务端图形错误自然重连，重连后都重新请求并 settled（2.69 s、2.94 s）；`attempt failed` 0、`follow disabled` 0。新规则的实证：另一会话构造出一次超时 → `remote resize attempt failed target=1620x1024 reason=no-size-change-within-timeout failures=1/3`，**没有** follow disabled，窗口继续可用；但 1.75 秒后服务端自然重连，失败集合按设计清零，所以「同一连接内超时后拖到新尺寸再试」「失败尺寸不再重试」未能在同一代次内实测（之后 78 次改窗口未能再构造出超时）。全轮 request=128 / settled=127（唯一未结算即上述失败请求）。`failures=3/3` 后的代次停用与 `rejected` 的永久停用本轮未出现，未实测。VNC 62 回归通过（单窗口照常跟随；第二会话暂停；关闭后 resumed 并请求一次 settled）。证据目录 `.work/multisession-verify/`（p4-*，不入库）。
+- **Sunshine 零拷贝页面重开（V-B1）修复（2026-11-28，手机 PLA-AL10）**：包 `.work/tianguan-signed/tianguan-1.1.0-debug-vb1fix7-signed.hap`（sha256 `821106c1…`）。「气泡 → 主列表 → 卡片打开」4 遍（含 10 秒 / 30 秒等待与快速打开）：均在 0.5–1.6 秒恢复画面、无需重连、会话保持 `connected`；重开期间没有第二次建源、也没有解码器重启（重开窗口内 `surface source created` 0 条）、没有错误码 103；3 次带 INFO 日志的重开都走 `detach surface: renderer stays alive headless` → `surface rebound`（0.15 / 0.62 / 0.52 秒），解码器未重启、输入照常转发。证据 `.work/vb1-accept/phone-INDEX.md`（同目录日志与截图，不入库）。
+- **分辨率跟随 `/resume` 修复（2026-11-28，PC SLM-W32，Sunshine 主机）**：同包。全屏 / 退出全屏 / 拖窗三次分辨率重启均**首次** `/resume ok`（主机侧 9.9 / 10.0 / 8.9 秒），从 resize 请求到新流首帧 12.5 / 12.3 / 11.7 秒（此前约 20 秒），`falling back to cancel + launch` 与 `stage failed: RTSP handshake` 均为 0；最小化 →「打开」原地恢复（同 WinId、帧数接着涨，无 `surface lost` / `rebind`）；最小化状态下断开释放干净（`surface source released`、无 `release not acknowledged within 2s`、进程存活）；VNC 62 连断回归通过。证据 `.work/vb1-accept/pc-INDEX.md`（同目录日志与截图，不入库）。
+- **手机后台限制实测（2026-11-28，PLA-AL10，同包）**：Home 退后台后系统日志 `ConstrainedNetwork AppStateChanged`（21:12:47）、约 3 秒后 `Freeze pid: 57350 success` / `FROZEN_AFTER_ENTER_BG`，约 8 秒后主机 Sunshine 日志 `CLIENT DISCONNECTED`（21:12:56）；客户端以错误码 103 结束（`phase connected -> reconnecting`）并自动重连；两次实测中第一次返回前台还连带一次 1260×2720 的分辨率重启（随后再次重连）。回前台系统日志有 `Thaw pid: 57350`。这就是新增暂停/续播的直接原因。证据 `.work/vb1-accept/phone-INDEX.md`（同目录日志，不入库）。
+- **Sunshine 暂停/续播与挂起建源最终验收（2026-11-29，手机 PLA-AL10）**：包 `.work/tianguan-signed/tianguan-1.1.0-debug-vb1fix14-signed.hap`（sha256 `a391fa63…`）。重开回归（气泡→主列表→打开）：点击→`render resumed` 0.63 秒、画面 ≤1.9 秒恢复（`surface rebound`），无第二次建源、无错误码 103。Home→暂停：1.43 秒生效；回窗口→`/resume ok` 74 毫秒→新流 `surface mode (zero-copy)`；续播后 20–30 秒内 `resize request` 0 次（此前版本会在续播后误触发一次约 15 秒的分辨率重启，已修）。主列表→Home→回前台（停在主列表，会话页挂起）：自动续播、新流仍为零拷贝（两遍），`using buffer mode` / `surface source unavailable` 均 0；点「打开」≤1.9 秒出画面（`render resumed` 0.56 / 0.62 秒）。本次 3 次暂停/续播（P3 一次、P4 两遍）：错误码 103、`falling back to cancel + launch`、续播流程内 `stage failed: RTSP handshake`、`surface source unavailable`、崩溃关键字均为 0。较早一轮（`vb1fix12`，`.work/vb1-accept2/`）已验证页面销毁后按 Home 仍能暂停（1.06 秒），并做过两轮快速前后台切换（均正常、最终为活流）。证据 `.work/vb1-accept4/phone-INDEX.md`（同目录日志与截图，不入库）。
+- **Sunshine PC 最终验收（2026-11-29，PC SLM-W32）**：包 `.work/tianguan-signed/tianguan-1.1.0-debug-vb1fix14-signed.hap`（sha256 `a391fa63…`）。拖窗触发分辨率跟随重启：`resize via /resume ok (attempt 1, 11122 ms)`，每次重启建源恰好 1 次，新流 `surface mode (zero-copy) 768×1024`，从 resize 请求到新流首帧 12.5 秒；重启流程内 `falling back to cancel + launch`、`stage failed: RTSP handshake`、`surface source create refused`、`window errors while holding a live source`、`EGL context lost` 均为 0。全屏 / 退出全屏本轮窗口在内屏（2472×1608），目标模式与当前同为 2400×1600，按设计未触发重启（重启代码路径与拖窗相同）。最小化 →「打开」同 WinId 原地恢复、帧数接着涨；最小化状态下断开 `surface source released`、无 `release not acknowledged`；VNC 62 连→最小化→打开→断开正常，无 surface lost / rebind。2in1 上 `pause requested` / `stream paused` / `resume requested` 全程 0 条（暂停/续播仅非 2in1，符合设计）；进程号不变、崩溃关键字 0。证据 `.work/vb1-accept2/pc-INDEX.md`（同目录日志与截图，不入库）。
 
 ### 未做 / 受限
 
+- **暂停/续播与 detach 身份核对的真机回归（2026-11-29，已完成）**：暂停/续播、`detachRenderSurface` 的身份核对与后续并发修正（建源命令身份、释放源代次、挂起中建源、EGL 上下文丢失即失败）已通过独立静态复审（Astra，结论「可提交」）。`vb1fix14` 最终包**手机与 PC 两轮均已完成**：手机见上「Sunshine 暂停/续播与挂起建源最终验收」，PC 见上「Sunshine PC 最终验收（2026-11-29，PC SLM-W32）」。PC 轮覆盖拖窗 `/resume` 重启、最小化 → 打开原地恢复、最小化中断开释放、VNC 连断回归与 2in1 上暂停/续播 0 次；全屏 / 退出全屏在内屏（2472×1608）与当前流同为 2400×1600，按设计未触发重启，该入口的 `/resume` 未单独取证（与拖窗共用同一代码路径）。
+- **首连阶段主机未就绪时 RTSP 握手连续失败（2026-11-29，PC 观察到，既有行为）**：主机刚拉起应用、端口未就绪时，首连的 RTSP 握手可连续失败 16 次（07:18:14–07:19:16，约 60 秒），由既有 1 秒退避重试兜住，用户回主列表重连后成功；失败全部在首连阶段，不在分辨率 / 暂停重启流程内。后续项：评估起流前先等主机就绪，或缩短这段重试预算，避免一次连接长时间卡住。
 - **悬浮气泡与径向菜单（p4 / p5 / p6 已通过；剩余未测）**：p4 的 PC + 手机常规项、p5 的手机「主列表」、p6 的 PC 最小化冒烟均已通过（见「已真机验证」）。尚未覆盖：RDP 会话上的气泡菜单、多会话并发、真实人手悬停 / 点击（全程 `uinput` / `uitest uiInput` 注入）；手机横竖屏切换 / 平板形态未测；全屏态下第二个按钮的悬停提示未抓到（点击生效，窗口态三个提示均已取到）；窗口最外侧若干像素是系统的窗口缩放边框，距窗口边 7 px 处仍会被系统接管（10 px 及以内侧可靠），贴边请从气泡鼓出部分抓取；「鼠标按下发现上次抬起丢失」的兜底本轮 0 次触发、尚未实测；手机进程只输出 W 级日志，D / INFO 级「吞事件 / 远端指针」行未落盘，手机「点画面只收起菜单」以 dumpLayout、截图差分与窗口状态为证；真实物理鼠标手感未测（仅注入）。取证限制：PC 本轮 hilog 抓不到任何天关进程日志行，结论依赖 WMS / dumpLayout / 像素测量。
 - **PC 冷启动后第一次点「连接」只取到焦点（既有现象，未处理）**：两次观察到冷启动后第一次点主列表「连接」只让主窗口取焦、第二次才真正连接（`p4b-20/21`）；与本轮气泡 / 菜单无关，属已有的主窗口焦点 / 时序现象，未在本轮处理。
 - **主窗口隐藏态从托盘打开会话**：会话窗口正常出现且在最先，但平台会顺带拉起主窗口并显示在会话窗口后面（不遮挡，属外观限制）。曾尝试抑制/收回，真机上会导致会话窗口不可见，已回滚（详见「多会话与窗口」）。

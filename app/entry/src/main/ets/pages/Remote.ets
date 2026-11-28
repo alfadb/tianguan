@@ -80,16 +80,19 @@ import { display, window } from '@kit.ArkUI';
 import {
   copyCursor, forgetTrustedFingerprint, parseFrameMeta, reconnectSession, releaseSessionInput,
   requestFullFrame, requestDesktopSize, sendKey, sendPointer, sessionStatus, submitPin,
+  pauseSunshineStream, resumeSunshineStream,
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
   syncRemoteLockState, setRemoteCursorHidden, logLine, releaseGamepad, sendGamepadState,
-  SESSION_STATE_CONNECTED, SESSION_STATE_FAILED, SESSION_STATE_TRUST_REQUIRED,
+  SESSION_STATE_CONNECTED, SESSION_STATE_DISCONNECTED, SESSION_STATE_FAILED,
+  SESSION_STATE_TRUST_REQUIRED,
   SESSION_STATE_PAIRING_REQUIRED, SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_ERROR_PAIR_FAILED
 } from '../diag/SessionApi';
 import type { CursorInfo, FrameMeta, SessionStatus } from '../diag/SessionApi';
 import {
   findSession, markWindowOpen, closeSessionById,
-  addSessionsListener, removeSessionsListener, vncEndpointSessionCount
+  addSessionsListener, removeSessionsListener, vncEndpointSessionCount,
+  APP_FOREGROUND_KEY
 } from '../model/SessionRegistry';
 import type { SessionsChangeListener } from '../model/SessionRegistry';
 import {
@@ -702,6 +705,15 @@ struct Remote {
   /** Sunshine only: the reconnect is a requested resolution change (status.resize). */
   @State private reconnectingResizeHint: boolean = false;
   /**
+   * Sunshine only: the backend paused the stream because the application moved
+   * to the background (status.streamPaused). On a non-2in1 device the OS
+   * constrains and freezes a background process a few seconds later and the
+   * stream socket dies, so the page pauses it explicitly and resumes on
+   * foreground. Page visibility is NOT used for this (going back to the
+   * connection list also hides the page while the app stays in the foreground).
+   */
+  @State private streamPaused: boolean = false;
+  /**
    * Sunshine only: native status.pictureBlack is true while the decoded picture
    * has been continuously black (or no frame arrived) for >= 3 s, which usually
    * means the Windows host has no logged-in console session (an RDP session
@@ -969,14 +981,18 @@ struct Remote {
   private sunshineLastTargetW: number = 0;
   private sunshineLastTargetH: number = 0;
   /**
-   * Picture area reported by the ONE first connection of this window. That is
-   * the "first size report": the stream already runs at the configured
-   * sunshineWidth/Height, so this exact area must not restart it. Later
+   * Host display mode (w x h) selected for the picture area of the ONE first
+   * connection of this window. That is the "first size report": the stream
+   * already runs at the configured sunshineWidth/Height, so a size event that
+   * maps to this same mode must not restart it. The comparison is by MODE, not
+   * by area: coming back from the background re-reports an area a pixel or two
+   * off, which looked like a resize while selecting the same mode. Later
    * connections (network drop / host end / our own resize restart) clear it and
    * re-evaluate immediately on `connected` instead (see applyStatus).
+   * 0 means "do not skip".
    */
-  private sunshineSkipAreaW: number = 0;
-  private sunshineSkipAreaH: number = 0;
+  private sunshineSkipTargetW: number = 0;
+  private sunshineSkipTargetH: number = 0;
   /** True once this window has completed its very first connection. */
   private sunshineFirstConnectionDone: boolean = false;
   private lastTouchX: number = -1;
@@ -1164,7 +1180,7 @@ struct Remote {
     };
     this.glController.onSurfaceGone = (surfaceId: string): void => {
       if (this.glAttachedSurfaceId === surfaceId) {
-        this.detachRendererSurface('surface-destroyed');
+        this.detachRendererSurface('surface-destroyed', surfaceId);
       }
     };
     this.bootstrap();
@@ -1172,6 +1188,12 @@ struct Remote {
 
   onPageShow(): void {
     this.setPageVisible(true);
+    // 兜底：平台偶尔漏发 onApplicationForeground，streamPaused 会一直停着。
+    // 页面重新可见时，若串流仍被应用级后台事件暂停、会话仍是 connected 且
+    // 应用已回到前台，就补一次续播。应用级前后台事件本身只由 EntryAbility
+    // 处理（见 EntryAbility 的 applicationStateChange 监听）；onPageHide 不做
+    // 对称的暂停：从会话窗口回到连接列表时页面也会隐藏，但应用仍在前台。
+    this.resumePausedStreamAfterShow();
     // Re-shown window: put keyboard focus back on the session container so the
     // key probe and onKeyPreIme keep receiving events.
     this.requestViewFocus();
@@ -1179,6 +1201,31 @@ struct Remote {
 
   onPageHide(): void {
     this.setPageVisible(false);
+  }
+
+  /**
+   * Process-level foreground state, written by EntryAbility's
+   * ApplicationContext listener into AppStorage. Remote does NOT register its
+   * own application listener any more: a session may outlive this page
+   * ("bubble → list → reopen"), and a page-scoped listener would miss the Home
+   * press for that session.
+   */
+  private isAppInForeground(): boolean {
+    return AppStorage.get<boolean>(APP_FOREGROUND_KEY) !== false;
+  }
+
+  /** Page-visible fallback for a missed onApplicationForeground. */
+  private resumePausedStreamAfterShow(): void {
+    if (this.pcUi || !this.sunshineProtocol || this.disposed ||
+        this.sessionId.length === 0 || !this.streamPaused ||
+        this.lastState !== SESSION_STATE_CONNECTED || !this.isAppInForeground()) {
+      return;
+    }
+    if (resumeSunshineStream(this.sessionId)) {
+      this.streamPaused = false;
+      hilog.info(DOMAIN, TAG, 'remote 页面重新可见，补一次续播 session=%{public}s',
+        this.sessionId);
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -1298,7 +1345,7 @@ struct Remote {
     this.statsGeometryValid = false;
     this.detachWindowEvents();
     this.stopSessionsListener();
-    this.detachRendererSurface('teardown');
+    this.detachRendererSurface('teardown', this.glAttachedSurfaceId);
     this.dropFramePixels();
     this.releaseCursorPixelMap();
     if (this.sessionId.length === 0) {
@@ -2619,9 +2666,10 @@ struct Remote {
 
   /**
    * Asks the backend to restart the stream at the host mode that best matches
-   * the picture area. Guards: connected only, not the first size report of the
-   * page's first connection, >= 2 s since the previous request, and the target
-   * must differ from both the last request and the current stream size.
+   * the picture area. Guards: connected only, not a report that maps to the
+   * skip target of the page's first connection, >= 2 s since the previous
+   * request, and the target must differ from both the last request and the
+   * current stream size.
    */
   private maybeRequestSunshineSize(): void {
     if (this.disposed || this.sessionId.length === 0 || !this.sunshineProtocol ||
@@ -2637,13 +2685,18 @@ struct Remote {
     if (area.length !== 2) {
       return;
     }
-    if (this.sunshineSkipAreaW > 0 && this.sunshineSkipAreaH > 0 &&
-        Math.abs(area[0] - this.sunshineSkipAreaW) <= FOLLOW_TOLERANCE_PX &&
-        Math.abs(area[1] - this.sunshineSkipAreaH) <= FOLLOW_TOLERANCE_PX) {
-      // The size report that came with the window's very first connection: the
-      // stream already runs at the configured sunshineWidth/Height, so
-      // restarting it would be churn. Later connections clear the skip area and
-      // are re-evaluated on connect.
+    const target = selectSunshineMode(area[0], area[1]);
+    if (target.width <= 0 || target.height <= 0) {
+      return;
+    }
+    if (this.sunshineSkipTargetW > 0 && this.sunshineSkipTargetH > 0 &&
+        Math.abs(target.width - this.sunshineSkipTargetW) <= FOLLOW_TOLERANCE_PX &&
+        Math.abs(target.height - this.sunshineSkipTargetH) <= FOLLOW_TOLERANCE_PX) {
+      // Same host mode as the window's very first connection: the stream already
+      // runs at the configured sunshineWidth/Height, so restarting it would be
+      // churn. Compared as a mode because a report after coming back from the
+      // background can differ by a pixel or two while selecting the same mode.
+      // Later connections clear the skip target and are re-evaluated on connect.
       return;
     }
     const now = Date.now();
@@ -2653,10 +2706,6 @@ struct Remote {
       // this evaluation. The retry re-checks target vs current stream size, so a
       // just-finished resize restart cannot start another one.
       this.scheduleSunshineResizeFollow(SUNSHINE_RESIZE_MIN_INTERVAL_MS - sinceLast);
-      return;
-    }
-    const target = selectSunshineMode(area[0], area[1]);
-    if (target.width <= 0 || target.height <= 0) {
       return;
     }
     if (this.sunshineStreamW > 0 && this.sunshineStreamH > 0 &&
@@ -2672,9 +2721,9 @@ struct Remote {
     this.sunshineLastRequestMs = now;
     this.sunshineLastTargetW = target.width;
     this.sunshineLastTargetH = target.height;
-    // The first-report skip only ever covers the initial connection's area.
-    this.sunshineSkipAreaW = 0;
-    this.sunshineSkipAreaH = 0;
+    // The first-report skip only ever covers the initial connection's mode.
+    this.sunshineSkipTargetW = 0;
+    this.sunshineSkipTargetH = 0;
     const accepted = requestDesktopSize(this.sessionId, target.width, target.height);
     if (!accepted) {
       hilog.warn(DOMAIN, TAG,
@@ -3160,9 +3209,23 @@ struct Remote {
     // drop whatever transform the previous surface had, so the page and the
     // renderer agree from the first frame on.
     this.resetViewTransform('surface-attached');
+    // If a paused session's status poll ran before this surface existed, its
+    // resume may have been issued while the renderer was still unattached. The
+    // native video setup waits for the source, but retrying here (default
+    // windowVisible=true) makes the "打开" path deterministic and keeps the
+    // zero-copy surface path instead of a Buffer fallback.
+    this.resumePausedStreamAfterShow();
   }
 
-  private detachRendererSurface(reason: string): void {
+  /**
+   * Unbinds the renderer surface. surfaceId is the XComponent surface of the
+   * window this call is about (the one saved from its surface events): native
+   * only honours the detach when it matches the renderer's current binding, so a
+   * late callback from an old window cannot mark the newly attached window as
+   * lost. An empty id means none is known here; pass 0 so native skips the
+   * identity check and behaves as before.
+   */
+  private detachRendererSurface(reason: string, surfaceId: string): void {
     if (!USE_GL_RENDER || this.sessionId.length === 0) {
       return;
     }
@@ -3170,11 +3233,12 @@ struct Remote {
       return;
     }
     this.glAttachedSurfaceId = '';
-    // Native side stops the thread and joins it on a reaper, so this returns
-    // immediately even if a swap is still in flight.
-    const result = detachRenderSurface(this.sessionId);
+    // 原样传 attach 用过的十进制字符串：surface id 是 uint64，Number() 在 > 2^53 时
+    // 会把相邻 id 取成同一个值，身份核对会认错窗口。空串被 native 当作 0：不核对，
+    // 按旧行为处理。
+    const result = detachRenderSurface(this.sessionId, surfaceId, reason);
     hilog.info(DOMAIN, TAG, 'detachRenderSurface reason=%{public}s session=%{public}s' +
-      ' result=%{public}s', reason, this.sessionId, result);
+      ' surface=%{public}s result=%{public}s', reason, this.sessionId, surfaceId, result);
   }
 
   /** Reads the native renderer's snapshot; also gates the first-frame UI. */
@@ -3888,6 +3952,22 @@ struct Remote {
       this.pictureBlackHintVisible = false;
     }
     this.lastState = status.state;
+    // Sunshine only: native streamPaused (absent or false = stream running).
+    // Only meaningful while connected (the native side only emits it there), but
+    // keep the previous value across connecting/reconnecting: a pause->resume
+    // may complete inside one poll interval, and the next connected poll must
+    // still be recognized as "coming back from pause" (see the connect boundary
+    // below). Terminal states clear it.
+    const wasStreamPaused = this.streamPaused;
+    if (this.sunshineProtocol && status.state === SESSION_STATE_CONNECTED) {
+      this.streamPaused = status.streamPaused === true;
+    } else if (!this.sunshineProtocol || status.state === SESSION_STATE_FAILED ||
+               status.state === SESSION_STATE_DISCONNECTED) {
+      this.streamPaused = false;
+    }
+    // A paused connected state that becomes a running connected state without an
+    // observed intermediate reconnect still needs the connect-boundary pass.
+    const resumedFromPause = wasStreamPaused && !this.streamPaused;
     // Sunshine: `resize` is the stream size the backend restarts at, so it IS
     // the current stream size for the dedupe in maybeRequestSunshineSize().
     if (this.sunshineProtocol && status.resize !== undefined) {
@@ -3905,12 +3985,14 @@ struct Remote {
       this.persistSunshineCursorState(this.sunshineLocalCursor, status.remoteCursorHidden);
     }
     // Sunshine connection boundaries. Only the window's FIRST connection skips
-    // its initial size report (the stream already runs at the configured
-    // sunshineWidth/Height). Every later connection — a network drop, the host
-    // ending the stream, or our own resize restart — adopts the negotiated
-    // stream size and re-evaluates once right here, so the stream gets back to
-    // the right mode without the user resizing the window again.
-    if (this.sunshineProtocol && status.state === SESSION_STATE_CONNECTED && !wasConnected) {
+    // the size reports that map to its remembered target mode (the stream already
+    // runs at the configured sunshineWidth/Height). Every later connection — a
+    // network drop, the host ending the stream, or our own resize restart —
+    // adopts the negotiated stream size and re-evaluates once right here, so the
+    // stream gets back to the right mode without the user resizing the window
+    // again.
+    if (this.sunshineProtocol && status.state === SESSION_STATE_CONNECTED &&
+        (!wasConnected || resumedFromPause)) {
       // A fresh connection starts with a clean controller state; the first
       // connected transition also emits the probe-armed self-check line.
       this.gamepadRaw = emptyGamepadRaw();
@@ -3920,16 +4002,29 @@ struct Remote {
         logLine(GAMEPAD_PROBE_TAG,
           `probe armed session=${this.sessionId} proto=sunshine`);
       }
-      if (!this.sunshineFirstConnectionDone) {
+      if (!this.sunshineFirstConnectionDone || wasStreamPaused) {
+        // First connection, or the connected transition that ends a pause: a
+        // resume re-reports the window area (the page was hidden), and that
+        // report must be matched against the remembered host MODE again.
+        // Otherwise it would look like a new size and restart the stream right
+        // after resuming (K).
         this.sunshineFirstConnectionDone = true;
+        // Remember the host MODE this connection's picture area maps to, not the
+        // area itself: the event that follows the first connection (or a
+        // foreground return) may re-report a slightly different area while
+        // selecting the same mode, and must not restart the stream. When it
+        // cannot be resolved the fields stay 0, i.e. "do not skip".
         const connectArea = this.pictureAreaPx();
         if (connectArea.length === 2) {
-          this.sunshineSkipAreaW = connectArea[0];
-          this.sunshineSkipAreaH = connectArea[1];
+          const connectTarget = selectSunshineMode(connectArea[0], connectArea[1]);
+          if (connectTarget.width > 0 && connectTarget.height > 0) {
+            this.sunshineSkipTargetW = connectTarget.width;
+            this.sunshineSkipTargetH = connectTarget.height;
+          }
         }
       } else {
-        this.sunshineSkipAreaW = 0;
-        this.sunshineSkipAreaH = 0;
+        this.sunshineSkipTargetW = 0;
+        this.sunshineSkipTargetH = 0;
         if (width > 0 && height > 0) {
           this.sunshineStreamW = width;
           this.sunshineStreamH = height;
@@ -4087,7 +4182,25 @@ struct Remote {
           this.sunshineStreamW = width;
           this.sunshineStreamH = height;
         }
-        this.statusText = '已连接（实时刷新）';
+        this.statusText = this.streamPaused ? '已暂停（应用在后台）' : '已连接（实时刷新）';
+        // A resume can complete after the user backgrounded the app again (the
+        // foreground/background events only fire on transitions). Pause once the
+        // stream is up so the OS background constraint cannot kill it again;
+        // the native side is the final authority (it also refuses a new stream
+        // while the background intent is set) and ignores a stale call.
+        if (this.sunshineProtocol && !this.pcUi && !this.isAppInForeground() &&
+            !this.streamPaused && this.sessionId.length > 0) {
+          if (pauseSunshineStream(this.sessionId)) {
+            this.streamPaused = true;
+          }
+        }
+        // The mirror case: the page is (re)created or the status poll catches a
+        // paused stream while the application is in the foreground. Resuming here
+        // keeps such a session from staying paused with no background->foreground
+        // transition left to resume it (e.g. the session window was rebuilt).
+        if (this.isAppInForeground()) {
+          this.resumePausedStreamAfterShow();
+        }
         if (!USE_GL_RENDER) {
           // GL mode: the native render thread consumes frames itself; the
           // Canvas path polls them here.
@@ -6393,7 +6506,9 @@ struct Remote {
                     }
                   })
                   .onDestroy((): void => {
-                    this.detachRendererSurface('component-destroyed');
+                    // 这个回调不带 surfaceId：用它销毁前页面记录的那个（attach 时
+                    // 保存的当前绑定）。空串时 detachRendererSurface 不会调用 native。
+                    this.detachRendererSurface('component-destroyed', this.glAttachedSurfaceId);
                   })
                   .width('100%')
                   .height('100%')
@@ -6775,15 +6890,20 @@ struct Remote {
           // more: the interactive failure overlay below replaces this hint.
           // reconnectingHintVisible suppresses the generic hint for Sunshine
           // (the centred reconnect note below says the same thing, once).
-          if (!this.canvasShown && !this.failureVisible && !this.reconnectingHintVisible) {
+          // streamPaused also uses this overlay (the last frame is still on
+          // screen, but the stream is deliberately stopped while the app is in
+          // the background).
+          if ((!this.canvasShown || this.streamPaused) && !this.failureVisible &&
+              !this.reconnectingHintVisible) {
             Column({ space: 12 }) {
               LoadingProgress().width(36).height(36)
               // After a PIN was submitted the native side is "connecting" but the
               // stream is really waiting for the host's web page to confirm it
               // (up to 5 minutes): say so instead of a misleading 等待首帧….
-              Text(this.pinAwaitingConfirm ? '等待网页端确认 PIN…'
-                : (this.needsPairing ? '等待配对'
-                  : (this.needsTrust ? '等待身份确认' : '等待首帧…'))).fontSize(16)
+              Text(this.streamPaused ? '已暂停（应用在后台）'
+                : (this.pinAwaitingConfirm ? '等待网页端确认 PIN…'
+                  : (this.needsPairing ? '等待配对'
+                    : (this.needsTrust ? '等待身份确认' : '等待首帧…')))).fontSize(16)
             }
             .width('100%')
             .height('100%')

@@ -15,20 +15,22 @@
  *  - The session registry poll (2 s) runs here so list/tray state keeps
  *    refreshing while the main window is hidden.
  */
-import { UIAbility } from '@kit.AbilityKit';
-import type { Want } from '@kit.AbilityKit';
+import { common, UIAbility } from '@kit.AbilityKit';
+import type { ApplicationStateChangeCallback, Want } from '@kit.AbilityKit';
 import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import diag from 'libtianguan_diag.so';
 import { startTray, removeTray, trayStarted, updateTraySessions,
   setTraySessionOpener } from '../tray/TianguanTrayService';
 import type { TraySessionLine } from '../tray/TianguanTrayModel';
 import { initConnectionStore } from '../model/ConnectionStore';
-import { addSessionsListener, allSessions, closeAllSessions,
+import { addSessionsListener, allSessions, APP_FOREGROUND_KEY, closeAllSessions,
   startRegistryPolling, stopRegistryPolling } from '../model/SessionRegistry';
 import { openRemoteWindow, REMOTE_QUIT_KEY } from '../windows/RemoteWindows';
 import { clipboardReset } from '../clipboard/TianguanClipboard';
+import { pauseSunshineStream, resumeSunshineStream } from '../diag/SessionApi';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
@@ -56,6 +58,16 @@ let explicitQuit: boolean = false;
 let lastTerminateRequestAt: number = 0;
 
 export default class EntryAbility extends UIAbility {
+  // Application-level foreground/background listener. It lives here (one per
+  // process, same lifetime as the connection manager) instead of in the Remote
+  // page: a session can outlive its window ("bubble → list → reopen" keeps the
+  // session while destroying the page), and a page-scoped listener would miss a
+  // Home press in that state, letting the OS freeze the stream socket.
+  private appStateCallback: ApplicationStateChangeCallback | undefined = undefined;
+  private appApplicationContext: common.ApplicationContext | undefined = undefined;
+  /** PC (2in1) keeps the previous background behaviour. */
+  private readonly pauseOnBackground: boolean = deviceInfo.deviceType !== '2in1';
+
   onCreate(want: Want): void {
     initConnectionStore(this.context);
     // Session lines -> tray menu (deduped + coalesced inside the service).
@@ -82,6 +94,7 @@ export default class EntryAbility extends UIAbility {
       hilog.warn(DOMAIN, TAG, 'ui_tray start 异常：%{public}s', String(error));
     });
     startRegistryPolling();
+    this.registerApplicationStateListener();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -106,6 +119,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.unregisterApplicationStateListener();
     stopRegistryPolling();
     closeAllSessions();
     clipboardReset();
@@ -307,5 +321,101 @@ export default class EntryAbility extends UIAbility {
       hilog.warn(DOMAIN, TAG, 'ui_close minimize threw err=%{public}s (window stays open)',
         String(error));
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Application foreground/background (ApplicationContext
+  // 'applicationStateChange'). Process-scoped: it covers sessions whose Remote
+  // window has already been destroyed, and it is the ONLY place that turns the
+  // app-level transition into pause/resume requests. Remote only reads the
+  // AppStorage flag for its own safety nets.
+  // -------------------------------------------------------------------------
+
+  private registerApplicationStateListener(): void {
+    if (this.appStateCallback !== undefined) {
+      return;
+    }
+    try {
+      const applicationContext = this.context.getApplicationContext();
+      const callback: ApplicationStateChangeCallback = {
+        onApplicationForeground: (): void => {
+          this.onAppForeground();
+        },
+        onApplicationBackground: (): void => {
+          this.onAppBackground();
+        }
+      };
+      applicationContext.on('applicationStateChange', callback);
+      this.appApplicationContext = applicationContext;
+      this.appStateCallback = callback;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'ui_appstate register failed：%{public}s', String(error));
+    }
+  }
+
+  private unregisterApplicationStateListener(): void {
+    const applicationContext = this.appApplicationContext;
+    const callback = this.appStateCallback;
+    this.appApplicationContext = undefined;
+    this.appStateCallback = undefined;
+    if (applicationContext === undefined || callback === undefined) {
+      return;
+    }
+    try {
+      applicationContext.off('applicationStateChange', callback);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'ui_appstate unregister failed：%{public}s', String(error));
+    }
+  }
+
+  private onAppBackground(): void {
+    try {
+      AppStorage.setOrCreate<boolean>(APP_FOREGROUND_KEY, false);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'ui_appstate write-background failed：%{public}s',
+        String(error));
+    }
+    // PC (2in1) background is not constrained by the OS: keep the old behaviour.
+    if (!this.pauseOnBackground) {
+      return;
+    }
+    // The native side filters by protocol and remembers the intent for
+    // sessions that are connecting/reconnecting (they must not start a stream
+    // while the app is in the background).
+    const sessions = allSessions();
+    let paused = 0;
+    for (let i = 0; i < sessions.length; i++) {
+      if (pauseSunshineStream(sessions[i].sessionId)) {
+        paused++;
+      }
+    }
+    hilog.info(DOMAIN, TAG,
+      'ui_appstate background sessions=%{public}d paused=%{public}d',
+      sessions.length, paused);
+  }
+
+  private onAppForeground(): void {
+    try {
+      AppStorage.setOrCreate<boolean>(APP_FOREGROUND_KEY, true);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'ui_appstate write-foreground failed：%{public}s',
+        String(error));
+    }
+    if (!this.pauseOnBackground) {
+      return;
+    }
+    const sessions = allSessions();
+    let resumed = 0;
+    for (let i = 0; i < sessions.length; i++) {
+      // windowOpen: a session whose page was destroyed (back to the list) has no
+      // surface. It must stay paused on foreground; the page resumes it once it
+      // is reopened and its surface is ready (avoids a Buffer-mode fallback).
+      if (resumeSunshineStream(sessions[i].sessionId, sessions[i].windowOpen)) {
+        resumed++;
+      }
+    }
+    hilog.info(DOMAIN, TAG,
+      'ui_appstate foreground sessions=%{public}d resumed=%{public}d',
+      sessions.length, resumed);
   }
 }

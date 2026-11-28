@@ -25,6 +25,8 @@
 | `reconnectSession(sessionId: string): string` | 立即重连，`generation` 递增。`state=trust-required` 调用时把已展示的 `fingerprint` 记为信任锚。 |
 | `forgetTrustedFingerprint(sessionId: string): string` | 清空该会话的 `expectedPin` 与 `fingerprint`，并按与 `reconnectSession` 相同的逻辑立即重连（`generation` 递增）。返回 `OK` / `INVALID_SESSION`。 |
 | `submitPin(sessionId: string, pin: string): boolean` | **Sunshine/Moonlight 专用**：把服务端网页上显示的 4 位 PIN 交给处于 `state=pairing-required` 的会话（只接受一次，后端取走即清）。`true` = 已放入该会话的 PIN 槽；`false` = 会话不存在 / 不是 Sunshine / 当前不在 `pairing-required` / 不是 4 位数字。PIN 不进日志、不进状态 JSON。 |
+| `pauseSunshineStream(sessionId: string): boolean` | **Sunshine/Moonlight 专用**：记录「应用退到后台」并暂停正在跑的串流（停媒体、**不发 `/cancel`**，主机上的应用继续运行，会话保持 `state=connected` 并出现 `streamPaused: true`）。意图对所有相位都记录（连接中/重连中不会起新流）；`true` = 这次新排入了暂停请求；`false` = 会话不存在 / 不是 Sunshine / 只记录了意图（未连接、已在暂停或续播中）。 |
+| `resumeSunshineStream(sessionId: string, windowVisible?: boolean): boolean` | **Sunshine/Moonlight 专用**：记录「应用回前台」并续播暂停的串流，走与分辨率调整相同的 `/resume` 续播路径（失败才回退 `cancel + launch`，且只在应用仍在前台时回退）。`windowVisible` 缺省 `true`；为 `false`（会话页已销毁、没有 surface）时不排续播，保持暂停，只清后台意图——否则会在没有 surface 时落入 Buffer 模式。`true` = 这次新排入了续播请求；`false` = 会话不存在 / 不是 Sunshine / 当前没有暂停（或已在续播）/ `windowVisible=false`。会话线程领取续播请求时清除 `streamPaused`；领取时应用仍在后台则丢弃该续播。 |
 
 `optionsJson` 字段：
 
@@ -60,7 +62,8 @@
 - `sunshineEncryption` 缺省为 `ENCFLG_ALL`（音视频都加密）；传 `"none"` 时关成 `ENCFLG_NONE`（远端输入加密始终开启，无法关闭）。
 - `sunshineVsync`（布尔，缺省 `true`）：`false` 时**只对 Sunshine 的零拷贝呈现**把该会话的 EGL swap interval 设为 0（不等垂直同步），可去掉一帧以上的呈现排队；VNC/RDP 与 Buffer 回退路径始终是默认的 1。设置只在本会话的外部纹理源创建成功后生效，释放时恢复为 1。平台对 swap interval 没有查询接口（`eglSwapInterval` 即使被钳制也返回成功），判断是否真的生效要看 `perf.swap`/`outFps`：若 `swap` 仍集中在约一个刷新周期、`outFps` 仍≈屏幕刷新率，说明系统忽略了该设置。
 - **残留会话**：服务端上一条会话没被取消时，`/launch` 会返回 `status_code=400: An app is already running on this host`（旧版本直接把这条当成「连接已断开」）。现在按 Moonlight 客户端的通行做法处理：`/serverinfo` 的 `state=SUNSHINE_SERVER_BUSY` 且 `currentgame` 等于要启动的应用 ID → 用 `/resume` 接管续播（参数与 `/launch` 相同，服务端上的应用继续跑）；BUSY 但是别的应用 → 先 `/cancel`，每 500ms 轮询 `/serverinfo`、最多 10 秒等服务端回到空闲，再按服务端当时的状态用 `/resume`（仍指向同一应用）或 `/launch`。`/launch` 仍返回 400 且消息含 `already running` 时，再执行一次同样的「cancel → 等空闲 → launch/resume」，只重试一次；`/cancel` 自身失败只记日志，不让会话失败。
-- 停止/关窗（含 `closeSession` 打断会话线程）、`reconnectSession` 换代、对端结束或网络断开，只要本次尝试走到过 `/launch`，都会尽力向服务端发 `/cancel`；进程被杀来不及发的情况由上面的连接时处理兜底。
+- 停止/关窗（含 `closeSession` 打断会话线程）、`reconnectSession` 换代、对端结束或网络断开，只要本次尝试走到过 `/launch`，都会尽力向服务端发 `/cancel`；进程被杀来不及发的情况由上面的连接时处理兜底。**例外**：应用退到后台的主动暂停（`pauseSunshineStream`）不发 `/cancel`（主机上的应用继续运行）；暂停期间用户断开仍按上面的规则尽力发 `/cancel`。
+- **应用退到后台的暂停/续播**：`pauseSunshineStream` / `resumeSunshineStream`（仅 Sunshine；停流不通知主机、会话保持 `state=connected` + `streamPaused=true`，回前台走与分辨率调整相同的 `/resume` 路径）。契约、状态字段与「只对非 2in1 设备生效是 ArkTS 侧取舍」见下面「应用前后台与串流暂停（Sunshine）」。
 - **主机结束串流时的重连规则**：`connectionTerminated(0)` 是 `ML_ERROR_GRACEFUL_TERMINATION`（`Limelight.h:421`，主机主动结束）；`connectionTerminated(-1)` 是控制流被对端断开且没有 termination 消息（`ControlStream.c:1600` 的 `ENET_EVENT_TYPE_DISCONNECT`，另有 `ControlStream.c:1369` 的断开握手超时），Sunshine 的 `/cancel` 与主机端应用退出都走这条，协议层无法与真正的网络中断区分。两者都按「终止前正常画面的持续时长」（首个非黑帧到最近非黑帧的跨度）判定：**< 3000 ms（含从未有画面）** → 视为主机显示会话状态变化（控制台会话被接回、被远程桌面占用等）造成的瞬时黑屏，会话进入 `state=reconnecting`，按 2s/4s/8s 退避自动重连，每次重新走 `/serverinfo` →（必要时 `/resume`，或 `/cancel`→等空闲）→`/launch`；**最多自动重连 3 次**，仍失败则 `state=failed`、`errorCode="network"`，`error` 固定为「主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试」，由用户手动重连。**≥ 3000 ms** → 用户已正常观看，按主机主动结束处理：不自动重连，停在 `state=disconnected`（`error`「主机结束了串流」），保留会话供用户手动重连。其它错误码（网络中断、无视频流量等）的重连策略不变（`reconnecting` + 1s/2s/4s 退避）。代价：若纯网络中断先以 -1 到达、且此前已正常观看 ≥3 秒，会停在下线状态而不是自动重连，需用户手动重连。
 - **重连快路径**（减少「终止到首帧」的等待）：主机结束类终止（0/-1）**立即**进入 `state=reconnecting`（在任何 HTTP 之前，UI 1 秒内就能显示「正在重新连接…」），并且不再向服务端发 `/cancel`（真机上这里白等过一次 10.5 s 超时）。重连期间复用首次连接学到的 HTTPS 端口与已固定的证书，**只走 HTTPS `/serverinfo` 快路径**：单次 5 s 超时，失败 1 s 退避重试，最多持续 60 s；只有拿到确定答案（成功，或 401/403 证书不再被接受而转去配对，或用户停止）才离开，超时类失败**不退回**明文+HTTPS 的长探测（首次连接路径不变，仍 10 s）。本会话首次 `/applist` 匹配到的应用 ID 会被缓存，重连不再拉 `/applist`（仅当 `/launch` 用缓存 ID 报 404 时重拉一次并重试）。RTSP 握手阶段失败（主机尚未就绪）保持 1 s 退避重试，但计入上面 60 s 的总预算，W 级日志打印「主机尚未就绪，第 n 次重试」；预算耗尽则 `failed/network` + 原有提示。每次 phase 变化都会打一条带墙钟时间的 W 级日志；`/launch` 后 5 s 还没有首帧也会打一行 W 级日志说明当前阶段（RTSP/控制流/视频）。
 - Sunshine 的生命周期与重连日志（serverinfo、配对阶段、launch/resume/cancel、终止及错误码、自动重连 n/3、放弃原因）与每 5 秒一条的媒体统计都用 **W 级**输出（hilog 默认可见）；更细的诊断仍是 D 级。
@@ -83,6 +86,7 @@
   "pairing": { "host": "192.168.50.62", "appVersion": "7.1.431.-1" },
   "app": "Desktop",
   "resize": { "width": 1600, "height": 900 },
+  "streamPaused": false,
   "remoteCursorHidden": false }
 ```
 
@@ -92,6 +96,7 @@
 - `app`（Sunshine 专用，可选）是 `/applist` 实际匹配并启动的应用标题；没有匹配时会回退到第一个应用，与请求的 `sunshineApp` 可能不同。
 - `remoteCursorHidden`（Sunshine 专用，布尔）：本地记录的「主机光标是否已隐藏」（本地光标模式）。Sunshine 把光标画在视频里，延迟等于视频链路；隐藏主机光标后由客户端显示本地系统光标。该状态是主机进程级、跨会话保持、**客户端无法查询**，只能由客户端记录（ArkTS 持久化到连接条目，下次 `createSession` 通过 `sunshineHostCursorHidden` 传回）；Sunshine 进程重启后会回到「显示」，此时界面应把记录重置为 `false` 后再切换。
 - `resize`（Sunshine 专用，可选）表示**正在**按 `requestDesktopSize` 的新尺寸重启串流：`{width, height}` 是目标分辨率。出现该字段时界面可显示「正在按窗口调整分辨率…」；新尺寸的串流 `connectionStarted` 后该字段消失（`resizeSupport` 变为 `"ok"`），重启失败/会话终态时也会消失。
+- `streamPaused`（Sunshine 专用，可选，缺省按 `false` 读）：`true` 表示**暂停已受理、续播请求尚未被会话线程领取**（不是「媒体已经拆完」）。此时 `state` 仍是 `connected`、`error` 为「已暂停（应用在后台）」，主机上的应用继续运行（没有发 `/cancel`）；会话线程在等「回前台续播 / 停止 / 换代」，领取续播请求或阶段离开 `connected` 时该字段消失。只在非 2in1 设备上由 EntryAbility 的应用级前后台监听按需调用（PC 后台不受该约束，保持既有行为）。
 - `state=failed` 且 `errorCode=fingerprint-mismatch` 时也附带当前观测到的 `fingerprint`（VNC 与 RDP 一致）：它是本次连接中服务端实际出示的指纹，供界面与已信任值对比展示。
 - `errorCode` 是枚举；`error` 只用于辅助显示。指纹不一致时 `error` 统一为「服务端指纹与已信任值不一致，已拒绝连接」。
 - `errorCode=session-taken-over` 只出现在 RDP：同一 Windows 账号已有另一个远程会话，服务端用 `ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION` 结束了本连接（连接阶段或已连接之后都可能发生）。会话为 `state=failed`，且原生后端**不会自动重连**——自动重连会反过来顶掉另一个窗口，形成两个会话互相接管、最终远端会话不可用的循环。`error` 固定为「该账号的远程会话已被其它连接接管：同一 Windows 账号只允许一个远程会话」，界面提示后由用户手动调用 `reconnectSession`。
@@ -163,8 +168,8 @@ takeFrame(sessionId: string, buffer: ArrayBuffer, afterVersion: number, forceFul
 
 Sunshine 会话在**原生渲染器已 attach** 时走零拷贝路径：AVCodec 用 Surface 模式（`OH_VideoDecoder_SetSurface`）把帧直接渲染进 `OH_NativeImage` 的 `OHNativeWindow`，渲染线程把同一块画面当 OES 外部纹理（`GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES`，采样坐标乘 `OH_NativeImage_GetTransformMatrixV2`）直接采样上屏。这条路上没有 NV12→BGRA 的 CPU 转换、没有整帧镜像拷贝、也没有每帧 `glTexSubImage2D` 上传。
 
-- **回退**：渲染表面还没 attach（最多等 10 秒）、窗口被隐藏、或解码器 `SetSurface`/`Configure`/`Prepare` 失败时，视频路径回退到原来的 Buffer 模式，行为与接入零拷贝前完全一致；日志里写的是 `surface mode (zero-copy)` 还是 `buffer mode NV12`。
-- **已知限制**：Surface 模式下没有像素写进 BGRA 帧镜像，所以 `takeFrame`/`copyRegion`/`takeFrameStruct` 在 Sunshine 会话下没有像素可交付（返回 `NONE`；镜像保持全黑，尺寸与状态里的 `width`/`height` 一致，由 `setSourceSize` 更新）；只有原生渲染器（XComponent 呈现）能看到画面。渲染表面在串流中途重建（`detachRenderSurface` 后重新 attach）时，旧的外部纹理源随旧渲染器销毁，解码器继续向失效窗口提交的帧会被丢弃，画面要等重新建立串流（重连）才恢复。
+- **回退**：渲染表面还没 attach（最多等 10 秒）、渲染线程无窗待命（`surfaceLost`）、线程停止 / 退役、或解码器 `SetSurface`/`Configure`/`Prepare` 失败时，视频路径回退到原来的 Buffer 模式，行为与接入零拷贝前完全一致；页面不可见（挂起 / park）**不是**回退条件——线程挂起时仍接受建源命令，建好后重新 park、不取帧不 swap，恢复可见后直接显示。`renderCreateExternalSource` 的拒绝条件是 `stopRequested` / `retiring` / `loopFinished` / `surfaceLost`（表面等待 attach 超过 10 秒或建源命令槽被占用同样返回失败）。日志里写的是 `surface mode (zero-copy)` 还是 `buffer mode NV12`。
+- **已知限制**：Surface 模式下没有像素写进 BGRA 帧镜像，所以 `takeFrame`/`copyRegion`/`takeFrameStruct` 在 Sunshine 会话下没有像素可交付（返回 `NONE`；镜像保持全黑，尺寸与状态里的 `width`/`height` 一致，由 `setSourceSize` 更新）；只有原生渲染器（XComponent 呈现）能看到画面。渲染表面重建（`detachRenderSurface` 后重新 `attachRenderSurface`）时，只要渲染线程还持有活着的零拷贝源，线程、EGL 上下文与解码器绑定的生产者窗口都保留——detach 只让线程进入无窗待命，attach 把新表面换绑到同一条线程，画面不等重连即可恢复（见下「原生渲染器 detach（表面身份核对）」）。
 - **黑屏检测**：Surface 模式下由渲染线程每 500 ms 把外部纹理画进 32×32 的 FBO 再 `glReadPixels`，按平均亮度判定（< 4 为黑，阈值与 Buffer 模式一致），结果照旧经 `pictureBlack` 字段暴露。
 - **统计**：`perf` 的 `convertMsAvg`/`commitMsAvg` 在 Surface 模式下恒为 0（这两段不存在）；`lagMsAvg` 是「帧可用回调 → 完成 `UpdateSurfaceImage`」，`swap` 是「完成 `UpdateSurfaceImage` → `eglSwapBuffers` 返回」，后端 5 秒 W 日志另外多一个 `surface=平均/P95`（帧可用 → swap 返回，含 `eglSwapInterval(1)` 的 vsync 等待）。渲染线程的 `TianguanRender` 统计行在该模式下带 `src=surface` 与 `frameToSwap=`。
 
@@ -173,6 +178,19 @@ Sunshine 会话在**原生渲染器已 attach** 时走零拷贝路径：AVCodec 
 - `forceFull` 为 true 时返回完整画面。
 - `afterVersion` 必须等于上一次成功交付的版本（`takenVersion`，且 `pixEpoch` 一致），否则返回完整画面，而不是局部块。
 - 交付基线在 `memcpy` 成功后才推进；`NONE` / `BUFFER_TOO_SMALL` 不推进。
+
+### 原生渲染器 detach（表面身份核对）
+
+```
+detachRenderSurface(sessionId: string, surfaceId: string | number, reason?: string): string
+```
+
+- 渲染线程**持有活着的零拷贝源**时（Sunshine Surface 模式），detach 只让线程进入无窗待命：切 1x1 pbuffer 保住 EGL 上下文，线程、`OH_NativeImage` 与解码器绑定的生产者窗口都不动；注册表条目保留，下一次 `attachRenderSurface` 把新表面换绑到同一条线程（见 `app/native/render.h`）。其它渲染器（VNC/RDP、Buffer 回退、线程已结束）仍按旧逻辑置停止请求、摘表并异步回收。
+- `surfaceId` **优先传 `attachRenderSurface` 收到的那个十进制字符串**（surface id 是 uint64，JS number 在 > 2^53 时会把相邻 id 取成同一个值）；number 形式兼容。
+- 裁决在渲染线程的控制锁内按**完整目标集合**进行：待绑请求（`rebindRequested` 且 `pendingSurfaceId == X`）→ 在途换绑（已取走、尚未提交的 `inFlightSurfaceId == X`）→ 重试目标（`retrySurfaceId == X`）→ 已绑定（`boundSurfaceId == X`）。**命中任一即真实销毁**：撤掉指向 X 的待绑/在途请求并把失败回执给还在握手的 attach（`rebindDoneResult=1`）、清掉等于 X 的重试目标、推进 `lostSeq`（在途提交无法清除 `surfaceLost`）。随后按状态处理：X 是当前绑定且持源 → 无窗待命；X 是当前绑定但不持源 → 置停止并异步回收；X 只是待绑/在途/重试目标 → 只撤请求，当前绑定不动（无窗待命中的线程本就处于丢失状态，不会重试 X）。
+- X 不命中任何目标且线程还绑着别的活表面（或还有别的目标在等）→ 迟到的旧窗口通知：不置 `surfaceLost`、不停线程、不摘表，日志 `session=… detach surface=… ignored (bound=…)`，返回 `OK:IGNORED`。否则把「当前无窗」当作目标处理：持活源 → 保持无窗待命；无源或线程已不在 → 置停止并异步回收。
+- `surfaceId = 0`（或无法解析的字符串）：不做身份核对——把当前绑定（或此刻无窗）当作目标，撤销所有待绑/在途/重试请求，再按是否持源走无窗待命或停止回收。`reason` 只用于日志（`surface-destroyed` / `teardown` / `component-destroyed`）。
+- 返回 `OK:DETACHED`（无窗待命 / 已置停止 / 只撤了请求）/ `OK:IGNORED` / `OK:NOT_ATTACHED`（该会话没有渲染器）。
 
 ```
 requestFullFrame(sessionId: string): string
@@ -197,6 +215,26 @@ requestDesktopSize(sessionId: string, width: number, height: number): boolean
 （base 取 `sunshineWidth/Height/Bitrate`），四舍五入到 1000 kbps 后钳在 **15000–80000 kbps**；帧率与编码格式不变。HEVC 判定取**当前流实际协商到的视频格式**（视频 setup 的 `videoFormat` 落在 `VIDEO_FORMAT_MASK_H265` 内即算，含 Main10），首次协商前按「自动且设备有 HEVC 硬解」处理。以 1080p / 20 Mbps 为基准的示例：1440p HEVC ≈ 22 Mbps、4K HEVC ≈ 42 Mbps、1440p H.264 ≈ 32 Mbps、720p（无论编码）回落到下限 **15 Mbps**。整个调整计入本次会话，不计入「主机结束且无画面」的自动重连次数。
 - **Sunshine 的 ack 语义与 RDP 一致**：会话线程「取到」请求时把它标记为 in-flight（`desktopAwaiting`），此时可以再接收新请求但只保留最后一个；正 ack 是新尺寸的串流重新 `connectionStarted`（没有服务端应答），`resizeSupport` 由 `"unknown"` 变 `"ok"`；重启失败/会话终态只清 in-flight 与 `resize` 字段，`resizeSupport` 保持 `"unknown"`，由界面超时判定。
 - VNC、RDP 与 Sunshine 都用同一个 `resizeSupport` 字段，因此页面无需按协议分支读取。
+
+### 应用前后台与串流暂停（Sunshine）
+
+```
+pauseSunshineStream(sessionId: string): boolean
+resumeSunshineStream(sessionId: string, windowVisible?: boolean): boolean
+```
+
+- **为什么**：手机等非 2in1 设备上，应用整体退到后台约 8 秒后系统会施加后台网络约束并冻结进程（应用没有长时任务），串流套接字被本机中止（`errno 103`），串流以错误终止、回前台才重连。监听由 **EntryAbility** 在 `onCreate` 里注册、`onDestroy` 里注销（`ApplicationContext` 的 `applicationStateChange`），因为会话可以比页面活得久（「气泡 → 主列表 → 打开」期间 Session 仍在、Remote 已销毁）；页面自己不再注册监听，只在 `onPageShow` 和状态自愈分支里读进程级 `AppStorage` 前台标志做兜底。**页面可见性（`onPageShow`/`onPageHide`）不能代替应用前后台**：「气泡 → 主列表」也会让会话页隐藏，但应用仍在前台，不得暂停。后台/前台事件对**所有活会话**逐个调用这一对接口（原生按 `protocol == "sunshine"` 过滤），同一事件只由 EntryAbility 发请求。
+- **最新意图随会话存活**：原生在会话级记 `appInBackground`（desk 锁）。`pauseSunshineStream` **无论当前相位是否允许暂停**都先记住「在后台」，只在 `state=connected` 且没有暂停/续播排队时返回 `true`（真正排入暂停）；`resumeSunshineStream` 先记住「在前台」，只有已暂停且未排续播时返回 `true`。相位变化只清 `streamPaused/pausePending/resumePending`，**不清 `appInBackground`**；会话结束才清。
+- **后台期间不发起新流 / 不 cancel+launch**：尝试循环顶部先检查 `appInBackground`，在后台就等回前台（100 ms 轮询，stop 可打断）再继续；**每一次实际 `/resume` 发包前（首次与每次重试）**都在会话层复核停止/代次/前台意图：后台 → 置 `streamPaused`、返回「保持暂停」并转暂停等待，绝不发请求；`/resume` 成功、暂停续播失败回退、分辨率续播失败回退、以及新流连上的 `connectionStarted` 都复核这个意图。后台时**不发起新流、不发 `cancel + launch`**；连接/续播途中转后台会回到暂停等待，连上瞬间才发现后台则立刻按暂停处理（只做一次锁内 `confirmForeground`：为假即登记 `streamPaused` 并拆流，为真就照常继续，不会等一个已经错过的前台事件）。
+- **撤销未消费的续播**：会话线程领取续播请求时若 `appInBackground` 仍为真，丢弃该请求、保持 `streamPaused=true` 并打日志（快速「后台→前台→后台」不会在后台完成 `/resume`）。
+- **续播凭据带代次**：`/resume` 成功后返回的 `sessionUrl0/rikey/rikeyid` 连同当时的 generation 一起缓存；起流前与当前会话 generation 比对，不等（例如在后台等待期间用户手动重连）就丢弃凭据并走新的 attempt，绝不跳过 `beginAttempt` 取旧代。
+- **同步**返回。`pauseSunshineStream` 只在会话为 Sunshine、`state=connected` 且当前没有暂停/续播时返回 `true`（排入暂停），其余情况返回 `false`（只记意图、不排请求）；`resumeSunshineStream` **无论 `windowVisible` 如何都先清后台意图**（否则连接中的会话会被后台闸门卡住），只有已暂停、没有在途续播且 `windowVisible` 为真时才排续播并返回 `true`；`windowVisible=false`（会话页已销毁、没有 surface）时保持暂停并返回 `false`，等用户点「打开」后由页面在表面就绪时以默认 `windowVisible=true` 续播，避免无 surface 时落入 Buffer 模式。
+- **暂停**：会话线程在 200 ms 轮询里取走请求，按与分辨率调整相同的顺序停止媒体（`LiStopConnection` → 解码器销毁 → 外部源释放），**不发 `/cancel`**；会话保持 `state=connected`，`streamPaused=true`，`error` 为「已暂停（应用在后台）」。暂停期间会话线程等「续播请求 / 停止 / 换代」（100 ms 轮询，语义同 `waitForReconnect`）。`streamPaused` 的语义是「暂停已受理、续播请求尚未被会话线程领取」，不是「媒体已经拆完」。
+- **续播**：走与分辨率调整相同的路径——专用 15 s client 的 `/resume` + 有限重试（`resumeWithRetry`），成功后用返回的 `sessionUrl0/rikey/rikeyid` 起新流（尺寸与码率不变）；`/resume` 失败才回退「`/cancel` → 等空闲 → `/launch`」。会话线程领取续播请求时清除 `streamPaused`，续播期间 `state=reconnecting`（`error`「正在恢复串流…」），新流 `connectionStarted` 后回到 `connected`。
+- **真实终止优先**：主机终止与暂停请求同时到达时，会话线程取到暂停后立刻再读一次真实终止；已终止则丢弃这次暂停、沿真实终止路径返回（`appInBackground` 仍在，下一次连上会再按暂停处理）。`LiStopConnection()` 自身不会触发终止回调（common-c 在入口置 `alreadyTerminated`），本地主动停流不会被误判成对端终止。
+- **续播异常出口也服从 stop/换代**：`/resume` 成功、重试耗尽后的最终失败、其它异常在产生 cancel/continuation 副作用之前复核 stop / generation / 前台意图。stop → 丢弃结果、走关闭清理（尽力 `/cancel`）；换代 → 不 cancel、不领 continuation，直接进入新 attempt；后台 → 「保持暂停」。退避用的 `sleepUnlessStopped` 在**手动换代**时也会返回 false，这里按 `stopRequested` 区分：停止才是 Stopped，否则是 Restarted（丢弃、不 cancel、进新 attempt）。重试的硬截止放在每次非首次实际发包前（睡醒后 `now >= deadline` 就不再发）；`now + 500ms >= deadline` 也在失败时提前结束。**指纹不匹配（PinMismatchError）由两个续播调用边界统一接住**：先裁决 stop/换代，有效代先按「本次尝试走到过 `/launch` 就尽力 cancel」补一次 `/cancel`（证书已换时多半失败，失败只记日志），再进入 `failed/fingerprint-mismatch`（与首连相同的重新配对提示），绝不降级为 `cancel + launch`，也不允许异常逃出会话线程（否则 `std::thread` 会 terminate）。
+- **暂停期间用户断开**：按既有规则尽力发 `/cancel`。**暂停期间 `reconnectSession` 换代**：放弃暂停，直接开始新一轮尝试（不复用被暂停的会话）。
+- 只改 ArkTS 侧调用条件（`deviceType !== '2in1'`）：PC（2in1）后台不受该约束，保持既有行为不变。原生接口本身不区分设备类型。
 
 ### 视图变换（缩放/平移）
 

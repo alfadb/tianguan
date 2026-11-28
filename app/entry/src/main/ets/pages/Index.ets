@@ -610,6 +610,7 @@ struct Index {
       return { kind: 'idle', label: '未连接', count: 0, fingerprint: '', errorCode: '' };
     }
     let connected = 0;
+    let paused = 0;
     for (let i = 0; i < sessions.length; i++) {
       const state = sessions[i].state;
       if (state === 'trust-required') {
@@ -655,11 +656,19 @@ struct Index {
       }
       if (state === 'connected') {
         connected += 1;
+        // Sunshine only: the session is connected but its stream is paused
+        // while the application is/was in the background.
+        if (sessions[i].streamPaused) {
+          paused += 1;
+        }
       }
     }
     if (connected > 0) {
+      const label = paused === 0 ? '已连接·' + connected + '个'
+        : (paused === connected ? '已暂停·' + connected + '个'
+          : '已连接·' + connected + '个（' + paused + ' 个已暂停）');
       return {
-        kind: 'connected', label: '已连接·' + connected + '个', count: connected,
+        kind: 'connected', label: label, count: connected,
         fingerprint: '', errorCode: ''
       };
     }
