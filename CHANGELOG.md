@@ -33,6 +33,7 @@
 - NAPI：导出数 34 → 35（新增 `resolveSunshineConfirm`）；状态 JSON 的 `state` 增加 `confirm-required`、`errorCode` 增加 `cancelled`，并新增 `confirm` 对象，详见 `docs/napi-contract.md`。
 - Sunshine 两个光标不能同时关闭（2026-11-29）：关闭最后一个时自动保留/打开另一个并提示「远端光标已关闭，本地光标必须保留」，连接表单同样守卫；切换远端光标立即生效、不需要重连。
 - Sunshine 渲染线程退役窗口内的释放请求改为有界等待（2026-11-29）：`renderReleaseExternalSource` 遇到线程正在退出（`retiring`）时旧实现直接返回，调用方可能在旧 `NativeImage` 销毁前就建下一代源，两代资源短暂重叠；现在仍不投递新的释放请求（teardown 会销毁这一代源），但沿用同一条 ≤2 秒的有界等待，等完成代次覆盖这一代或 `loopFinished` 置位后才放行。
+- Sunshine 首连等待期间显示「正在主机上启动应用…」（主机拉起应用通常需要 9–10 秒，此前只显示「连接中」）。
 
 ### 修复
 

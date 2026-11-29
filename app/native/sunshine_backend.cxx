@@ -1594,6 +1594,13 @@ ResumeStreamOutcome resumeStoppedStream(
   }
 }
 
+// /launch 发出前发布「正在主机上启动应用…」：主机拉起应用实测要 9–10 秒，这段
+// 时间相位是 connecting、error 为空，界面只能显示「连接中」。/launch 失败/超时的
+// 既有错误文案会覆盖它；/resume 路径不调用（续播很快，分辨率重启有自己的文案）。
+void announceHostAppLaunch(const SunshineHost& host) {
+  setHostPhase(host, SunshinePhaseConnecting, "正在主机上启动应用…", "none", 0);
+}
+
 // 发 /launch（或 /resume）之前先登记「本会话正在主机上启动这个应用」：主机拉起
 // 应用实测要 9–10 秒，即使 /launch 的读写超时已放宽到 30 秒，读超时仍可能发生。
 // 超时说明请求很可能已经到达主机、应用正在启动，这时**保留**归属记录，重连看到
@@ -1627,11 +1634,14 @@ tg::sunshine::SessionLaunch requestSessionLaunch(
 // cancel -> 等空闲 -> 启动。cancel 后若服务端仍指向同一个应用，用 /resume 接管
 // （参数与 /launch 相同），否则 /launch。返回 false 表示被 stop/换代打断；内部
 // launch/resume 的异常原样抛出，调用方只会兜底一次。
+// announceLaunch 的含义见 pickAndLaunchApp：只在真正发 /launch 的分支发布
+// 「正在主机上启动应用…」，/resume 接管不发布。
 bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& host,
                        int generation, const SunshineOptions& session,
                        const tg::sunshine::LaunchOptions& options, int appId,
                        tg::sunshine::ServerInfo info,
-                       tg::sunshine::SessionLaunch* launch, bool* resumed) {
+                       tg::sunshine::SessionLaunch* launch, bool* resumed,
+                       bool announceLaunch) {
   if (resumed != nullptr) *resumed = false;
   // 终审第 1 项：应用在后台时绝不 cancel / launch；返回 false 让调用方按
   // aborted 结束本次尝试（回到循环顶部的后台闸门等待回前台）。
@@ -1655,6 +1665,7 @@ bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& h
     if (resumed != nullptr) *resumed = true;
     logWarn("sunshine: resumed the app that was already running on the host");
   } else {
+    if (announceLaunch) announceHostAppLaunch(host);
     *launch = requestSessionLaunch(client, session, appId, options,
                                    /*resumeRequest=*/false);
   }
@@ -1683,13 +1694,16 @@ enum PickLaunchOutcome {
 //   * 缓存 ID 失效时重拉 applist 再试一次。
 // 返回 PickLaunchAborted 表示被 stop/换代/后台打断；PickLaunchCancelled 表示
 // 用户拒绝或超时（*cancelReason 是主机上正在运行的应用名）。异常原样抛出。
+// announceLaunch：首连/手动重连（本次尝试以 connecting 起步）传 true——真正发
+// /launch 之前（含 cancelAndStartApp 里的 /launch）发布「正在主机上启动应用…」；
+// 自动重连窗口（相位 reconnecting）与分辨率/暂停续播传 false，不覆盖各自的文案。
 PickLaunchOutcome pickAndLaunchApp(
     const SunshineHost& host, int generation, tg::sunshine::NvHttpClient& client,
     const SunshineOptions& options, tg::sunshine::ServerInfo* info,
     std::vector<tg::sunshine::AppInfo>* apps, int* cachedAppId,
     std::string* cachedTitle, tg::sunshine::LaunchOptions* launchOptions,
     tg::sunshine::SessionLaunch* launch, bool* resumed,
-    std::string* cancelReason) {
+    std::string* cancelReason, bool announceLaunch) {
   if (*cachedAppId == 0) {
     *apps = client.get_app_list();
     const tg::sunshine::AppInfo* app = pickApp(*apps, options.app);
@@ -1768,12 +1782,14 @@ PickLaunchOutcome pickAndLaunchApp(
         // 用户已明确允许：只在这里执行一次 /cancel（+ 等空闲 + /launch 或 /resume）。
         setHostPhase(host, SunshinePhaseConnecting, "正在结束主机上的应用…", "none", 0);
         if (!cancelAndStartApp(client, host, generation, options, *launchOptions,
-                               *cachedAppId, *info, launch, resumed))
+                               *cachedAppId, *info, launch, resumed,
+                               announceLaunch))
           return PickLaunchAborted;
         return PickLaunchStarted;
       } else {
         // 发 /launch 前先登记归属（tentative）：主机拉起应用要 9–10 秒，若 HTTP
         // 读超时，重连看到 BUSY+同应用仍能凭本会话记录 /resume 而不是弹确认。
+        if (announceLaunch) announceHostAppLaunch(host);
         *launch = requestSessionLaunch(client, options, *cachedAppId,
                                        *launchOptions, /*resumeRequest=*/false);
       }
@@ -3741,9 +3757,14 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       launchOptions.fps = current.fps;
       bool resumed = false;
       std::string cancelReason;
+      // 首连/手动重连：本次尝试以 connecting 起步（与上面置 connecting 的条件相同），
+      // /launch 前发布「正在主机上启动应用…」；自动重连窗口与分辨率/暂停续播保持
+      // 各自的相位与文案。
+      const bool announceLaunch = reconnectBudget.attempts == 0 && !continuation;
       const PickLaunchOutcome pickOutcome = pickAndLaunchApp(
           host, generation, *client, current, &info, &apps, &cachedAppId,
-          &cachedAppTitle, &launchOptions, &launch, &resumed, &cancelReason);
+          &cachedAppTitle, &launchOptions, &launch, &resumed, &cancelReason,
+          announceLaunch);
       if (pickOutcome == PickLaunchAborted) {
         if (host.stopRequested(host.user)) break;
         // 手动换代 / 转入后台不是失败；其它（认证已通过的 serverinfo 刷新失败、

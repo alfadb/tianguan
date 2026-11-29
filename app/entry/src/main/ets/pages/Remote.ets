@@ -714,6 +714,13 @@ struct Remote {
   /** Sunshine only: the reconnect is a requested resolution change (status.resize). */
   @State private reconnectingResizeHint: boolean = false;
   /**
+   * Sunshine only: native reports the step the backend is on while the phase
+   * stays connecting (status.error, e.g. 正在主机上启动应用… while the host
+   * launches the app). The first-frame waiting layer shows it in place of the
+   * generic 等待首帧…; every other state (and VNC/RDP) keeps it empty.
+   */
+  @State private connectingHint: string = '';
+  /**
    * Sunshine only: the backend paused the stream because the application moved
    * to the background (status.streamPaused). On a non-2in1 device the OS
    * constrains and freezes a background process a few seconds later and the
@@ -4203,6 +4210,10 @@ struct Remote {
     if (status.state !== SESSION_STATE_CONFIRM_REQUIRED && this.needsConfirm) {
       this.clearConfirm();
     }
+    // The connecting note (native status.error while state=connecting) only
+    // lives while the state is connecting. Cleared ahead of the branches (some
+    // return early); only the connecting case below sets it again.
+    this.connectingHint = '';
     // State machine -> status text.
     // Sunshine pairing: the client generates the code and the user enters it
     // on the host's web page. The phase stays pairing-required while waiting,
@@ -4382,6 +4393,11 @@ struct Remote {
         this.statusText = '已断开';
         return;
       case 'connecting':
+        // Sunshine reports the step the backend is on while the phase stays
+        // connecting (e.g. 正在主机上启动应用…: launching the app on the host
+        // takes 9-10 s); the first-frame waiting layer shows it.
+        this.connectingHint = this.sunshineProtocol && status.error.length > 0 ?
+          status.error : '';
         this.statusText = '连接中…';
         return;
       default:
@@ -7048,10 +7064,12 @@ struct Remote {
               LoadingProgress().width(36).height(36)
               // While pairing the stream is really waiting for the host's web
               // page to confirm the generated code (up to 5 minutes): say so
-              // instead of a misleading 等待首帧….
+              // instead of a misleading 等待首帧…. A Sunshine connecting step
+              // (connectingHint, e.g. the host launching the app) is said here too.
               Text(this.streamPaused ? '已暂停（应用在后台）'
-                : (this.needsPairing ? '等待网页端确认配对码…'
-                  : (this.needsTrust ? '等待身份确认' : '等待首帧…'))).fontSize(16)
+                : (this.connectingHint.length > 0 ? this.connectingHint
+                  : (this.needsPairing ? '等待网页端确认配对码…'
+                    : (this.needsTrust ? '等待身份确认' : '等待首帧…')))).fontSize(16)
             }
             .width('100%')
             .height('100%')
