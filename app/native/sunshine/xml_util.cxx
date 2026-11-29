@@ -5,6 +5,10 @@
 #include <cctype>
 #include <cstdlib>
 
+// 解析规模超限时按「主机异常响应」抛出 NvError（文案固定 "XML too complex"）。
+// 正常响应只有很浅的几层、几十个节点与属性，这里的上限对它们没有影响。
+#include "nv_http.h"
+
 namespace tg {
 namespace sunshine {
 namespace {
@@ -109,7 +113,7 @@ public:
             error_ = "空文档";
             return false;
         }
-        if (!parse_element(out)) {
+        if (!parse_element(out, 1)) {
             return false;
         }
         skip_misc();
@@ -123,6 +127,26 @@ public:
     const std::string& error() const { return error_; }
 
 private:
+    // 解析规模上限：深度 32、节点 65536、属性 65536（大应用库的 /applist 可达
+    // 数千应用，4096 会误伤；1 MiB 响应上限仍兜底）。Sunshine 的正常响应低于
+    // 这些值；超限说明不是可信的主机应答，直接抛 NvError 交给上层按网络类失败
+    // 处理（计入自动重连预算），绝不继续递归把栈/内存拖垮。
+    static const size_t kMaxDepth = 32;
+    static const size_t kMaxNodes = 65536;
+    static const size_t kMaxAttributes = 65536;
+
+    void too_complex() const {
+        throw NvError("XML too complex", 0, -1, "", "");
+    }
+
+    void note_node() {
+        if (++nodes_ > kMaxNodes) too_complex();
+    }
+
+    void note_attribute() {
+        if (++attributes_ > kMaxAttributes) too_complex();
+    }
+
     bool starts_with(const char* literal) const {
         size_t length = std::char_traits<char>::length(literal);
         return text_.compare(pos_, length, literal) == 0;
@@ -229,11 +253,14 @@ private:
                 return false;
             }
             node.attributes.emplace_back(key, decode_entities(text_.substr(pos_, end - pos_)));
+            note_attribute();
             pos_ = end + 1;
         }
     }
 
-    bool parse_element(XmlNode& node) {
+    bool parse_element(XmlNode& node, size_t depth) {
+        if (depth > kMaxDepth) too_complex();
+        note_node();
         if (pos_ >= text_.size() || text_[pos_] != '<') {
             error_ = "期望 '<'（偏移 " + std::to_string(pos_) + "）";
             return false;
@@ -300,7 +327,7 @@ private:
                     continue;
                 }
                 XmlNode child;
-                if (!parse_element(child)) {
+                if (!parse_element(child, depth + 1)) {
                     return false;
                 }
                 node.children.push_back(std::move(child));
@@ -318,6 +345,8 @@ private:
     const std::string& text_;
     size_t pos_ = 0;
     std::string error_;
+    size_t nodes_ = 0;
+    size_t attributes_ = 0;
 };
 
 void find_first_recursive(const XmlNode& node, const std::string& name, const XmlNode*& found) {

@@ -31,6 +31,7 @@
 - NAPI：删除 `submitPin`；状态 JSON 的 `pairing` 增加 `pin`、`clientCertSha256` 与 `reason`，详见 `docs/napi-contract.md`。
 - 同一 Sunshine 主机只允许一个会话窗口（2026-11-29）：按「协议 sunshine + host（小写，端口不计）」跨连接条目判定，已有会话或在途连接时「连接」「保存并连接」等新建路径改为激活现有窗口（失败 / 断开 / 重连中则先重连）并提示，卡片「⋯」菜单对 Sunshine 隐藏「新建会话」；复制副本、同主机不同端口同样命中。RDP 的同账号规则不变，VNC 多会话不变。原生侧不再做本机串流互斥或排队等待。
 - NAPI：导出数 34 → 35（新增 `resolveSunshineConfirm`）；状态 JSON 的 `state` 增加 `confirm-required`、`errorCode` 增加 `cancelled`，并新增 `confirm` 对象，详见 `docs/napi-contract.md`。
+- Sunshine 两个光标不能同时关闭（2026-11-29）：关闭最后一个时自动保留/打开另一个并提示「远端光标已关闭，本地光标必须保留」，连接表单同样守卫；切换远端光标立即生效、不需要重连。
 - Sunshine 渲染线程退役窗口内的释放请求改为有界等待（2026-11-29）：`renderReleaseExternalSource` 遇到线程正在退出（`retiring`）时旧实现直接返回，调用方可能在旧 `NativeImage` 销毁前就建下一代源，两代资源短暂重叠；现在仍不投递新的释放请求（teardown 会销毁这一代源），但沿用同一条 ≤2 秒的有界等待，等完成代次覆盖这一代或 `loopFinished` 置位后才放行。
 
 ### 修复
@@ -46,6 +47,11 @@
 - Sunshine 音频丢包走 Opus PLC（2026-11-29）：moonlight-common-c 用空包（`data=NULL` / 长度 0）表示丢包，旧实现直接跳过，每丢一个包就是一段静音或波形断裂；现在对空包调用 libopus 的丢包隐藏生成衔接音频继续播放，首个正常包解码成功前不呼叫 PLC（那时解码器没有可延续的状态）。新增丢包统计，每 5 秒与 stop 时打印 W 级 `sunshine audio: lost packets=N`。
 - Sunshine 音频渲染器不可用不再拖垮整条串流（2026-11-29）：`OH_AudioRenderer` 初始化失败时旧实现让 `init` 返回非 0、整条串流失败；现在保留解码器与环形缓冲、降级为静音并返回成功，视频与输入照常，W 日志 `sunshine audio: renderer unavailable (<原因>); streaming video only`。注册渲染器错误回调后，串流中渲染器报错同样降级为静音（写回调只补静音帧），不断流、不重连。
 - Sunshine 解码输入 buffer 恰好归还一次（2026-11-29）：所有取得 input buffer 的路径（容量/属性预检失败、`PushInputBuffer` 失败、stop 中断）由 RAII 守卫（`InputBufferGuard`）统一归还，保证每个槽位恰好归还一次；`PushInputBuffer` 失败时错误码不足以判断槽位归属，该索引不再复用并记 E 级 `sunshine video: input buffer index=N lost: PushInputBuffer failed`，同时按丢帧请求同步帧恢复，避免输入槽位越丢越少、丢几次后画面永久冻结。
+- Sunshine 自动重连预算统一（2026-11-29）：控制面失败、`/launch` 失败、解码器启动失败、首帧超时、主机结束且不足 3 秒画面等非停止、非认证类、非用户操作的失败计入同一预算——首次失败起 60 秒内最多自动重连 3 次，耗尽后 `failed/network` 并提示「已自动重连 3 次仍未恢复，请检查主机后重试」等手动重连；画面稳定 3 秒后才清零，握手成功但黑屏即断不再无限重连。RTSP「主机未就绪」的 90 秒预算独立，不消耗额度也不占窗口。
+- Sunshine 握手期间点「重新连接」不再被旧结果覆盖（2026-11-29）：`/launch`、`/resume`、`LiStartConnection` 返回后复核会话代次，旧结果丢弃（`launch result discarded`）、不取消主机会话、不发布已连接；看门狗发现换代即中断握手，新 attempt 立即开始。
+- Sunshine HTTP/XML 响应加上限（2026-11-29）：单个 HTTP 响应 ≤1 MiB、XML 深度 ≤32、节点/属性 ≤65536，超限按主机异常响应处理（计入重连预算、不崩溃）。
+- Sunshine 回前台续播改为会话窗口真正可见才触发（2026-11-29）：按 Home 回到应用若落在主列表（会话页被盖住、渲染线程挂起），会话保持暂停、卡片显示「已暂停」，点「打开」后才续播；此前在被盖住的窗口上起流会让硬解输出池无人消费、解码停滞（`input queue full`、0 fps 不自愈）。多任务直接回会话窗照常续播。
+- Sunshine 续播 / 连接成功后 3 秒内的尺寸上报只记忆不请求（2026-11-29）：避免页面刚创建、窗口尺寸未稳定时的面积抖动多触发一次分辨率重启（真机重开后多等 10 秒）；宽限期后真正的尺寸变化照常跟随。
 
 ### 构建
 

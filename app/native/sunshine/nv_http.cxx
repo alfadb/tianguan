@@ -78,6 +78,16 @@ NvError transport_error(const std::string& message) {
     return NvError(message, 0, 0, "", "");
 }
 
+// 单响应上限（S-M2/HTTP 加固）：Sunshine 的正常应答远小于 1 MiB（最大的 /applist
+// 在几十个应用时也只有几十 KiB）。主机异常或非预期对端返回更大的响应时不再继续
+// 读取，直接断开连接并按「主机异常响应」报错；上层把它当传输失败计入自动重连预算。
+const size_t kMaxResponseBytes = 1024 * 1024;
+
+// BufferedReader 超限时抛出（在 request() 里转成带 host/字节数的 transport_error）。
+struct ResponseTooLarge {
+    size_t bytes;
+};
+
 void wait_fd(int fd, short events, const Deadline& deadline) {
     for (;;) {
         int timeout = deadline.remaining_ms();
@@ -434,13 +444,12 @@ public:
     void read_to_eof(std::string& out) {
         out.append(pending_);
         pending_.clear();
-        char buffer[4096];
         for (;;) {
-            size_t count = connection_.read(buffer, sizeof(buffer));
-            if (count == 0) {
+            if (!fill()) {
                 return;
             }
-            out.append(buffer, count);
+            out.append(pending_);
+            pending_.clear();
         }
     }
 
@@ -451,12 +460,17 @@ private:
         if (count == 0) {
             return false;
         }
+        total_bytes_ += count;
+        if (total_bytes_ > kMaxResponseBytes) {
+            throw ResponseTooLarge{total_bytes_};
+        }
         pending_.append(buffer, count);
         return true;
     }
 
     Connection& connection_;
     std::string pending_;
+    size_t total_bytes_ = 0;
 };
 
 int parse_http_status(const std::string& status_line) {
@@ -693,42 +707,57 @@ struct NvHttpClient::Impl {
         response.server_cert_sha256 = connection.peer_fingerprint();
 
         BufferedReader reader(connection);
-        std::string status_line;
-        if (!reader.read_line(status_line)) {
-            throw transport_error("服务端没有返回 HTTP 响应");
-        }
-        response.http_status = parse_http_status(status_line);
+        try {
+            std::string status_line;
+            if (!reader.read_line(status_line)) {
+                throw transport_error("服务端没有返回 HTTP 响应");
+            }
+            response.http_status = parse_http_status(status_line);
 
-        std::map<std::string, std::string> headers;
-        for (;;) {
-            std::string line;
-            if (!reader.read_line(line)) {
-                throw transport_error("HTTP 响应头被截断");
-            }
-            if (line.empty()) {
-                break;
-            }
-            size_t colon = line.find(':');
-            if (colon == std::string::npos) {
-                continue;
-            }
-            headers[lowercase(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
-        }
-
-        auto transfer_encoding = headers.find("transfer-encoding");
-        if (transfer_encoding != headers.end() &&
-            lowercase(transfer_encoding->second).find("chunked") != std::string::npos) {
-            read_chunked_body(reader, response.body);
-        } else {
-            auto content_length = headers.find("content-length");
-            if (content_length != headers.end()) {
-                size_t length = static_cast<size_t>(std::strtoull(content_length->second.c_str(), nullptr, 10));
-                if (!reader.read_exact(length, response.body)) {
-                    throw transport_error("HTTP 响应体被截断（Content-Length 不足）");
+            std::map<std::string, std::string> headers;
+            for (;;) {
+                std::string line;
+                if (!reader.read_line(line)) {
+                    throw transport_error("HTTP 响应头被截断");
                 }
-            } else {
-                reader.read_to_eof(response.body);
+                if (line.empty()) {
+                    break;
+                }
+                size_t colon = line.find(':');
+                if (colon == std::string::npos) {
+                    continue;
+                }
+                headers[lowercase(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
             }
+
+            auto transfer_encoding = headers.find("transfer-encoding");
+            if (transfer_encoding != headers.end() &&
+                lowercase(transfer_encoding->second).find("chunked") != std::string::npos) {
+                read_chunked_body(reader, response.body);
+            } else {
+                auto content_length = headers.find("content-length");
+                if (content_length != headers.end()) {
+                    size_t length =
+                        static_cast<size_t>(std::strtoull(content_length->second.c_str(), nullptr, 10));
+                    // Content-Length 已经超过上限时不必再读：直接按超限断开。
+                    if (length > kMaxResponseBytes) {
+                        throw ResponseTooLarge{length};
+                    }
+                    if (!reader.read_exact(length, response.body)) {
+                        throw transport_error("HTTP 响应体被截断（Content-Length 不足）");
+                    }
+                } else {
+                    reader.read_to_eof(response.body);
+                }
+            }
+        } catch (const ResponseTooLarge& too_large) {
+            // 超过单响应上限：抛错后 Connection 析构即断开。文案固定，便于真机日志
+            // 与「主机异常响应」对照（上层按传输失败计入自动重连预算）。
+            const std::string message = "sunshine: response too large (" +
+                                        std::to_string(too_large.bytes) + " bytes) from " +
+                                        options.host;
+            warn(message);
+            throw transport_error(message);
         }
 
         return response;

@@ -93,7 +93,7 @@ import {
 } from '../diag/SessionApi';
 import type { CursorInfo, FrameMeta, SessionStatus } from '../diag/SessionApi';
 import {
-  findSession, markWindowOpen, closeSessionById,
+  findSession, markWindowOpen, markWindowVisible, closeSessionById,
   addSessionsListener, removeSessionsListener, vncEndpointSessionCount,
   APP_FOREGROUND_KEY
 } from '../model/SessionRegistry';
@@ -578,6 +578,9 @@ const RESIZE_MAX_FAILED_TARGETS: number = 3;
 // hard 2 s minimum between requests (a drag produces many interim sizes).
 const SUNSHINE_RESIZE_SETTLE_MS: number = 700;
 const SUNSHINE_RESIZE_MIN_INTERVAL_MS: number = 2000;
+// After a connect transition that ends a pause, "connected" can arrive while
+// the window is still being sized; requests are held off for this long.
+const SUNSHINE_SKIP_GRACE_MS: number = 3000;
 
 // --- Fullscreen -------------------------------------------------------------
 // recover() resolves before the window manager has re-laid out the restored
@@ -999,6 +1002,14 @@ struct Remote {
    */
   private sunshineSkipTargetW: number = 0;
   private sunshineSkipTargetH: number = 0;
+  /**
+   * Until this time (Date.now() ms) after a connect transition that ends a
+   * pause (or is the first one), size evaluations only track the current target
+   * as the skip target and never send: the resume is so fast that "connected"
+   * arrives while the window is still being sized, so the area seen at that
+   * moment is transitional. 0 = no grace period.
+   */
+  private sunshineSkipGraceUntil: number = 0;
   /** True once this window has completed its very first connection. */
   private sunshineFirstConnectionDone: boolean = false;
   private lastTouchX: number = -1;
@@ -1194,6 +1205,11 @@ struct Remote {
 
   onPageShow(): void {
     this.setPageVisible(true);
+    // Really on screen now: EntryAbility's foreground handler only resumes
+    // sessions whose window is visible, so lift that gate first.
+    if (this.sessionId.length > 0) {
+      markWindowVisible(this.sessionId, true);
+    }
     // 兜底：平台偶尔漏发 onApplicationForeground，streamPaused 会一直停着。
     // 页面重新可见时，若串流仍被应用级后台事件暂停、会话仍是 connected 且
     // 应用已回到前台，就补一次续播。应用级前后台事件本身只由 EntryAbility
@@ -1207,6 +1223,11 @@ struct Remote {
 
   onPageHide(): void {
     this.setPageVisible(false);
+    // The page may stay alive under the main list (render thread suspended):
+    // keep the session paused until it is really shown again.
+    if (this.sessionId.length > 0) {
+      markWindowVisible(this.sessionId, false);
+    }
   }
 
   /**
@@ -1223,12 +1244,16 @@ struct Remote {
   /** Page-visible fallback for a missed onApplicationForeground. */
   private resumePausedStreamAfterShow(): void {
     if (this.pcUi || !this.sunshineProtocol || this.disposed ||
-        this.sessionId.length === 0 || !this.streamPaused ||
+        this.sessionId.length === 0 || !this.streamPaused || !this.pageVisible ||
         this.lastState !== SESSION_STATE_CONNECTED || !this.isAppInForeground()) {
       return;
     }
     if (resumeSunshineStream(this.sessionId)) {
       this.streamPaused = false;
+      // Cleared here, so the next poll does not see "pause -> running" and the
+      // connect boundary never arms the grace period: arm it now. The stream
+      // comes back within ~100 ms, while the window is still being sized.
+      this.armSunshineResizeGrace();
       hilog.info(DOMAIN, TAG, 'remote 页面重新可见，补一次续播 session=%{public}s',
         this.sessionId);
     }
@@ -1264,6 +1289,12 @@ struct Remote {
       cursorEntry.sunshineLocalCursor === true;
     this.remoteCursorHidden = cursorEntry !== undefined &&
       cursorEntry.sunshineHostCursorHidden === true;
+    // The two cursor switches must never both be off: a legacy record or an
+    // external host change may have left both off; keep the local pointer on.
+    if (this.sunshineProtocol && this.remoteCursorHidden && !this.sunshineLocalCursor) {
+      this.sunshineLocalCursor = true;
+      this.persistSunshineCursorState(true, true);
+    }
     // Follow-window preference (default true). When off, no window change ever
     // restarts the stream: the configured tier / custom size is kept.
     this.sunshineFollowWindow = cursorEntry === undefined ? true :
@@ -1277,6 +1308,9 @@ struct Remote {
     // onPageShow may have run (or not) before the session id was known; keep the
     // clipboard visibility in sync with the page's real visibility either way.
     clipboardSetSessionVisible(this.sessionId, this.pageVisible);
+    // Same for the resume gate: onPageShow may have run before the id was
+    // known, so sync windowVisible with the page's real visibility.
+    markWindowVisible(this.sessionId, this.pageVisible);
     // READ_PASTEBOARD is user_grant: ask once per process with this page's host
     // context. Until it is granted the clipboard module does not read at all.
     this.requestClipboardReadPermission();
@@ -1369,6 +1403,7 @@ struct Remote {
     this.releaseAllInputs('teardown');
     clipboardUnregisterSession(this.sessionId);
     markWindowOpen(this.sessionId, false);
+    markWindowVisible(this.sessionId, false);
     this.setHostCursorVisible(true);
   }
 
@@ -2724,13 +2759,19 @@ struct Remote {
       return;
     }
     // The attempt is throttled even when the native side refuses it.
+    const outcome = this.sendResizeRequest(target.width, target.height);
+    if (outcome === 'grace') {
+      // Not an attempt: keep the throttle history and the skip target.
+      return;
+    }
     this.sunshineLastRequestMs = now;
     this.sunshineLastTargetW = target.width;
     this.sunshineLastTargetH = target.height;
     // The first-report skip only ever covers the initial connection's mode.
     this.sunshineSkipTargetW = 0;
     this.sunshineSkipTargetH = 0;
-    const accepted = requestDesktopSize(this.sessionId, target.width, target.height);
+    this.sunshineSkipGraceUntil = 0;
+    const accepted = outcome === 'sent';
     if (!accepted) {
       hilog.warn(DOMAIN, TAG,
         'sunshine resize 请求未被受理 session=%{public}s area=%{public}dx%{public}d target=%{public}dx%{public}d',
@@ -2779,6 +2820,11 @@ struct Remote {
         this.sessionId, String(hidden));
     }
     this.remoteCursorHidden = hidden;
+    // The two cursor switches must never both be off: hiding the host cursor
+    // while the local cursor is off turns the local pointer back on.
+    if (hidden && !this.sunshineLocalCursor) {
+      this.sunshineLocalCursor = true;
+    }
     this.persistSunshineCursorState(this.sunshineLocalCursor, hidden);
     // The local cursor switch decides whether the system pointer may be hidden.
     this.refreshCursorVisibility(true);
@@ -2813,9 +2859,25 @@ struct Remote {
     if (!this.sunshineProtocol || this.sessionId.length === 0) {
       return;
     }
+    // With the host cursor hidden the local pointer is the only one on screen,
+    // so the last cursor cannot be switched off.
+    if (this.sunshineLocalCursor && this.remoteCursorHidden) {
+      this.showCursorNotice('远端光标已关闭，本地光标必须保留');
+      this.refreshCursorVisibility(true);
+      return;
+    }
     this.sunshineLocalCursor = !this.sunshineLocalCursor;
     this.persistSunshineCursorState(this.sunshineLocalCursor, this.remoteCursorHidden);
     this.refreshCursorVisibility(true);
+  }
+
+  /** Transient guard message; the radial menu closes on the same tap. */
+  private showCursorNotice(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '光标提示失败：%{public}s', String(error));
+    }
   }
 
   /**
@@ -2823,7 +2885,8 @@ struct Remote {
    * (remoteCursorHidden=false), "off" hides it. The user's tap always sends the
    * chord (force=true) — a stale/inverted backend record must not swallow it —
    * and the status confirms the new state; the saved connection is written back
-   * through the usual status sync.
+   * through the usual status sync. Hiding the host cursor first turns the local
+   * cursor on when needed (see applySunshineHostCursorHidden).
    */
   private toggleSunshineRemoteCursor(): void {
     if (!this.sunshineProtocol || this.sessionId.length === 0) {
@@ -2903,6 +2966,33 @@ struct Remote {
     this.requestRemoteSize(targetW, targetH);
   }
 
+  /**
+   * The ONE place this page asks the backend for a new desktop size (both the
+   * Sunshine mode follow and the VNC/RDP follow go through it). During the
+   * post-resume grace period nothing is sent: the request is remembered as the
+   * skip target instead, because the stream already runs and the window may
+   * still be settling.
+   */
+  private sendResizeRequest(targetW: number, targetH: number): 'sent' | 'refused' | 'grace' {
+    const leftMs = this.sunshineSkipGraceUntil - Date.now();
+    if (leftMs > 0) {
+      this.sunshineSkipTargetW = targetW;
+      this.sunshineSkipTargetH = targetH;
+      hilog.debug(DOMAIN, TAG,
+        'sunshine resize skipped (grace %{public}d ms left) session=%{public}s target=%{public}dx%{public}d',
+        leftMs, this.sessionId, targetW, targetH);
+      return 'grace';
+    }
+    return requestDesktopSize(this.sessionId, targetW, targetH) ? 'sent' : 'refused';
+  }
+
+  /** Starts the no-resize grace period after a resume / connect transition. */
+  private armSunshineResizeGrace(): void {
+    this.sunshineSkipGraceUntil = Date.now() + SUNSHINE_SKIP_GRACE_MS;
+    hilog.debug(DOMAIN, TAG, 'sunshine resize grace armed (%{public}d ms) session=%{public}s',
+      SUNSHINE_SKIP_GRACE_MS, this.sessionId);
+  }
+
   private requestRemoteSize(targetW: number, targetH: number): void {
     const beforeW = this.remoteDesktopW;
     const beforeH = this.remoteDesktopH;
@@ -2912,7 +3002,12 @@ struct Remote {
     const areaH = this.resizeAreaH;
     const prevAreaW = this.resizeLastAreaW;
     const prevAreaH = this.resizeLastAreaH;
-    const accepted = requestDesktopSize(this.sessionId, targetW, targetH);
+    const outcome = this.sendResizeRequest(targetW, targetH);
+    if (outcome === 'grace') {
+      // Held back by the post-resume grace period: nothing is in flight.
+      return;
+    }
+    const accepted = outcome === 'sent';
     this.resizeRequestedW = targetW;
     this.resizeRequestedH = targetH;
     this.resizeLastAreaW = areaW;
@@ -3991,6 +4086,12 @@ struct Remote {
     if (this.sunshineProtocol && typeof status.remoteCursorHidden === 'boolean' &&
         this.remoteCursorHidden !== status.remoteCursorHidden) {
       this.remoteCursorHidden = status.remoteCursorHidden;
+      // The host cursor going off must not leave the picture without a pointer:
+      // turn the local cursor on when it is the only one left.
+      if (status.remoteCursorHidden && !this.sunshineLocalCursor) {
+        this.sunshineLocalCursor = true;
+        this.refreshCursorVisibility(true);
+      }
       this.persistSunshineCursorState(this.sunshineLocalCursor, status.remoteCursorHidden);
     }
     // Sunshine connection boundaries. Only the window's FIRST connection skips
@@ -4022,7 +4123,9 @@ struct Remote {
         // area itself: the event that follows the first connection (or a
         // foreground return) may re-report a slightly different area while
         // selecting the same mode, and must not restart the stream. When it
-        // cannot be resolved the fields stay 0, i.e. "do not skip".
+        // cannot be resolved here, the evaluations during the grace period
+        // track it instead (sunshineSkipGraceUntil).
+        this.armSunshineResizeGrace();
         const connectArea = this.pictureAreaPx();
         if (connectArea.length === 2) {
           const connectTarget = selectSunshineMode(connectArea[0], connectArea[1]);
@@ -4034,6 +4137,9 @@ struct Remote {
       } else {
         this.sunshineSkipTargetW = 0;
         this.sunshineSkipTargetH = 0;
+        // A grace period armed by a resume that just completed (the page is
+        // reactivated, not recreated) stays: the evaluation below goes through
+        // sendResizeRequest, which only tracks the skip target while it runs.
         if (width > 0 && height > 0) {
           this.sunshineStreamW = width;
           this.sunshineStreamH = height;

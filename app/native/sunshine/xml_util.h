@@ -2,6 +2,8 @@
 //
 // 极简 XML 解析：只为解析 Sunshine 的 serverinfo / applist / launch / pair 响应。
 // 支持元素名、属性、文本、可重复的同名子元素；不追求 DTD、命名空间等通用特性。
+// 解析规模上限：深度 32、节点总数 4096、属性总数 4096；超过抛 NvError
+// （文案 "XML too complex"），由上层按「主机异常响应」处理。
 #pragma once
 
 #include <cstddef>

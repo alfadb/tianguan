@@ -884,6 +884,15 @@ struct Index {
     }, HINT_TIMEOUT_MS);
   }
 
+  /** Toast for the cursor guard: the page hint sits behind the form overlay. */
+  private showCursorNotice(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '光标提示失败：%{public}s', String(error));
+    }
+  }
+
   private clearHintTimer(): void {
     if (this.hintTimer >= 0) {
       clearTimeout(this.hintTimer);
@@ -941,6 +950,10 @@ struct Index {
       isSunshineCodec(entry.sunshineCodec) ? entry.sunshineCodec : SUNSHINE_CODEC_AUTO;
     this.formSunshineLocalCursor = entry.sunshineLocalCursor === true;
     this.formSunshineRemoteCursor = entry.sunshineHostCursorHidden !== true;
+    // The two cursor switches must never both be off (legacy records may be).
+    if (!this.formSunshineLocalCursor && !this.formSunshineRemoteCursor) {
+      this.formSunshineLocalCursor = true;
+    }
     this.formSunshineFollowWindow = entry.sunshineFollowWindow !== false;
     this.formSunshineVsync = entry.sunshineVsync !== false;
     this.formPort = entry.port;
@@ -1111,7 +1124,8 @@ struct Index {
       sunshineFps: sunshineFps,
       sunshineBitrate: sunshineBitrate,
       sunshineCodec: sunshineCodec,
-      sunshineLocalCursor: sunshine ? this.formSunshineLocalCursor : false,
+      sunshineLocalCursor: sunshine
+        ? (this.formSunshineLocalCursor || !this.formSunshineRemoteCursor) : false,
       // Remote cursor switch = the desired host cursor state (hidden is the
       // inverse). For non-Sunshine records the previous value is preserved.
       sunshineHostCursorHidden: sunshine ? !this.formSunshineRemoteCursor :
@@ -2154,11 +2168,22 @@ struct Index {
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         // Two INDEPENDENT cursor switches: the client pointer and the cursor the
-        // host draws into the video. The user decides each end separately.
+        // host draws into the video. The user decides each end separately, but
+        // the two switches must never both be off.
         Row({ space: 8 }) {
           Checkbox()
             .select(this.formSunshineLocalCursor)
-            .onChange((checked: boolean) => { this.formSunshineLocalCursor = checked; })
+            .onChange((checked: boolean) => {
+              if (!checked && !this.formSunshineRemoteCursor) {
+                this.showCursorNotice('远端光标已关闭，本地光标必须保留');
+                // The tap already unchecked the control visually; flip the
+                // bound state so the checkbox renders checked again.
+                this.formSunshineLocalCursor = false;
+                this.formSunshineLocalCursor = true;
+                return;
+              }
+              this.formSunshineLocalCursor = checked;
+            })
           Text('本地光标（实验性：显示本地箭头，更跟手但光标形状固定）')
             .fontSize(14)
             .layoutWeight(1)
@@ -2166,12 +2191,22 @@ struct Index {
         Row({ space: 8 }) {
           Checkbox()
             .select(this.formSunshineRemoteCursor)
-            .onChange((checked: boolean) => { this.formSunshineRemoteCursor = checked; })
+            .onChange((checked: boolean) => {
+              this.formSunshineRemoteCursor = checked;
+              // Turning the host cursor off must leave a pointer on screen.
+              if (!checked && !this.formSunshineLocalCursor) {
+                this.formSunshineLocalCursor = true;
+              }
+            })
           Text('远端光标（主机把光标画进画面，跟随视频延迟）')
             .fontSize(14)
             .layoutWeight(1)
         }
-        Text('两端可分别开关；同时开启会看到两个光标。主机光标状态是主机级的，会保留到下次会话；Sunshine 重启后恢复显示')
+        Text('两端可分别开关，切换立即生效；两个光标不会同时关闭：关闭最后一个会自动保留/打开另一个')
+          .fontSize(11)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+        Text('同时开启会看到两个光标。远端光标状态是主机级的，会保留到下次会话；Sunshine 重启后恢复显示')
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')

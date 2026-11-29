@@ -35,6 +35,13 @@ export interface RuntimeSession {
   fingerprint: string;
   retryInMs: number;
   windowOpen: boolean;
+  /**
+   * The session page is really on screen (onPageShow, cleared by onPageHide /
+   * page teardown). windowOpen only says the page exists: a session window
+   * covered by the main list is still open but not visible, and its render
+   * thread is suspended.
+   */
+  windowVisible: boolean;
   /** Sunshine only: the stream is paused while the application is in the background. */
   streamPaused: boolean;
 }
@@ -83,6 +90,7 @@ export function registerSession(sessionId: string, connectionId: string, name: s
     fingerprint: '',
     retryInMs: 0,
     windowOpen: false,
+    windowVisible: false,
     streamPaused: false
   });
   notifyChanged();
@@ -97,6 +105,14 @@ export function markWindowOpen(sessionId: string, open: boolean): void {
   const item = sessions.get(sessionId);
   if (item !== undefined && item.windowOpen !== open) {
     item.windowOpen = open;
+    notifyChanged();
+  }
+}
+
+export function markWindowVisible(sessionId: string, visible: boolean): void {
+  const item = sessions.get(sessionId);
+  if (item !== undefined && item.windowVisible !== visible) {
+    item.windowVisible = visible;
     notifyChanged();
   }
 }
@@ -268,6 +284,7 @@ function refreshOnce(): void {
         fingerprint: '',
         retryInMs: 0,
         windowOpen: false,
+        windowVisible: false,
         streamPaused: false
       });
       changed = true;

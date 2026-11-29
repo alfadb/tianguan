@@ -15,7 +15,9 @@
 //     -> LiStartConnection()（视频/音频/连接回调 + 输入线程）
 //     -> 连上 -> 等终止/停止/换代 -> LiStopConnection -> 退避重连
 //   stop 时：看门狗线程在启动阶段用 LiInterruptConnection() 打断阻塞的握手，
-//   会话线程在连接建立后 10ms 内自己发现停止并 LiStopConnection()。
+//   会话线程在连接建立后 10ms 内自己发现停止并 LiStopConnection()。手动重连
+//   （换代）同样由看门狗中断握手：LiStartConnection 返回后复核 generation，
+//   丢弃旧代结果并按换代进入下一次尝试。
 //
 // 为什么停止路径不是「另一个线程调 LiStopConnection()」：common-c 明确写着
 // LiStopConnection()/LiStartConnection() 都不是线程安全的（它们共用全局 stage 和
@@ -26,7 +28,8 @@
 // 线程清单：
 //   * 会话线程：runSunshineSession() 及其 runMediaStream()（HTTP 控制面 + common-c
 //     启停 + 连接期间的等待循环），宿主 setPhase/resizeFrame 在这里调用；
-//   * 看门狗线程：只在 LiStartConnection() 期间存在，50ms 检查一次 stop；
+//   * 看门狗线程：只在 LiStartConnection() 期间存在，50ms 检查一次 stop 与
+//     generation（换代同样中断握手）；
 //   * 输入线程：连上后存在，10ms 节拍 host.drainInput() -> LiSend*()；
 //   * common-c 回调线程：视频/音频解码线程 + 终止通知的 detached 线程。视频 setup 会
 //     调 host.resizeFrame()，其余回调只写本文件的进程级状态。
@@ -672,7 +675,8 @@ struct MediaContext {
         active(false), started(false), terminated(false), terminationCode(0),
         failedStage(0), failedStageError(0), pictureFrameMs(0),
         pictureBlackStartMs(0), pictureFirstNonBlackMs(0),
-        pictureLastNonBlackMs(0), terminationPictureMs(0), currentStage(0),
+        pictureLastNonBlackMs(0), pictureFirstFrameMs(0),
+        terminationPictureMs(0), currentStage(0),
         firstFrameTimeoutLogged(false), negotiatedVideoFormat(0), rttAvgMs(0),
         rttMinMs(0), rttValid(false) {}
 
@@ -699,6 +703,9 @@ struct MediaContext {
   std::atomic<unsigned long long> pictureBlackStartMs;
   std::atomic<unsigned long long> pictureFirstNonBlackMs;
   std::atomic<unsigned long long> pictureLastNonBlackMs;
+  //   pictureFirstFrameMs    本次尝试首个解码帧（不论黑白）的时刻（0 = 还没有帧）；
+  //                          黑屏探针从未判出非黑帧时，作为「有画面」的兜底起点。
+  std::atomic<unsigned long long> pictureFirstFrameMs;
   // 终止那一刻的「本次会话正常画面持续时长」快照（最近非黑帧 - 首个非黑帧；
   // 0 = 从未有画面）。connectionTerminated() 里写入，会话线程据此区分
   // 「瞬时黑屏（主机显示会话变化）」和「用户已正常观看后的主机主动结束」。
@@ -742,6 +749,7 @@ int videoSetupCallback(int videoFormat, int width, int height, int redrawRate,
   media.pictureFrameMs.store(0);
   media.pictureFirstNonBlackMs.store(0);
   media.pictureLastNonBlackMs.store(0);
+  media.pictureFirstFrameMs.store(0);
   media.pictureBlackStartMs.store(monotonicMillis());
   const bool ok = media.video->setup(videoFormat, width, height, redrawRate);
   if (!ok) {
@@ -845,6 +853,12 @@ void connectionStartedCallback(void) {
   MediaContext& media = g_media;
   if (!media.active.load() || media.host == nullptr) return;
   media.started.store(true);
+  // S-M3：握手中用户已经手动换代时不能发布 connected——新 attempt 拥有当前
+  // 状态，旧代的结果（即使成功）必须被丢弃。LiStartConnection 返回后的复核会
+  // 拆掉这条流并按换代处理。
+  if (media.host->generation != nullptr &&
+      media.host->generation(media.host->user) != media.generation)
+    return;
   // 该回调在 LiStartConnection() 内部、会话线程上触发，所以直接写宿主状态是安全的。
   setHostPhase(*media.host, SunshinePhaseConnected, "", "none", 0);
   // 按新尺寸重启的串流已经建立：这是 Sunshine 的唯一正 ack（没有服务端应答）。
@@ -871,12 +885,15 @@ void connectionTerminatedCallback(int errorCode) {
   // 终止那一刻快照「本次会话正常画面持续了多久」= 最近非黑帧 - 首个非黑帧
   // （0 = 本次会话从未出现非黑帧）。上层据此区分「用户已正常观看后的主机主动
   // 结束」和「主机显示会话状态变化造成的瞬时黑屏（要自动重连）」。
+  // 黑屏探针从未判出非黑帧时，退到「首帧 → 最近一帧」兜底，避免长会话被算成 0。
   const unsigned long long firstNonBlack = media.pictureFirstNonBlackMs.load();
   const unsigned long long lastNonBlack = media.pictureLastNonBlackMs.load();
+  const unsigned long long firstFrame = media.pictureFirstFrameMs.load();
+  const unsigned long long lastFrame = media.pictureFrameMs.load();
+  const unsigned long long first = firstNonBlack != 0 ? firstNonBlack : firstFrame;
+  const unsigned long long last = firstNonBlack != 0 ? lastNonBlack : lastFrame;
   media.terminationPictureMs.store(
-      firstNonBlack != 0 && lastNonBlack >= firstNonBlack
-          ? lastNonBlack - firstNonBlack
-          : 0);
+      first != 0 && last >= first ? last - first : 0);
   media.terminated.store(true);
   logWarn("sunshine " + text);
 }
@@ -1814,12 +1831,15 @@ struct MediaOutcome {
 };
 
 // 在 stop 可打断的前提下最多等 timeoutMs 拿到进程级串流槽，避免两条 Sunshine
-// 会话同时驱动 common-c 的全局状态。返回 false 表示没拿到（stop 或超时）。
-bool acquireStreamSlot(const SunshineHost& host, int timeoutMs) {
+// 会话同时驱动 common-c 的全局状态。返回 false 表示没拿到（stop、换代或超时）。
+bool acquireStreamSlot(const SunshineHost& host, int generation, int timeoutMs) {
   const std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   while (!g_streamMutex.try_lock()) {
     if (host.stopRequested(host.user)) return false;
+    // 手动重连（换代）也要中断等待：旧 attempt 已经不属于当前代。
+    if (host.generation != nullptr && host.generation(host.user) != generation)
+      return false;
     if (std::chrono::steady_clock::now() >= deadline) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -1836,13 +1856,32 @@ bool rtspFailureIsHostNotReady(const MediaOutcome& outcome) {
   return code == ECONNREFUSED || code == ETIMEDOUT;
 }
 
+// 「画面已稳定 >= 3000 ms」的一次性回调（runMediaStream 流运行中触发，见其参数）。
+typedef void (*PictureStableCallback)(void* ctx, unsigned long long stableMs);
+
 MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& options,
                             const std::string& appVersion,
                             const std::string& gfeVersion, int codecSupport,
                             const std::string& sessionUrl,
-                            const std::string& rikey, uint32_t rikeyid,
-                            int generation) {
+                             const std::string& rikey, uint32_t rikeyid,
+                             int generation, PictureStableCallback onPictureStable,
+                             void* onPictureStableCtx) {
   MediaOutcome outcome;
+  // 「画面已稳定 >= 3 s」只在流运行中判定一次（首个非黑帧——没有则首个解码帧
+  // ——到现在 >= 3000 ms），命中即回调一次，之后不再重复。不依赖任何返回路径，
+  // 暂停/主动停流/换代时同样已经触发过。
+  bool pictureStableNoted = onPictureStable == nullptr;
+  auto notePictureStable = [&]() {
+    if (pictureStableNoted) return;
+    const unsigned long long firstNonBlack = g_media.pictureFirstNonBlackMs.load();
+    const unsigned long long first =
+        firstNonBlack != 0 ? firstNonBlack : g_media.pictureFirstFrameMs.load();
+    if (first == 0) return;
+    const unsigned long long stableMs = monotonicMillis() - first;
+    if (stableMs < 3000) return;
+    pictureStableNoted = true;
+    onPictureStable(onPictureStableCtx, stableMs);
+  };
 
   uint8_t key[16];
   std::memset(key, 0, sizeof(key));
@@ -1858,9 +1897,13 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   iv[2] = static_cast<char>((rikeyid >> 8) & 0xFF);
   iv[3] = static_cast<char>(rikeyid & 0xFF);
 
-  if (!acquireStreamSlot(host, 10000)) {
+  if (!acquireStreamSlot(host, generation, 10000)) {
     if (host.stopRequested(host.user)) {
       outcome.stopped = true;
+    } else if (host.generation != nullptr &&
+               host.generation(host.user) != generation) {
+      // S-M3：等槽期间用户手动换代：旧 attempt 的结果直接丢弃。
+      outcome.restart = true;
     } else {
       outcome.text = "已有另一个 Sunshine 串流在运行（moonlight-common-c 是进程级单例）";
     }
@@ -1868,6 +1911,13 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   }
   // 从这一行起独占串流槽；下面的 return 都走这个 unique_lock 的析构。
   std::unique_lock<std::timed_mutex> slot(g_streamMutex, std::adopt_lock);
+
+  // /launch 到拿到串流槽之间也可能发生手动换代：此时绝不能带着旧代身份起流。
+  if (host.generation != nullptr && host.generation(host.user) != generation) {
+    logWarn("sunshine: launch result discarded (generation changed)");
+    outcome.restart = true;
+    return outcome;
+  }
 
   std::unique_ptr<SunshineVideoSink> video(SunshineVideoSink::create());
   std::unique_ptr<SunshineAudioSink> audio(SunshineAudioSink::create());
@@ -1886,6 +1936,7 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   media.pictureFrameMs.store(0);
   media.pictureFirstNonBlackMs.store(0);
   media.pictureLastNonBlackMs.store(0);
+  media.pictureFirstFrameMs.store(0);
   media.pictureBlackStartMs.store(0);
   media.terminationPictureMs.store(0);
   media.currentStage.store(0);
@@ -2027,9 +2078,15 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   std::atomic<bool> startReturned(false);
   std::thread watchdog;
   try {
-    watchdog = std::thread([&host, &startReturned, &media, streamStart]() {
+    watchdog = std::thread([&host, &startReturned, &media, streamStart, generation]() {
       while (!startReturned.load()) {
         if (host.stopRequested(host.user)) {
+          LiInterruptConnection();
+          return;
+        }
+        // S-M3：握手中用户手动重连（换代）同样必须立即打断，旧代握手的结果
+        // （成功或失败）都不能进入新 attempt。
+        if (host.generation != nullptr && host.generation(host.user) != generation) {
           LiInterruptConnection();
           return;
         }
@@ -2082,6 +2139,13 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
       outcome.stopped = true;
       return outcome;
     }
+    // S-M3：握手失败时用户已经手动换代——这次失败属于旧代，丢弃结果（不设
+    // 失败阶段/文案），交给外层按换代进入新 attempt。
+    if (host.generation != nullptr && host.generation(host.user) != generation) {
+      logWarn("sunshine: launch result discarded (generation changed)");
+      outcome.restart = true;
+      return outcome;
+    }
     const int failedStage = outcome.failedStage;
     if (failedStage != 0) {
       unsigned int portFlags = LiGetPortFlagsFromStage(failedStage);
@@ -2096,6 +2160,19 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
       outcome.text = formatText("Sunshine 串流启动失败（LiStartConnection 返回 %d）",
                                 startResult);
     }
+    return outcome;
+  }
+
+  // S-M3：握手成功返回时用户已经手动换代。旧代结果必须丢弃：拆掉刚建立的流、
+  // 不进入等待/输入阶段，也不发布 connected（connectionStartedCallback 已代次
+  // 守卫），交给外层按换代开始新 attempt。归属记录保留，新 attempt 可 /resume。
+  if (host.generation != nullptr && host.generation(host.user) != generation) {
+    logWarn("sunshine: launch result discarded (generation changed)");
+    if (g_media.started.load()) sunshineReleaseGamepad();
+    LiStopConnection();
+    media.active.store(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    outcome.restart = true;
     return outcome;
   }
 
@@ -2339,6 +2416,7 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
     // 每 200ms（20 个 10ms 节拍）取一次客户端请求。
     if (++pollTicks >= 20) {
       pollTicks = 0;
+      notePictureStable();
       // 应用整体退到后台：主动停流，但**不发 /cancel**（主机上的应用继续运行），
       // 会话保持 connected（statusJson 的 streamPaused=true），由外层循环等待
       // 回前台后的续播请求。停流顺序与外层 resize 分支完全一致。
@@ -2400,6 +2478,8 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
 
   inputDone.store(true);
   if (inputThread.joinable()) inputThread.join();
+  // 刚过 3 s 就被终止的流：退出轮询后再判一次，不让清零依赖终止回调。
+  notePictureStable();
 
   // stop 路径：会话线程自己拆流（LiStopConnection 会 LiInterruptConnection()、
   // 停并 join 视频/音频线程），随后宿主才允许释放本对象。
@@ -2518,6 +2598,8 @@ void sunshineNoteVideoLuma(unsigned long long frameTimeMs, bool black) {
   MediaContext& media = g_media;
   if (!media.active.load()) return;
   media.pictureFrameMs.store(frameTimeMs);
+  if (media.pictureFirstFrameMs.load() == 0)
+    media.pictureFirstFrameMs.store(frameTimeMs);
   // 非黑帧把「连续全黑/无帧」的起点推进到这一刻；黑帧不动它，时长自然增长。
   // 同时记下首个与最近一个非黑帧的时刻，终止时用两者的差衡量「正常画面持续了
   // 多久」（只有视频输出回调线程会调这里，先读后写不需要 CAS）。
@@ -2635,6 +2717,72 @@ ProbeOutcome probeHttpsWithRetry(const SunshineHost& host, int generation,
   }
 }
 
+// S-M2：自动重连统一预算。除用户停止、认证类失败（PinMismatch/NotPaired）、
+// 配对流程（有自己的 3 次换码上限）、用户明确取消，以及 RTSP「主机未就绪」
+// （走自己的 90 秒预算，只有该预算耗尽才计一次）外，任何导致重试的失败都计入
+// 这里：首次失败起 60 秒内最多自动重连 3 次，两个上限先到者为准。手动重连、
+// 换代、或画面稳定 >= 3 s 时 reset()（握手成功本身不清零）。RTSP「主机未就绪」
+// 等待期间 60 秒窗口暂停计时。attempts 只用于日志/退避，不表示「第几次尝试」。
+struct AutoReconnectBudget {
+  static const int kMaxAttempts = 3;
+  static const int kWindowMs = 60000;
+
+  void reset() {
+    attempts = 0;
+    started = false;
+    windowPaused = false;
+  }
+
+  bool exhausted() {
+    if (!started) return false;
+    return attempts >= kMaxAttempts || windowExpired();
+  }
+
+  // 60 秒窗口单独判断：进入新 attempt 前只需它来决定「不再发起新的重连」
+  // （次数上限留到该次尝试失败后统一判断）。
+  bool windowExpired() const {
+    return started && !windowPaused && elapsedMs() >= kWindowMs;
+  }
+
+  // RTSP「主机未就绪」等待期间暂停 60 秒窗口：等待可能长达 90 s，不应吃掉窗口。
+  // 进入等待时 pauseWindow()，离开（连上/换代/90 s 耗尽）时 resumeWindow() 把窗口
+  // 起点后移同样的时长；未启动的预算不受影响。
+  void pauseWindow() {
+    if (!started || windowPaused) return;
+    windowPaused = true;
+    pausedAt = std::chrono::steady_clock::now();
+  }
+
+  void resumeWindow() {
+    if (!started || !windowPaused) return;
+    start += std::chrono::steady_clock::now() - pausedAt;
+    windowPaused = false;
+  }
+
+  // 记一次可自动恢复的失败；started 建立第一次失败的起算点。
+  void noteFailure() {
+    if (!started) {
+      started = true;
+      start = std::chrono::steady_clock::now();
+    }
+    ++attempts;
+  }
+
+  long long elapsedMs() const {
+    if (!started) return 0;
+    const auto end = windowPaused ? pausedAt : std::chrono::steady_clock::now();
+    return static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
+            .count());
+  }
+
+  int attempts = 0;
+  bool started = false;
+  bool windowPaused = false;
+  std::chrono::steady_clock::time_point start;
+  std::chrono::steady_clock::time_point pausedAt;
+};
+
 void runSunshineSession(const SunshineHost& host, const SunshineOptions& options) {
   // 最后防线：runSunshineSession 从会话线程入口直接调用，任何异常逃出都会让
   // std::thread std::terminate。循环体内的正常路径由循环末尾的 catch 链按认证/
@@ -2659,8 +2807,6 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   const int baseBitrate = options.bitrate;
   int lastApplied = 0;
   int backoffMs = 1000;
-  // 「主机结束串流且本次会话从未有画面」的连续自动重连次数（最多 3 次）。
-  int autoReconnects = 0;
   // 首次连接与重连分开对待：首次走完整 /serverinfo（明文探测 HttpsPort + HTTPS，
   // 10 s 超时）；之后直接用学到/缓存的值走 HTTPS 快路径（4 s 超时）。
   bool firstAttempt = true;
@@ -2679,21 +2825,51 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   int cachedAppId = 0;
   std::string cachedAppTitle;
   std::vector<tg::sunshine::AppInfo> apps;
-  // 自动重连窗口里的总预算（60 s）：serverinfo 探测与 RTSP 阶段重试共同消耗，
-  // 主机端在预算内恢复就能连上，超时才判定失败。hostNotReadyRetries 只用于
-  // W 级日志「主机尚未就绪，第 n 次重试」。
-  int hostNotReadyRetries = 0;
-  std::chrono::steady_clock::time_point reconnectDeadline =
-      std::chrono::steady_clock::now();
+  // 自动重连总预算（S-M2）：非 stop、非认证类、非用户操作的失败共用它
+  // （RTSP「主机未就绪」失败除外，见下面的 90 秒独立预算）。
+  AutoReconnectBudget reconnectBudget;
   // RTSP 握手「主机尚未就绪」（连接被拒/超时类）的独立预算（契约 C）：从第一次
-  // 失败起算 90 s，退避 1→2→3 s（封顶 3 s）；连接成功后重置。与上面的 60 s
-  // 自动重连预算、配对传输失败计数互不影响。
+  // 失败起算 90 s，退避 1→2→3 s（封顶 3 s）；连接成功后重置。这个预算**不**消耗
+  // 自动重连的 3 次额度、也不启动 60 秒窗口（PC 首连可能要十几秒到一分多钟才能
+  // 就绪）；只有 90 秒预算耗尽时才把这一次失败计入总预算一份。
+  // 等待期间统一预算的 60 s 窗口暂停计时（reconnectBudget.pauseWindow()）。
   int rtspNotReadyRetries = 0;
   std::chrono::steady_clock::time_point rtspNotReadyStart =
       std::chrono::steady_clock::now();
   int rtspNotReadyBackoffMs = 1000;
 
   int generation = 0;
+  // 手动重连（换代）检测：beginAttempt() 只在自动重试路径递增 generation，
+  // 手动 reconnectSession() 已经先递增过——所以进入新 attempt 前 live !=
+  // lastApplied 就是用户手动重连。
+  auto generationChanged = [&host, &generation]() -> bool {
+    return host.generation != nullptr && host.generation(host.user) != generation;
+  };
+  // 预算耗尽的统一收尾：W 级日志 + failed/network + 统一文案 + 等用户手动重连。
+  auto exhaustAutoReconnectBudget = [&]() {
+    logWarn(formatText(
+        "sunshine: auto-reconnect budget exhausted (attempts=%d, elapsed=%d ms)",
+        reconnectBudget.attempts,
+        static_cast<int>(reconnectBudget.elapsedMs())));
+    setHostPhase(host, SunshinePhaseFailed,
+                 "已自动重连 3 次仍未恢复，请检查主机后重试", "network", 0);
+    parkAwaitingReconnect(host, current);
+    reconnectBudget.reset();
+    rtspNotReadyRetries = 0;
+    rtspNotReadyBackoffMs = 1000;
+    g_autoReconnects.store(0);
+  };
+  // 记一次可自动恢复的失败并判断还能否再自动重连：预算耗尽时按上面的统一收尾
+  // 处理并返回 false，调用方直接 continue。成功连上/手动重连处会 reset()。
+  auto noteAutoReconnectFailure = [&]() -> bool {
+    if (reconnectBudget.exhausted()) {
+      exhaustAutoReconnectBudget();
+      return false;
+    }
+    reconnectBudget.noteFailure();
+    g_autoReconnects.store(reconnectBudget.attempts);
+    return true;
+  };
   // 分辨率调整的续跑标记：下一次尝试沿用同一个 generation，并且不重置请求槽
   // （beginAttempt 会清 desktopPending/desktopAwaiting，而 in-flight 与处理期间
   // 到达的最新请求必须保留）。
@@ -2773,6 +2949,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             "sunshine: reconnect requested while the stream was paused; "
             "restarting the attempt");
         pausedWaiting = false;
+        reconnectBudget.reset();  // 用户手动重连：清零自动重连预算
         continue;  // 手动换代：回到循环顶部的 beginAttempt
       }
       // 领到续播请求：再原子复核一次应用是否仍在前台（后台事件可能刚发生）。
@@ -2892,6 +3069,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           break;
         }
         pausedWaiting = false;
+        if (!noteAutoReconnectFailure()) continue;
         setHostPhase(host, SunshinePhaseReconnecting, message, "network",
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -2967,6 +3145,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         logWarn(
             "sunshine: cancel failed or the host session is no longer ours after the "
             "paused resume; stopping this control operation");
+        if (!noteAutoReconnectFailure()) continue;
         setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接", "network",
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -2995,7 +3174,25 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     const bool continuation = resizeContinuation;
     resizeContinuation = false;
     if (!continuation) {
+      // 手动重连已经先递增过 generation（自动重试由 beginAttempt 自己递增），
+      // 所以 live != lastApplied 就是用户点了「重新连接」：清零自动重连预算。
+      const int liveBeforeAttempt =
+          host.generation != nullptr ? host.generation(host.user) : lastApplied;
+      const bool manualReconnect =
+          lastApplied != 0 && liveBeforeAttempt != lastApplied;
       generation = host.beginAttempt(host.user, &lastApplied);
+      if (manualReconnect) {
+        reconnectBudget.reset();
+        rtspNotReadyRetries = 0;
+        rtspNotReadyBackoffMs = 1000;
+        g_autoReconnects.store(0);
+      }
+      // 60 秒窗口已经过去时不再发起新的自动重连尝试（与 3 次上限取先到者）。
+      // 次数上限不在这里判断：attempts == 3 时那次重试仍应执行。
+      if (reconnectBudget.windowExpired()) {
+        exhaustAutoReconnectBudget();
+        continue;
+      }
       // 新一轮尝试从「还没拿到 /launch / /resume 会话」开始。launched 只描述
       // 本次尝试：不能把上一代残留的 true 带进本轮的探测/配对阶段，否则
       // 探测阶段就遇到 pin 错（或用户停止）时会误发一次 /cancel。
@@ -3004,7 +3201,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     // 自动重连窗口里不要先跳回 connecting：UI 的「正在重新连接…」只在
     // reconnecting 状态显示，探测/重试期间保持该状态直到真正连上。分辨率调整
     // 同理，保持 reconnecting 直到新尺寸的串流建立。
-    if (autoReconnects == 0 && !continuation)
+    if (reconnectBudget.attempts == 0 && !continuation)
       setHostPhase(host, SunshinePhaseConnecting, "", "none", 0);
 
       // 本次尝试要用的服务端信息与 launch 结果。分辨率调整的续播（/resume 已在
@@ -3094,6 +3291,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         } else if (!probe.http_ok) {
           const std::string detail =
               !probe.http_error.empty() ? probe.http_error : probe.https_error;
+          if (!noteAutoReconnectFailure()) continue;
           setHostPhase(host, SunshinePhaseReconnecting,
                        "无法连接 Sunshine 服务端：" + detail, "network", backoffMs);
           if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -3107,6 +3305,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           logWarn(
               "sunshine: HTTPS serverinfo unavailable; plaintext state is not used for "
               "control decisions");
+          if (!noteAutoReconnectFailure()) continue;
           setHostPhase(host, SunshinePhaseReconnecting,
                        "无法通过认证读取主机状态；本次不执行启动/取消操作", "network",
                        backoffMs);
@@ -3483,6 +3682,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         } catch (const std::exception& error) {
           logWarn(std::string("sunshine: authenticated serverinfo after pairing failed: ") +
                   error.what());
+          if (!noteAutoReconnectFailure()) continue;
           setHostPhase(host, SunshinePhaseReconnecting,
                        "配对成功但无法读取主机状态，正在重试", "network", backoffMs);
           if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -3546,7 +3746,13 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           &cachedAppTitle, &launchOptions, &launch, &resumed, &cancelReason);
       if (pickOutcome == PickLaunchAborted) {
         if (host.stopRequested(host.user)) break;
-        continue;  // 手动换代 / 转入后台
+        // 手动换代 / 转入后台不是失败；其它（认证已通过的 serverinfo 刷新失败、
+        // 取消失败等）属于可自动恢复的失败，计入统一预算。
+        if (!generationChanged() &&
+            !(host.appInBackground != nullptr && host.appInBackground(host.user))) {
+          if (!noteAutoReconnectFailure()) continue;
+        }
+        continue;
       }
       if (pickOutcome == PickLaunchCancelled) {
         // 用户拒绝或 30 s 超时（超时视同拒绝）：本次连接以 disconnected 结束，
@@ -3562,6 +3768,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseFailed,
                      "服务端应用列表为空，无法启动 Sunshine 应用", "protocol", 0);
         parkAwaitingReconnect(host, current);
+        continue;
+      }
+      // S-M3：(a) /launch 与 /resume 返回后复查代次。用户已经手动重连时旧代
+      // 的结果必须丢弃：不记归属、不进入串流，按换代重新开始。
+      if (generationChanged()) {
+        logWarn("sunshine: launch result discarded (generation changed)");
         continue;
       }
       // /launch（或 /resume 接管）已成功：从这一刻起本次尝试持有主机会话，
@@ -3594,13 +3806,28 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           runMediaStream(host, current, info.appversion, info.gfe_version,
                          static_cast<int>(info.server_codec_mode_support),
                          launch.session_url0, launch.rikey, launch.rikeyid,
-                         generation);
+                         generation,
+                         // 画面稳定 >= 3 s：流运行中清零一次自动重连预算。
+                         [](void* ctx, unsigned long long stableMs) {
+                           static_cast<AutoReconnectBudget*>(ctx)->reset();
+                           g_autoReconnects.store(0);
+                           logWarn(formatText(
+                               "sunshine: auto-reconnect budget cleared (picture "
+                               "stable for %d ms)",
+                               static_cast<int>(stableMs)));
+                         },
+                         &reconnectBudget);
       backoffMs = 1000;
       // 连接成功（或用户手动换代重新开始）后重置 RTSP「主机尚未就绪」的独立预算。
       if (outcome.connected || outcome.restart) {
         rtspNotReadyRetries = 0;
         rtspNotReadyBackoffMs = 1000;
+        reconnectBudget.resumeWindow();  // 离开「主机未就绪」等待
       }
+      // S-M2：握手成功**不**清零自动重连总预算——「主机显示会话被占用 → 握手成功
+      // → 黑屏 <3 s 被主机结束」每轮都握手成功，若在此清零就会 2 s 退避无限循环。
+      // 清零只在 runMediaStream 流运行中「画面稳定 >= 3 s」时经 onPictureStable
+      // 回调执行一次（见上）；<3 s 无画面被主机结束继续计一次失败。
       // 应用退到后台：runMediaStream 已按暂停请求停流（顺序与 resize 分支相同），
       // 没有向主机发 /cancel，会话保持 connected。等待/续播逻辑在循环顶部的
       // pausedWaiting 块（resize 失败转暂停也用同一条路径）。
@@ -3729,6 +3956,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           logWarn(
               "sunshine: cancel failed or the host session is no longer ours after the "
               "resize resume; stopping this control operation");
+          if (!noteAutoReconnectFailure()) continue;
           setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接",
                        "network", backoffMs);
           if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -3767,48 +3995,59 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         // 停止清理：长时间暂停/后台后别的设备可能已接管主机会话，先复核再 cancel。
         if (client != nullptr)
           cancelHostSessionIfStillOurs(*client, current, cachedAppId);
-      } else if (!hostEndedStream && !hostNotReadyRtsp) {
+      } else if (!outcome.restart && !hostEndedStream && !hostNotReadyRtsp) {
         if (client != nullptr) cancelServerSessionBestEffort(*client);
       }
       launched = false;
       if (outcome.stopped) break;
       if (outcome.restart) {
-        // 用户手动重连：重新给 3 次「无画面自动重连」机会。
-        autoReconnects = 0;
+        // 用户手动重连（换代）：旧 attempt 的结果已丢弃，预算清零后进入新 attempt。
+        reconnectBudget.reset();
         g_autoReconnects.store(0);
         continue;
       }
 
       if (!outcome.connected) {
-        // 首连/重连时主机可能还没把 RTSP 端口拉起来（应用正在启动）：把
-        // 「连接被拒/超时类」的握手失败单独计时（契约 C：从第一次失败起 90 s，
-        // 退避 1→2→3 s 封顶 3 s），不计入配对「连续 2 次传输失败转 failed」的
-        // 计数，也不走下面的通用网络退避。其它启动失败维持原规则。
+        // 首连/重连时主机可能还没把 RTSP 端口拉起来（应用正在启动）：「连接被拒/
+        // 超时类」的握手失败走自己的 90 s 独立预算（契约 C：从第一次失败起 90 s，
+        // 退避 1→2→3 s 封顶 3 s），**不**消耗自动重连的 3 次额度、也不启动它的
+        // 60 秒窗口——PC 首连可能要十几秒到一分多钟才能就绪。只有 90 秒预算耗尽
+        // 时才把这一次失败计入总预算一份，由总预算决定继续还是 failed。
         if (rtspFailureIsHostNotReady(outcome)) {
           const std::chrono::steady_clock::time_point now =
               std::chrono::steady_clock::now();
-          if (rtspNotReadyRetries == 0) rtspNotReadyStart = now;
+          if (rtspNotReadyRetries == 0) {
+            rtspNotReadyStart = now;
+            reconnectBudget.pauseWindow();  // 未就绪等待期间 60 s 窗口暂停计时
+          }
           const long long elapsedMs = static_cast<long long>(
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   now - rtspNotReadyStart).count());
+          const long long leftMs = 90000 - elapsedMs;
           if (elapsedMs >= 90000) {
             rtspNotReadyRetries = 0;
             rtspNotReadyBackoffMs = 1000;
+            reconnectBudget.resumeWindow();  // 离开未就绪等待，窗口恢复计时
             logWarn(formatText(
                 "sunshine: host still not ready for RTSP after 90 s (%lld ms); "
                 "stopping the retry",
                 elapsedMs));
-            setHostPhase(
-                host, SunshinePhaseFailed,
-                "主机 90 秒内仍未就绪（RTSP 握手持续被拒/超时）：请确认主机上的应用已启动后重试",
-                "network", 0);
-            parkAwaitingReconnect(host, current);
+            // 90 秒独立预算耗尽：只在这里计入统一预算一次。总预算耗尽时
+            // noteAutoReconnectFailure() 已切 failed/network 并等手动重连；
+            // 仍允许重连时重新起算一段 90 秒预算继续等主机就绪。
+            if (!noteAutoReconnectFailure()) continue;
+            setHostPhase(host, SunshinePhaseReconnecting, outcome.text, "network",
+                         rtspNotReadyBackoffMs);
+            if (!host.sleepUnlessStopped(host.user, rtspNotReadyBackoffMs)) {
+              if (host.stopRequested(host.user)) break;
+            }
+            rtspNotReadyBackoffMs = std::min(rtspNotReadyBackoffMs + 1000, 3000);
             continue;
           }
           ++rtspNotReadyRetries;
           logWarn(formatText(
-              "sunshine: host not ready for RTSP yet (attempt %d, %d ms elapsed)",
-              rtspNotReadyRetries, static_cast<int>(elapsedMs)));
+              "sunshine: 主机尚未就绪，第 %d 次重试（剩余 %d ms）",
+              rtspNotReadyRetries, leftMs > 0 ? static_cast<int>(leftMs) : 0));
           setHostPhase(host, SunshinePhaseReconnecting, outcome.text, "network",
                        rtspNotReadyBackoffMs);
           if (!host.sleepUnlessStopped(host.user, rtspNotReadyBackoffMs)) {
@@ -3817,32 +4056,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           rtspNotReadyBackoffMs = std::min(rtspNotReadyBackoffMs + 1000, 3000);
           continue;
         }
-        // 其它 RTSP 阶段失败沿用原规则：保持 1 s 退避重试（backoffMs 每次尝试都
-        // 会重置回 1000），自动重连窗口内计入 60 s 总预算，W 级日志打出
-        // 「主机尚未就绪，第 n 次重试」。
-        if (autoReconnects > 0 && outcome.failedStage == STAGE_RTSP_HANDSHAKE) {
-          const std::chrono::steady_clock::time_point now =
-              std::chrono::steady_clock::now();
-          if (now >= reconnectDeadline) {
-            autoReconnects = 0;
-            hostNotReadyRetries = 0;
-            g_autoReconnects.store(0);
-            logWarn("sunshine: reconnect budget exhausted; host still not ready");
-            setHostPhase(
-                host, SunshinePhaseFailed,
-                "主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试",
-                "network", 0);
-            parkAwaitingReconnect(host, current);
-            continue;
-          }
-          ++hostNotReadyRetries;
-          const long long leftMs = static_cast<long long>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  reconnectDeadline - now).count());
-          logWarn(formatText(
-              "sunshine: 主机尚未就绪，第 %d 次重试（剩余 %lld ms）",
-              hostNotReadyRetries, leftMs > 0 ? leftMs : 0));
-        }
+        // 其它启动失败计入统一自动重连预算（3 次 / 60 s，先到者为准）。预算耗尽
+        // 时 noteAutoReconnectFailure() 已切 failed/network 并等手动重连。
+        if (!noteAutoReconnectFailure()) continue;
         // 启动失败：网络类退避重试；stop 已在 outcome 里。
         setHostPhase(host, SunshinePhaseReconnecting,
                      outcome.text.empty() ? std::string("Sunshine 串流启动失败") : outcome.text,
@@ -3867,8 +4083,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       if (hostEndedStream && outcome.pictureMs >= 3000) {
         // 用户已经看到 >=3 秒正常画面：主机主动结束（关游戏、/cancel 等）。
         // 不自动重连，停在 disconnected，保留会话供手动重连。
-        autoReconnects = 0;
-        g_autoReconnects.store(0);
+        // （预算已在画面稳定 >= 3 s 时经 onPictureStable 回调清零。）
         logWarn(formatText(
             "sunshine: host ended the stream after %llu ms of picture; no auto "
             "reconnect",
@@ -3880,32 +4095,19 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       if (hostEndedStream) {
         // 主机结束串流、但正常画面不到 3 秒（或从未有画面）：典型场景是主机
         // 显示会话被接回/远程桌面占用（tscon 等），串流被主机踢掉，客户端只会
-        // 看到黑屏。按「主机显示会话状态变化」处理：自动重连，最多 3 次
-        // （2/4/8s 退避），每次重新走 /serverinfo ->（resume/cancel）-> /launch。
-        if (autoReconnects >= 3) {
-          autoReconnects = 0;
-          g_autoReconnects.store(0);
-          logWarn("sunshine: giving up after 3 no-picture auto reconnects; "
-                  "host display session is probably unavailable");
-          setHostPhase(host, SunshinePhaseFailed,
-                       "主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试",
-                       "network", 0);
-          parkAwaitingReconnect(host, current);
-          continue;
-        }
-        ++autoReconnects;
-        g_autoReconnects.store(autoReconnects);
-        hostNotReadyRetries = 0;
-        reconnectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        const int delayMs = 2000 << (autoReconnects - 1);  // 2s / 4s / 8s
+        // 看到黑屏。按「主机显示会话状态变化」处理：走统一自动重连预算
+        // （3 次 / 60 s，2/4/8s 退避），每次重新走 /serverinfo ->（resume/cancel）
+        // -> /launch。
+        if (!noteAutoReconnectFailure()) continue;
+        const int delayMs = 2000 << (reconnectBudget.attempts - 1);  // 2s / 4s / 8s
         logWarn(formatText(
             "sunshine: host ended the stream after %llu ms of picture (<3000 ms); "
             "auto reconnect %d/3 in %d ms",
-            outcome.pictureMs, autoReconnects, delayMs));
+            outcome.pictureMs, reconnectBudget.attempts, delayMs));
         setHostPhase(
             host, SunshinePhaseReconnecting,
             formatText("主机结束了串流且没有画面，%d 秒后自动重连（%d/3）",
-                       delayMs / 1000, autoReconnects),
+                       delayMs / 1000, reconnectBudget.attempts),
             "network", delayMs);
         if (!host.sleepUnlessStopped(host.user, delayMs)) {
           if (host.stopRequested(host.user)) break;
@@ -3913,8 +4115,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         continue;
       }
 
-      // 其它错误码（网络中断、无视频流量等）：保持既有的 reconnecting +
-      // 1s..4s 退避重连，/cancel 已在上面发过。
+      // 其它错误码（网络中断、无视频流量等）：同样计入统一预算，保持
+      // reconnecting + 1s..4s 退避重连，/cancel 已在上面发过。
+      if (!noteAutoReconnectFailure()) continue;
       setHostPhase(host, SunshinePhaseReconnecting, outcome.text, "network",
                    backoffMs);
       if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -4005,7 +4208,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     } catch (const tg::sunshine::NvError& error) {
       const std::string message = sanitizeLine(error.what());
       logWarn("sunshine nvhttp error: " + message);
+      if (host.stopRequested(host.user)) break;
       if (error.http_status() == 0) {
+        // 传输层失败（含超过 1 MiB / XML 过复杂的「主机异常响应」）：可自动恢复，
+        // 计入统一预算。
+        if (resumeGenerationExpired(host, generation)) continue;
+        if (!noteAutoReconnectFailure()) continue;
         setHostPhase(host, SunshinePhaseReconnecting, message, "network",
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -4019,6 +4227,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     } catch (const std::exception& error) {
       const std::string message = formatText("Sunshine 会话错误：%s", error.what());
       logWarn(message);
+      if (host.stopRequested(host.user)) break;
+      if (resumeGenerationExpired(host, generation)) continue;
+      if (!noteAutoReconnectFailure()) continue;
       setHostPhase(host, SunshinePhaseReconnecting, message, "network",
                    backoffMs);
       if (!host.sleepUnlessStopped(host.user, backoffMs)) {

@@ -407,10 +407,13 @@ export default class EntryAbility extends UIAbility {
     const sessions = allSessions();
     let resumed = 0;
     for (let i = 0; i < sessions.length; i++) {
-      // windowOpen: a session whose page was destroyed (back to the list) has no
-      // surface. It must stay paused on foreground; the page resumes it once it
-      // is reopened and its surface is ready (avoids a Buffer-mode fallback).
-      if (resumeSunshineStream(sessions[i].sessionId, sessions[i].windowOpen)) {
+      // windowVisible: a session whose page was destroyed (back to the list)
+      // has no surface, and a page that is open but covered by the main list
+      // has a suspended render thread. Both must stay paused on foreground;
+      // the page resumes it once it is really shown again and its surface is
+      // ready (avoids a Buffer-mode fallback and a stalled decoder whose
+      // output nobody consumes).
+      if (resumeSunshineStream(sessions[i].sessionId, sessions[i].windowVisible)) {
         resumed++;
       }
     }
