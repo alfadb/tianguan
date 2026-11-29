@@ -93,6 +93,17 @@ export const pauseSunshineStream: (sessionId: string) => boolean;
 // request was newly queued; false for an unknown / non-Sunshine session, one
 // that is not paused / already resuming, or windowVisible=false.
 export const resumeSunshineStream: (sessionId: string, windowVisible?: boolean) => boolean;
+// Sunshine/Moonlight only: answer the host-busy confirmation shown while
+// sessionStatus().state == "confirm-required" (the status also carries a
+// `confirm` object: kind="cancel-and-start", runningApp/runningAppName,
+// targetApp/targetAppName, timeoutMs). allow=true ends the app currently
+// running on the host and starts the requested one; allow=false cancels and the
+// session ends with state="disconnected" + errorCode="cancelled" (error
+// 「已取消：主机正在运行 <名>」). No answer within timeoutMs (30 s) is treated
+// exactly like allow=false. Synchronous boolean: true when the answer was
+// accepted; false for an unknown / non-Sunshine session or when the phase is no
+// longer waiting. Leaving the phase clears the `confirm` object.
+export const resolveSunshineConfirm: (sessionId: string, allow: boolean) => boolean;
 // RDP only: set the remote CapsLock/NumLock toggle state to the given absolute
 // values through the Client Synchronize Event (Sync PDU). The key events
 // themselves are not forwarded on RDP. VNC is a no-op. Returns "OK" or

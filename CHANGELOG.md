@@ -4,7 +4,7 @@
 
 ## 未发布
 
-新增第三种协议 Sunshine（Moonlight 客户端，服务端为 Sunshine），并补上获取上游的脚本与 host 侧实验目录。2026-11-28 补上零拷贝呈现、跟随窗口分辨率、光标开关、手柄与延迟度量；同日修复零拷贝会话重开/表面重建后的黑屏与分辨率续播的 `/resume` 连锁，并新增非 2in1 设备的退后台暂停 / 回前台续播。2026-11-29 补上配对信任第一批：pin 记录改为按主机建键、TLS 闸门 fail-closed，配对码改由客户端生成，并把配对恢复改为全自动（删本地旧记录 + 按主机换新客户端证书），主机重复配对记录（Sunshine 2026.906+，上游 #5696）不再锁死本设备。
+新增第三种协议 Sunshine（Moonlight 客户端，服务端为 Sunshine），并补上获取上游的脚本与 host 侧实验目录。2026-11-28 补上零拷贝呈现、跟随窗口分辨率、光标开关、手柄与延迟度量；同日修复零拷贝会话重开/表面重建后的黑屏与分辨率续播的 `/resume` 连锁，并新增非 2in1 设备的退后台暂停 / 回前台续播。2026-11-29 补上配对信任第一批：pin 记录改为按主机建键、TLS 闸门 fail-closed，配对码改由客户端生成，并把配对恢复改为全自动（删本地旧记录 + 按主机换新客户端证书），主机重复配对记录（Sunshine 2026.906+，上游 #5696）不再锁死本设备。2026-11-29 第二批补上取消权限与会话归属：不再自动取消不是本会话建立的主机会话（新增 `confirm-required` 确认卡片与 `resolveSunshineConfirm`），同一主机只保留一个会话窗口，首连 `/launch` / `/resume` 超时放宽到 30 秒、RTSP「主机未就绪」改为独立 90 秒预算。
 
 ### 新增
 
@@ -19,6 +19,7 @@
 - Sunshine 气泡径向菜单改为两级（2026-11-28）：主环最小化 / 全屏 / 光标▸ / 断开，二级为本地光标 / 远端光标；图标改用系统 Symbol 字形，像素级居中复测 ≤1 px；VNC / RDP 菜单不变。
 - 非 2in1 设备前后台暂停 / 续播（2026-11-28）：应用退到后台时暂停 Sunshine 串流、回前台续播（`pauseSunshineStream` / `resumeSunshineStream`，状态 JSON `streamPaused`）。退后台后系统会施加后台网络约束并冻结进程，约 8 秒后串流套接字被中止（错误码 103）；暂停不发 `/cancel`、会话保持 `connected`，后台期间不发起控制面请求，回前台走与分辨率调整相同的 `/resume` 路径。PC（2in1）行为不变。
 - 配对改为全自动恢复（2026-11-29）：删除全部手动「忘记配对」入口（卡片菜单项、指纹不匹配面板按钮与 `forgetSunshinePairing` API）。本机没有可信记录、已认证 HTTPS 返回 401/403（主机移除本设备）、服务端证书与本地记录不符（主机重装或换证书）三种情况走同一条路径：自动删除该主机的本地旧 pin、按主机生成新的客户端身份证书（不影响其它主机）、显示新配对码进入配对，用户只需在主机网页「PIN」页输入；状态 JSON 新增 `pairing.reason`（`not-paired` / `host-revoked` / `certificate-changed` / `pair-failed`），面板显示对应原因行。指纹不匹配不再是终态（连续 4 次自动恢复仍不符才报 `protocol`）。每次自动换码重试也换证书，因此主机重复记录缺陷（上游 #5696）不再锁死本设备。已配对主机继续用全局身份，升级不触发配对。
+- 主机忙确认卡片与 `resolveSunshineConfirm`（2026-11-29）：主机上正在运行的应用不是本会话建立的时，会话进入 `state=confirm-required`，窗口中央弹确认卡片「主机正在运行：<名>」+「结束并启动」/「取消」，30 秒无应答视同拒绝；只有「结束并启动」才发一次 `/cancel` + `/launch`，取消或超时以 `disconnected` + `errorCode=cancelled` 结束且不发 `/cancel`。状态 JSON 新增 `confirm` 对象（`kind`、`runningApp(Name)`、`targetApp(Name)`、`timeoutMs`）；NAPI 新增同步接口 `resolveSunshineConfirm(sessionId, allow)`。
 
 ### 变更
 
@@ -28,6 +29,8 @@
 - Sunshine pin 记录改为按主机建键的单文件（`<stateDir>/pins/h-…pin`，内含 host / port / sha256 与服务端证书 PEM），旧 `server-<host>-<port>.pem` / `.sha256` 成对且归属可解析时兼容读取，并在校验通过后迁移（旧文件保留）；记录损坏、归属冲突或多个 `host=` 字段不使用、不覆盖，自动恢复清理时归属冲突也不删除，并把清理失败当作 `protocol` 停下（需人工处理）。
 - Sunshine 配对交互改为与上游 Moonlight 一致：客户端自动生成 4 位配对码并显示（状态 JSON `pairing.pin`，保留前导零），用户在主机 Sunshine 网页「PIN」页输入；输错或超时自动换新码并换新客户端证书，最多 3 次，之后等用户手动重连；删除 `submitPin` 接口与 PIN 输入框。
 - NAPI：删除 `submitPin`；状态 JSON 的 `pairing` 增加 `pin`、`clientCertSha256` 与 `reason`，详见 `docs/napi-contract.md`。
+- 同一 Sunshine 主机只允许一个会话窗口（2026-11-29）：按「协议 sunshine + host（小写，端口不计）」跨连接条目判定，已有会话或在途连接时「连接」「保存并连接」等新建路径改为激活现有窗口（失败 / 断开 / 重连中则先重连）并提示，卡片「⋯」菜单对 Sunshine 隐藏「新建会话」；复制副本、同主机不同端口同样命中。RDP 的同账号规则不变，VNC 多会话不变。原生侧不再做本机串流互斥或排队等待。
+- NAPI：导出数 34 → 35（新增 `resolveSunshineConfirm`）；状态 JSON 的 `state` 增加 `confirm-required`、`errorCode` 增加 `cancelled`，并新增 `confirm` 对象，详见 `docs/napi-contract.md`。
 
 ### 修复
 
@@ -36,6 +39,9 @@
 - 分辨率重启的 `/resume` 改用专用超时与有限重试，消除 `/resume` 超时 → cancel → RTSP 握手连败的连锁；PC 全屏切换约 20 秒 → 12–14 秒。
 - Sunshine TLS 闸门 fail-closed（2026-11-29）：有 pin 必须匹配、无 pin 只允许配对第五阶段（TOFU）；不再把明文 `/serverinfo` 或主机 `PairStatus` 自述当已认证，本地没有 pin 时即使主机自报已配对也进入配对。
 - Sunshine 有副作用的决定只采信通过 pin 校验的 HTTPS `/serverinfo`（`/resume` / `/cancel` / `/launch`），明文只用于发现，配对后重读一次；首连优先用明文公布的 `HttpsPort` 发第一条 TLS；HTTP/XML 状态严格解析（空值 / 非数字 / 重复 `status_code` / 溢出不算成功，矛盾以更拒绝者为准）；认证错误类别保留（缺 pin → `pairing-required`，指纹不符 → 自动删本地记录、换新证书并重新配对，已过 pin 校验的 401/403 → `host-revoked` 重新配对）；端口缓存只来自已认证探测，失效后有一次有界重新发现。
+- Sunshine 不再自动取消不是本会话建立的主机会话（2026-11-29）：主机 BUSY 时只有归属记录属于本会话且运行的是目标应用才 `/resume` 接管，否则进入 `confirm-required` 等用户决定；`/launch` / `/resume` 发包前先登记归属（超时不撤销，明确失败才撤销），主机变 FREE / 换应用 / 结束本机串流 / 进入人工重连 / 停止收尾即失效。停止与断开发 `/cancel` 前用已认证 `/serverinfo` 复核，只有主机明确 FREE、换了应用或记录不属本会话才跳过（日志带 `current_game` / `appId` / `owned` / `reason`）；`/serverinfo` 读不到时照常尽力 `/cancel`，不把一次抖动误判成别人的会话。
+- Sunshine 首连 `/launch` / `/resume` 超时 10 秒 → 30 秒（主机拉起 Desktop 实测 9–10 秒）：旧超时会误判成网络超时，重连看到自己的会话 BUSY 后弹确认卡，甚至连锁到 `/cancel` + RTSP 连败。
+- Sunshine 首连 RTSP 握手「主机未就绪」（`ECONNREFUSED` / `ETIMEDOUT`）改为独立预算：从第一次失败起 90 秒、退避 1→2→3 秒（封顶 3 秒），不计入配对「连续 2 次传输失败转 `failed`」的计数，也不走通用网络退避；期间不发 `/cancel` 并保留归属记录，90 秒后以 `failed` + `network` 停下并提示主机未就绪。
 
 ### 构建
 

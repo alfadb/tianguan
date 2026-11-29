@@ -91,6 +91,27 @@ export interface PairingInfo {
   reason?: 'not-paired' | 'host-revoked' | 'certificate-changed' | 'pair-failed';
 }
 
+/**
+ * Sunshine host-busy confirmation attached to state="confirm-required". The
+ * host is already running another app, so the backend waits for the user to
+ * decide whether it may end that app and start the requested one. The backend
+ * treats no answer within timeoutMs as a refusal.
+ */
+export interface ConfirmInfo {
+  /** Only "cancel-and-start" today: end the running app, then start targetApp. */
+  kind: 'cancel-and-start';
+  /** App id/executable currently running on the host. */
+  runningApp: string;
+  /** Display name of runningApp (the line the card shows). */
+  runningAppName: string;
+  /** App id/executable the session wants to start. */
+  targetApp: string;
+  /** Display name of targetApp (shown inside the quoted title). */
+  targetAppName: string;
+  /** Answer budget in milliseconds (currently 30000); expiry = refusal. */
+  timeoutMs: number;
+}
+
 /** Sunshine: the size the backend restarts the stream at (status.resize). */
 export interface ResizeInfo {
   width: number;
@@ -147,6 +168,12 @@ export interface SessionStatus {
    * (state="pairing-required"). pairing.pin may be absent for the first poll.
    */
   pairing?: PairingInfo;
+  /**
+   * Sunshine only: present only while state="confirm-required": the host is
+   * running another app and waits for the user's answer. Absent means the phase
+   * is over (or the prompt was never raised).
+   */
+  confirm?: ConfirmInfo;
   /**
    * Sunshine only: present only while state="connected". True when the decoded
    * picture has been continuously black (or no frame arrived yet) for at least
@@ -210,6 +237,8 @@ export const SESSION_STATE_TRUST_REQUIRED: string = 'trust-required';
 export const SESSION_STATE_RECONNECTING: string = 'reconnecting';
 /** Sunshine only: waiting for the user to enter the client-generated pairing code. */
 export const SESSION_STATE_PAIRING_REQUIRED: string = 'pairing-required';
+/** Sunshine only: the host runs another app; waiting for the user's answer. */
+export const SESSION_STATE_CONFIRM_REQUIRED: string = 'confirm-required';
 
 /**
  * errorCode of a failed session whose RDP account was taken over by another
@@ -225,6 +254,12 @@ export const SESSION_ERROR_SESSION_TAKEN_OVER: string = 'session-taken-over';
  * displayed pairing.pin; no reconnect and no submit call is needed.
  */
 export const SESSION_ERROR_PAIR_FAILED: string = 'pair-failed';
+
+/**
+ * Sunshine only, state="disconnected": the host-busy confirmation was answered
+ * "cancel" or expired (30 s). The session ends by user decision, not failure.
+ */
+export const SESSION_ERROR_CANCELLED: string = 'cancelled';
 
 export function buildOptionsJson(options: SessionOptions): string {
   return JSON.stringify(options);
@@ -500,6 +535,27 @@ export function resumeSunshineStream(sessionId: string,
     return diag.resumeSunshineStream(sessionId, windowVisible) === true;
   } catch (error) {
     warn('resumeSunshineStream', error);
+    return false;
+  }
+}
+
+/**
+ * Sunshine only: answers the host-busy confirmation (state="confirm-required",
+ * status.confirm). allow=true ends the app currently running on the host and
+ * starts the requested one; allow=false cancels, and the session then ends with
+ * state="disconnected" + errorCode="cancelled". The backend treats no answer
+ * within confirm.timeoutMs (30 s) exactly like allow=false. Synchronous
+ * boolean: true when the answer was accepted; false for an unknown /
+ * non-Sunshine session or when the phase is no longer waiting (the request may
+ * have already expired or been answered).
+ */
+export function resolveSunshineConfirm(sessionId: string, allow: boolean): boolean {
+  try {
+    return diag.resolveSunshineConfirm(sessionId, allow) === true;
+  } catch (error) {
+    // logLine keeps the failure visible in non-debug builds (hilog is not).
+    logLine(TAG, 'session-api resolveSunshineConfirm 失败 session=' + sessionId +
+      ' allow=' + String(allow) + ' error=' + String(error));
     return false;
   }
 }

@@ -81,13 +81,15 @@ import {
   copyCursor, forgetTrustedFingerprint, parseFrameMeta, reconnectSession,
   releaseSessionInput,
   requestFullFrame, requestDesktopSize, sendKey, sendPointer, sessionStatus,
-  pauseSunshineStream, resumeSunshineStream,
+  pauseSunshineStream, resumeSunshineStream, resolveSunshineConfirm,
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
   syncRemoteLockState, setRemoteCursorHidden, logLine, releaseGamepad, sendGamepadState,
   SESSION_STATE_CONNECTED, SESSION_STATE_DISCONNECTED, SESSION_STATE_FAILED,
   SESSION_STATE_TRUST_REQUIRED,
-  SESSION_STATE_PAIRING_REQUIRED, SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_ERROR_PAIR_FAILED
+  SESSION_STATE_PAIRING_REQUIRED, SESSION_STATE_CONFIRM_REQUIRED,
+  SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_ERROR_PAIR_FAILED,
+  SESSION_ERROR_CANCELLED
 } from '../diag/SessionApi';
 import type { CursorInfo, FrameMeta, SessionStatus } from '../diag/SessionApi';
 import {
@@ -680,6 +682,17 @@ struct Remote {
   /** Native error text of the pair-failed status; the host-lock guidance is
    * shown verbatim instead of the generic "new code" line. */
   @State private pairingError: string = '';
+  // Sunshine host-busy confirmation (state=confirm-required): the host runs
+  // another app and the backend waits up to confirm.timeoutMs (30 s) for the
+  // user's answer. The card is a central interactive overlay so it works both
+  // before the first frame and over a last rendered frame (PC and phone).
+  @State private needsConfirm: boolean = false;
+  /** status.confirm.runningAppName (falls back to runningApp when absent). */
+  @State private confirmRunningAppName: string = '';
+  /** status.confirm.targetAppName (falls back to targetApp when absent). */
+  @State private confirmTargetAppName: string = '';
+  /** An answer was accepted: both buttons stay disabled until the phase moves. */
+  @State private confirmBusy: boolean = false;
   // Terminal failure (state=failed, except fingerprint-mismatch which keeps its
   // own panel): a session that already has a picture keeps that last frame and
   // never reaches the "waiting for first frame" node again, so the reason and
@@ -3938,6 +3951,9 @@ struct Remote {
     // Leaving "connected" (reconnect, failure, trust prompt, disconnect) means
     // the server side may never have seen the key/button releases.
     const wasConnected = this.lastState === SESSION_STATE_CONNECTED;
+    // Previous poll was the host-busy prompt: an accepted answer must keep both
+    // buttons disabled while the native side switches phases.
+    const wasConfirm = this.lastState === SESSION_STATE_CONFIRM_REQUIRED;
     if (wasConnected && status.state !== SESSION_STATE_CONNECTED) {
       this.releaseAllInputs('state-left-connected');
       // The black-picture hint belongs to a connected picture; leaving the
@@ -4075,6 +4091,12 @@ struct Remote {
       // cursor immediately, without waiting for the next poll.
       this.placeCursor();
     }
+    // The host-busy prompt only lives while its phase does: leaving it (pairing,
+    // trust, connected, failed, disconnect) folds the card away and re-enables
+    // its buttons for a future prompt. Checked before the pairing early return.
+    if (status.state !== SESSION_STATE_CONFIRM_REQUIRED && this.needsConfirm) {
+      this.clearConfirm();
+    }
     // State machine -> status text.
     // Sunshine pairing: the client generates the code and the user enters it
     // on the host's web page. The phase stays pairing-required while waiting,
@@ -4101,6 +4123,41 @@ struct Remote {
     // disconnected / reconnect): fold the panel away.
     if (this.needsPairing) {
       this.clearPairing();
+    }
+    // Sunshine host-busy confirmation: the host runs another app and the backend
+    // waits for the user's answer (30 s, then refusal). Only a status that
+    // actually carries the `confirm` object opens the card; without it the phase
+    // is not actionable and the normal connecting/waiting display stays.
+    if (status.state === SESSION_STATE_CONFIRM_REQUIRED) {
+      const confirmInfo = status.confirm;
+      this.needsTrust = false;
+      this.fingerprint = '';
+      this.clearTrustMismatch();
+      this.failureVisible = false;
+      this.reconnectingHintVisible = false;
+      this.reconnectingResizeHint = false;
+      if (confirmInfo !== undefined) {
+        const runningName = typeof confirmInfo.runningAppName === 'string' &&
+          confirmInfo.runningAppName.length > 0 ? confirmInfo.runningAppName :
+          (typeof confirmInfo.runningApp === 'string' ? confirmInfo.runningApp : '');
+        const targetName = typeof confirmInfo.targetAppName === 'string' &&
+          confirmInfo.targetAppName.length > 0 ? confirmInfo.targetAppName :
+          (typeof confirmInfo.targetApp === 'string' ? confirmInfo.targetApp : '');
+        // A fresh prompt (or a different app pair) re-enables the buttons; a
+        // poll of the SAME prompt keeps an already accepted answer disabled.
+        if (!wasConfirm || this.confirmRunningAppName !== runningName ||
+            this.confirmTargetAppName !== targetName) {
+          this.confirmBusy = false;
+        }
+        this.needsConfirm = true;
+        this.confirmRunningAppName = runningName;
+        this.confirmTargetAppName = targetName;
+        this.statusText = '等待确认';
+      } else {
+        this.clearConfirm();
+        this.statusText = '连接中…';
+      }
+      return;
     }
     if (status.state === SESSION_STATE_TRUST_REQUIRED) {
       this.clearTrustMismatch();
@@ -4202,6 +4259,16 @@ struct Remote {
         // the window would keep the last frame silently. Reuse the failed
         // panel (same 重新连接 / 返回连接列表 actions) when there is an error
         // text; VNC/RDP keep their silent 已断开 behaviour.
+        if (status.errorCode === SESSION_ERROR_CANCELLED) {
+          // User declined the host-busy prompt (or its 30 s budget expired):
+          // same "user cancelled" class as closing the window, not a failure.
+          // Close the page/window; the list then shows 未连接 for this row.
+          this.statusText = '已取消';
+          this.failureVisible = false;
+          this.clearConfirm();
+          this.leavePage();
+          return;
+        }
         if (this.sessionProtocol() === 'sunshine' && status.error.length > 0) {
           this.failureDetail = status.error;
           this.failureVisible = true;
@@ -5992,6 +6059,37 @@ struct Remote {
     this.pairingError = '';
   }
 
+  /** Folds the Sunshine host-busy card and re-enables its buttons. */
+  private clearConfirm(): void {
+    this.needsConfirm = false;
+    this.confirmRunningAppName = '';
+    this.confirmTargetAppName = '';
+    this.confirmBusy = false;
+  }
+
+  /**
+   * 结束并启动 / 取消 in the host-busy card. The answer goes to the native side,
+   * which either restarts the target app (state leaves confirm-required) or ends
+   * the session (state=disconnected + errorCode=cancelled). True means accepted:
+   * both buttons stay disabled until the phase moves, so a second tap cannot
+   * answer twice. The native side also refuses an answer after its 30 s budget
+   * expired (false); that status arrives on the next poll.
+   */
+  private answerSunshineConfirm(allow: boolean): void {
+    if (this.sessionId.length === 0 || this.confirmBusy) {
+      return;
+    }
+    const accepted = resolveSunshineConfirm(this.sessionId, allow);
+    if (!accepted) {
+      logLine(TAG, 'sunshine confirm 未被受理（相位已结束或会话不可用） session=' +
+        this.sessionId + ' allow=' + String(allow));
+      this.statusText = '确认未被受理，请重试';
+      return;
+    }
+    this.confirmBusy = true;
+    this.statusText = allow ? '正在结束主机上的应用并启动…' : '已取消，正在结束会话…';
+  }
+
   /** User-facing line for status.pairing.reason ('' for unknown values). */
   private pairingReasonLabel(reason: string): string {
     switch (reason) {
@@ -6836,9 +6934,10 @@ struct Remote {
           // (the centred reconnect note below says the same thing, once).
           // streamPaused also uses this overlay (the last frame is still on
           // screen, but the stream is deliberately stopped while the app is in
-          // the background).
+          // the background). The host-busy card below replaces this hint while
+          // confirm-required is waiting for an answer.
           if ((!this.canvasShown || this.streamPaused) && !this.failureVisible &&
-              !this.reconnectingHintVisible) {
+              !this.reconnectingHintVisible && !this.needsConfirm) {
             Column({ space: 12 }) {
               LoadingProgress().width(36).height(36)
               // While pairing the stream is really waiting for the host's web
@@ -6852,6 +6951,54 @@ struct Remote {
             .height('100%')
             .justifyContent(FlexAlign.Center)
             .hitTestBehavior(HitTestMode.None)
+          }
+          // Sunshine only: the host runs another app and the backend waits for
+          // the user's answer (state=confirm-required, status.confirm). A
+          // central interactive card in the same overlay style as the failure
+          // panel, so it works both before the first frame and over the last
+          // rendered frame, on PC and phone. It swallows taps outside its two
+          // buttons so a click cannot reach the remote picture underneath.
+          if (this.needsConfirm) {
+            Column({ space: 18 }) {
+              Text('主机正在运行：' + this.confirmRunningAppName)
+                .fontSize(16)
+                .fontColor(Color.White)
+                .textAlign(TextAlign.Center)
+                .width('100%')
+                .constraintSize({ maxWidth: 520 })
+              Text('启动「' + this.confirmTargetAppName +
+                '」需要先结束主机上正在运行的应用。是否继续？')
+                .fontSize(14)
+                .fontColor(Color.White)
+                .textAlign(TextAlign.Center)
+                .width('100%')
+                .constraintSize({ maxWidth: 520 })
+              Row({ space: 12 }) {
+                Button('结束并启动')
+                  .fontSize(14)
+                  .fontColor(Color.White)
+                  .backgroundColor($r('app.color.brand'))
+                  .height(40)
+                  .borderRadius(12)
+                  .focusable(false)
+                  .enabled(!this.confirmBusy)
+                  .onClick(() => { this.answerSunshineConfirm(true); })
+                Button('取消')
+                  .fontSize(14)
+                  .height(40)
+                  .borderRadius(12)
+                  .focusable(false)
+                  .enabled(!this.confirmBusy)
+                  .onClick(() => { this.answerSunshineConfirm(false); })
+              }
+            }
+            .width('100%')
+            .height('100%')
+            .padding({ left: 24, right: 24 })
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor('rgba(0,0,0,0.55)')
+            .focusable(false)
+            .onClick(() => {})
           }
           // Sunshine only: the picture has been continuously black for >= 3 s,
           // usually because the host console has no logged-in session (an RDP

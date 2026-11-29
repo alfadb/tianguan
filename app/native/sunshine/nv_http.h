@@ -42,6 +42,20 @@ private:
     std::string response_body_;
 };
 
+// 网络操作在期限内没有完成（连接/读写超时）。上层据此区分「超时，主机可能已经
+// 收到并执行了请求」与「服务端明确拒绝（HTTP/XML/认证失败）」：例如 /launch 读
+// 超时时主机可能已经开始启动应用，归属记录要保留给 /resume。
+class NvTimeoutError : public NvError {
+public:
+    explicit NvTimeoutError(const std::string& message);
+    ~NvTimeoutError() override;
+};
+
+// /launch 与 /resume 的 HTTP 读/写超时：主机拉起应用实测要 9–10 秒，而首连的
+// 默认 io_timeout_ms（10 s，重连 5 s）会把它误判成网络超时。这两个请求单独放宽
+// 到 30 秒；其它请求仍用客户端选项里的超时。backend 在超时日志里也引用它。
+extern const int kLaunchIoTimeoutMs;
+
 // 已固定的服务端证书指纹与本次 TLS 握手不一致：所有 TLS 请求在握手后、发请求前失败。
 class PinMismatchError : public NvError, public PinAuthError {
 public:

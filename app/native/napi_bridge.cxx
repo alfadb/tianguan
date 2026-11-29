@@ -326,6 +326,27 @@ napi_value ResumeSunshineStream(napi_env env, napi_callback_info info) {
   if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
   return result;
 }
+// Sunshine only: resolveSunshineConfirm(sessionId, allow) -> boolean. Answers
+// the state=confirm-required question ("the host is running an application this
+// client did not start"). true = accepted (the session thread consumes it once):
+// allow=true runs exactly one /cancel + /launch, allow=false ends this attempt
+// in disconnected/cancelled WITHOUT /cancel. false = unknown session, not a
+// Sunshine session, phase is not confirm-required, or invalid arguments. The
+// 30 s timeout published in statusJson().confirm.timeoutMs acts like allow=false.
+napi_value ResolveSunshineConfirm(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  std::string id;
+  bool allow = false;
+  bool accepted = false;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+      argc >= 2 && GetStringArg(env, argv[0], 256, id) &&
+      napi_get_value_bool(env, argv[1], &allow) == napi_ok)
+    accepted = tianguan::resolveSunshineConfirm(id, allow);
+  napi_value result = nullptr;
+  if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
+  return result;
+}
 napi_value CreateSession(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -621,6 +642,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"requestDesktopSize", nullptr, RequestDesktopSize, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"pauseSunshineStream", nullptr, PauseSunshineStream, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"resumeSunshineStream", nullptr, ResumeSunshineStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"resolveSunshineConfirm", nullptr, ResolveSunshineConfirm, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"copyRegion", nullptr, CopyRegion, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"copyCursor", nullptr, CopyCursor, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"takeRegion", nullptr, TakeRegion, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -645,7 +667,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 34, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 35, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

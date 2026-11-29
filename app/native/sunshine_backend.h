@@ -8,6 +8,12 @@
 // 帧提交和输入出队都通过下面的 SunshineHost 回调完成。宿主的适配层负责和 VNC/RDP
 // 完全相同的 stop / generation 语义、phase / errorCode 体系和 BGRA 帧镜像。
 //
+// 主机会话所有权约束（S-M1 / X1 / X3）。同一 Sunshine 主机同一时刻只允许一个
+// 会话窗口，由 ArkTS 层守卫（与 RDP 同账号规则一致）；原生侧不做本机名额互斥。
+// 主机上正在运行的应用若不是本会话建立的（没有本会话的归属记录、也没有本会话的
+// 续播凭据），绝不自动 /cancel：进入 confirm-required 等用户应答（30 s 超时按
+// 拒绝处理），只有用户允许后才执行一次 /cancel + /launch。
+//
 // 「主机结束串流」类的终止错误码是 0（ML_ERROR_GRACEFUL_TERMINATION，
 // Limelight.h:421）与 -1（控制流被对端断开且没有 termination 消息，
 // ControlStream.c:1600 / 1369；Sunshine 的 /cancel 与主机端应用退出都走这条）。
@@ -34,7 +40,9 @@ namespace tianguan {
 // 数值与 diagnostics.cxx 的 SessionPhase 一一对应（适配层 static_assert 校验）。
 // 这里重复定义是为了让后端不包含 VNC 侧的翻译单元。PairingRequired 是本次新增的
 // 状态：客户端已生成并展示 4 位配对码、正在等用户在主机网页输入；配对请求在飞
-// 期间保持该相位，既不算失败也不算已连接。
+// 期间保持该相位，既不算失败也不算已连接。ConfirmRequired 也属于「等用户动作」：
+// 主机上正在运行的应用不是本客户端建立的会话，必须由用户明确同意后才能发
+// /cancel + /launch（状态 JSON 的 confirm 对象描述这次询问）。
 enum SunshinePhase {
   SunshinePhaseConnecting = 0,
   SunshinePhaseConnected = 1,
@@ -42,12 +50,16 @@ enum SunshinePhase {
   SunshinePhaseFailed = 3,
   SunshinePhaseTrustRequired = 4,
   SunshinePhaseReconnecting = 5,
-  SunshinePhasePairingRequired = 6
+  SunshinePhasePairingRequired = 6,
+  SunshinePhaseConfirmRequired = 7
 };
 
 // 一次连接尝试需要的全部参数。调用方在会话线程启动前从 SessionState 拷出。
 struct SunshineOptions {
   std::string host;
+  // 会话 id（diagnostics 的 sessionId）：主机会话归属记录的持有者标识（决定
+  // 「这个主机会话是不是本会话建立的」），不参与协议。调用方必须填。
+  std::string sessionId;
   int port = 47989;          // Sunshine 的 HTTP 端口（HTTPS 默认取 port - 5）
   std::string stateDir;      // 应用沙箱绝对路径：身份、服务端 pin 都落在这里
   std::string app = "Desktop";
@@ -145,6 +157,18 @@ struct SunshineHost {  void* user = nullptr;
                               const char* appVersion) = nullptr;
   // 实际启动的应用标题（/applist 匹配结果），作为状态 JSON 的可选字段。
   void (*setAppTitle)(void* user, int generation, const char* title) = nullptr;
+
+  // confirm-required 的询问内容（契约：状态 JSON 的 confirm 对象）。只在相位进入
+  // confirm-required 之前发布一次；离开该相位时宿主清空。runningApp/Name 是主机
+  // /serverinfo 的 currentgame 在 /applist 里匹配到的标题（查不到用 "#<id>"），
+  // targetApp/Name 是本次要启动的应用标题。kind 目前只有 "cancel-and-start"。
+  void (*setConfirmRequired)(void* user, int generation, const char* kind,
+                             const char* runningApp, const char* runningAppName,
+                             const char* targetApp, const char* targetAppName,
+                             int timeoutMs) = nullptr;
+  // 取走用户对 confirm-required 的应答（NAPI resolveSunshineConfirm）：1 = 允许
+  // 取消并启动，-1 = 拒绝，0 = 还没有应答（取走即清，后端只消费一次）。
+  int (*takeConfirmAnswer)(void* user) = nullptr;
 
   // 重建帧镜像（视频 setup 时调用一次）：语义与 RdpHost::resizeFrame 完全相同。
   void (*resizeFrame)(void* user, int generation, int width, int height) = nullptr;

@@ -42,12 +42,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -136,6 +138,7 @@ const char* phaseLabel(int phase) {
     case SunshinePhaseTrustRequired: return "trust-required";
     case SunshinePhaseReconnecting: return "reconnecting";
     case SunshinePhasePairingRequired: return "pairing-required";
+    case SunshinePhaseConfirmRequired: return "confirm-required";
     default: return "(none)";
   }
 }
@@ -1140,6 +1143,211 @@ bool cancelServerSessionActive(tg::sunshine::NvHttpClient& client) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 主机会话归属（S-M1 / X1 / X3）
+//
+// 同一 Sunshine 主机只允许一个会话窗口由 ArkTS 层守卫保证（与 RDP 同账号规则一致），
+// 原生侧不再做本机名额互斥。
+//
+// 「主机会话归属记录」记下本会话在某个主机上建立过的应用会话（/launch 或 /resume
+// 成功后写入）。主机 BUSY 且运行的应用与记录一致、并且记录持有者就是本会话（或
+// 本会话持有一份 /resume 续播凭据）时，才允许 /resume 接管；否则一律进入
+// confirm-required 让用户决定。看到主机 FREE、主机在跑别的应用、主机结束了本机
+// 串流、或会话进入人工重连时清除本会话的记录（记录带 owner，别的会话清不掉）。
+// ---------------------------------------------------------------------------
+std::mutex g_host_session_mutex;
+
+// host -> 本会话在该主机上建立过的会话（owner + 应用 ID）。
+struct OwnedHostSession {
+  std::string sessionId;
+  int appId = 0;
+};
+std::map<std::string, OwnedHostSession> g_owned_host_sessions;
+
+// /launch 或 /resume 成功：记下「这个主机上的会话是本会话建立的」。
+void recordOwnedHostSession(const std::string& hostName,
+                            const std::string& sessionId, int appId) {
+  std::lock_guard<std::mutex> lock(g_host_session_mutex);
+  OwnedHostSession& owned = g_owned_host_sessions[hostName];
+  owned.sessionId = sessionId;
+  owned.appId = appId;
+}
+
+// 只清本会话自己的记录（记录带 owner）：别的会话（例如同一主机的另一个窗口）
+// 的记录绝不能从本会话清掉，否则对方掉线重连会被当成「无法确认归属」而要求用户
+// 先结束自己的应用。
+void clearOwnedHostSession(const std::string& hostName,
+                           const std::string& sessionId) {
+  if (sessionId.empty()) return;
+  std::lock_guard<std::mutex> lock(g_host_session_mutex);
+  std::map<std::string, OwnedHostSession>::iterator it =
+      g_owned_host_sessions.find(hostName);
+  if (it != g_owned_host_sessions.end() && it->second.sessionId == sessionId)
+    g_owned_host_sessions.erase(it);
+}
+
+// 本会话在 host 上建立过的会话运行的应用 ID（0 = 没有记录，或记录属于别的会话）。
+int ownedHostAppId(const std::string& hostName, const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(g_host_session_mutex);
+  std::map<std::string, OwnedHostSession>::const_iterator it =
+      g_owned_host_sessions.find(hostName);
+  if (it == g_owned_host_sessions.end() || it->second.sessionId != sessionId)
+    return 0;
+  return it->second.appId;
+}
+
+// 会话进入终态（failed/disconnected）等人工重连前：本会话的归属记录作废（串流
+// 已经失败/断开，重连时必须重新证明归属）。会话线程出口的守卫会再兜一次，幂等。
+void parkAwaitingReconnect(const SunshineHost& host,
+                           const SunshineOptions& options) {
+  clearOwnedHostSession(options.host, options.sessionId);
+  host.waitForReconnect(host.user);
+}
+
+// 停止/断开清理时凭 launched 发 /cancel 之前，先用已认证 /serverinfo 复核主机上
+// 跑的还是不是「本会话启动的应用」：长时间暂停/后台期间别的设备可能已经接管了该
+// 主机会话，这时按旧 launched 发 /cancel 会误停别人的会话。
+//
+// 跳过 cancel 只在「主机明确不是本会话」时才允许：
+//   * 归属记录不是本会话 / 不是该 appId → reason=record-not-ours；
+//   * 主机明确 FREE（Sunshine: currentgame==0）→ reason=host-free；
+//   * 主机 BUSY 但 currentgame 明确是别的应用 → reason=other-app。
+// serverinfo 读不到（超时/网络/TLS/认证）**不跳过**：一次抖动不能把「本会话刚
+// launch 成功、用户正在断开」误判成别人的会话；照常尝试 cancel（cancel 失败只会
+// 记日志）。BUSY 且 currentgame==0（刚启动/状态抖动）同样照常 cancel。
+// 跳过时打一条带 current_game/appId/owned/reason 的 W 级日志，便于真机定位。
+bool cancelHostSessionIfStillOurs(tg::sunshine::NvHttpClient& client,
+                                  const SunshineOptions& options, int appId) {
+  if (appId <= 0) return false;
+  // 先读本会话的归属记录：serverinfo 失败时也要在日志里带上 owned。
+  const int owned = ownedHostAppId(options.host, options.sessionId);
+  const char* reason = nullptr;
+  unsigned currentGame = 0;
+  bool hostFree = false;
+  std::string detail;
+  try {
+    const tg::sunshine::ServerInfo info = client.get_server_info_https();
+    hostFree = !serverBusy(info);
+    currentGame =
+        info.current_game > 0 ? static_cast<unsigned>(info.current_game) : 0;
+    if (owned != appId)
+      reason = "record-not-ours";
+    else if (hostFree)
+      reason = "host-free";
+    else if (currentGame != 0 && currentGame != static_cast<unsigned>(appId))
+      reason = "other-app";
+  } catch (const std::exception& error) {
+    // 读不到主机状态：不能证明主机已经换了应用，按「仍可能是本会话」处理，照常
+    // 尝试 cancel；把原因打进日志。
+    detail = error.what();
+  }
+  if (reason != nullptr) {
+    logWarn(formatText(
+        "sunshine: host session no longer ours; not cancelling (current_game=%u "
+        "appId=%u owned=%u reason=%s)",
+        currentGame, static_cast<unsigned>(appId),
+        static_cast<unsigned>(owned), reason));
+    clearOwnedHostSession(options.host, options.sessionId);
+    return false;
+  }
+  if (!detail.empty()) {
+    // 复核失败但按裁决继续 cancel：记录原因，下一次真机日志能对上。
+    logWarn(formatText(
+        "sunshine: serverinfo unavailable (%s); cancelling the host session anyway "
+        "(current_game=%u appId=%u owned=%u reason=serverinfo-unavailable)",
+        detail.c_str(), currentGame, static_cast<unsigned>(appId),
+        static_cast<unsigned>(owned)));
+  }
+  // 确认是本会话的会话（或无法证明不是）：cancel 前先作废归属记录（会话即将
+  // 结束）；pin 不匹配等认证异常由 cancelServerSessionBestEffort 内部吞掉。
+  clearOwnedHostSession(options.host, options.sessionId);
+  cancelServerSessionBestEffort(client);
+  return true;
+}
+
+// 主机正在运行的应用标题：/serverinfo 只给 currentgame 的 ID，标题从 /applist
+// 里按 ID 找；查不到时退回 "#<id>"（不编造名称）。
+std::string appNameForId(const std::vector<tg::sunshine::AppInfo>& apps, int appId) {
+  for (size_t i = 0; i < apps.size(); ++i) {
+    if (apps[i].id == appId && !apps[i].title.empty()) return apps[i].title;
+  }
+  if (appId <= 0) return "未知应用";
+  return formatText("#%d", appId);
+}
+
+// confirm-required 的等待结果。Deny/TimedOut 都按契约「拒绝」收尾（不发 /cancel）。
+enum ConfirmOutcome {
+  ConfirmAllow = 0,
+  ConfirmDeny = 1,
+  ConfirmTimedOut = 2,
+  ConfirmStopped = 3,
+  ConfirmRestarted = 4,
+  ConfirmBackground = 5
+};
+
+// 主机正在运行不是本客户端建立的会话：绝不自动 /cancel。发布 confirm-required
+// （先填 confirm 对象、再切相位，UI 不会看到空对象）并等用户应答或 30 s 超时。
+// 离开该相位的清理由调用方完成（setPhase 会清空 confirm 对象）。
+ConfirmOutcome waitForSunshineConfirm(const SunshineHost& host, int generation,
+                                      const std::string& runningApp,
+                                      const std::string& runningAppName,
+                                      const std::string& targetApp,
+                                      const std::string& targetAppName) {
+  const int kConfirmTimeoutMs = 30000;
+  logWarn(formatText(
+      "sunshine: host is running \"%s\" (not started by this client); asking the "
+      "user before cancelling",
+      runningAppName.c_str()));
+  if (host.setConfirmRequired != nullptr)
+    host.setConfirmRequired(host.user, generation, "cancel-and-start",
+                            runningApp.c_str(), runningAppName.c_str(),
+                            targetApp.c_str(), targetAppName.c_str(),
+                            kConfirmTimeoutMs);
+  setHostPhase(host, SunshinePhaseConfirmRequired, "", "none", 0);
+  const std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(kConfirmTimeoutMs);
+  for (;;) {
+    if (host.stopRequested(host.user)) return ConfirmStopped;
+    if (host.generation != nullptr && host.generation(host.user) != generation)
+      return ConfirmRestarted;
+    if (host.appInBackground != nullptr && host.appInBackground(host.user))
+      return ConfirmBackground;
+    const int answer =
+        host.takeConfirmAnswer != nullptr ? host.takeConfirmAnswer(host.user) : 0;
+    if (answer > 0) {
+      logWarn(formatText("sunshine: user %s cancelling the host session",
+                         "confirmed"));
+      return ConfirmAllow;
+    }
+    if (answer < 0) {
+      logWarn("sunshine: user declined cancelling the host session");
+      return ConfirmDeny;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      // 最后再取一次：应答可能刚好在截止前写入，不能把「已受理」的答案丢掉。
+      const int lateAnswer =
+          host.takeConfirmAnswer != nullptr ? host.takeConfirmAnswer(host.user) : 0;
+      if (lateAnswer > 0) {
+        logWarn(formatText("sunshine: user %s cancelling the host session",
+                           "confirmed"));
+        return ConfirmAllow;
+      }
+      if (lateAnswer < 0) {
+        logWarn("sunshine: user declined cancelling the host session");
+        return ConfirmDeny;
+      }
+      logWarn("sunshine: confirm-required timed out; not cancelling");
+      return ConfirmTimedOut;
+    }
+    if (!host.sleepUnlessStopped(host.user, 100)) {
+      if (host.stopRequested(host.user)) return ConfirmStopped;
+      if (host.generation != nullptr && host.generation(host.user) != generation)
+        return ConfirmRestarted;
+    }
+  }
+}
+
 // 轮询已认证的 HTTPS /serverinfo 直到服务端空闲：间隔 500ms、按 deadline 最多
 // 10 秒（用时间而不是次数截止，单次探测自己也可能因为网络慢而耗时）。
 // 返回 false 表示被 stop/换代打断、HTTPS 刷新失败，或 10 秒后仍 BUSY（未确认
@@ -1175,11 +1383,13 @@ bool waitServerFree(tg::sunshine::NvHttpClient& client, const SunshineHost& host
 }
 
 // 分辨率跟随的续播（/resume）重试：停流后主机要先拆掉旧会话才会处理 /resume，
-// 真机实测约 10.5 s；而 /resume 的超时继承自该 client 的 io_timeout_ms（首连
-// 10000、之后 5000，见 makeClientOptions），正好卡在它上面——一次超时就连锁到
-// cancel + launch（那时主机端口还没释放，RTSP 握手又连败 ~20 s）。所以调用方给
-// 这次 /resume 一个专用长超时（15000 ms）的 client，这里再做有限重试。
-// 预算不能放大：主机其实已结束流时，重试白等的时间会直接加到回退之前。
+// 真机实测约 10.5 s；/launch 与 /resume 的 HTTP 读写超时由 nv_http 单独放宽到
+// 30 s（kLaunchIoTimeoutMs），不再继承该 client 的 io_timeout_ms（首连 10000、
+// 之后 5000，见 makeClientOptions）——旧值正好卡在「主机还没拆完旧会话」上，
+// 一次超时就连锁到 cancel + launch（那时主机端口还没释放、RTSP 握手又连败
+// ~20 s）。调用方仍给这次 /resume 一个专用 connect 超时（15000 ms）的 client，
+// 这里再做有限重试。预算不能放大：主机其实已结束流时，重试白等的时间会直接加到
+// 回退之前。
 // 返回 false 表示被 stop/换代打断，调用方应立即结束本次尝试；预算（budgetMs）
 // 或次数用尽时把最后一次的异常原样抛出，由调用方原有的 cancel + launch 兜底。
 enum ResumeRetryOutcome {
@@ -1199,8 +1409,8 @@ bool resumeForeground(const SunshineHost& host) {
 }
 
 // 分辨率跟随/暂停续播的 /resume 重试：停流后主机要先拆掉旧会话才会处理
-// /resume，真机实测约 10.5 s；专用 client 的 io 超时 15000 ms，这里再做有限
-// 重试。每次**实际发包前**核对三件事：stop/换代归属、应用是否仍在前台
+// /resume，真机实测约 10.5 s；/resume 的读写超时由 nv_http 固定为 30 s，这里
+// 再做有限重试。每次**实际发包前**核对三件事：stop/换代归属、应用是否仍在前台
 // （后台 -> KeepPaused，绝不发请求）、以及重试预算（睡醒后可能已过 deadline）。
 // 预算不能放大：主机其实已结束流时，重试白等的时间会直接加到回退之前。
 ResumeRetryOutcome resumeWithRetry(const SunshineHost& host, int generation,
@@ -1226,10 +1436,10 @@ ResumeRetryOutcome resumeWithRetry(const SunshineHost& host, int generation,
       return ResumeRetryFailed;
     try {
       *launch = client.resume(options);
-      // D3: the HTTP round trip can take the whole 15 s client timeout. A stop,
-      // a manual reconnect or a background transition that arrived meanwhile
-      // owns this attempt: discard the result instead of starting a stream that
-      // no longer belongs to the current state.
+      // D3: the HTTP round trip can take the whole /resume timeout (30 s, see
+      // nv_http kLaunchIoTimeoutMs). A stop, a manual reconnect or a background
+      // transition that arrived meanwhile owns this attempt: discard the result
+      // instead of starting a stream that no longer belongs to the current state.
       if (host.stopRequested(host.user)) return ResumeRetryStopped;
       if (resumeGenerationExpired(host, generation))
         return ResumeRetryRestarted;
@@ -1290,7 +1500,7 @@ enum ResumeStreamOutcome {
   ResumeStreamFailed = 4       // 前台情况下重试用尽/失败，调用方回退 cancel + launch
 };
 
-// 停流后的续播公共路径（/resume + resumeWithRetry + 专用 15 s client）。
+// 停流后的续播公共路径（/resume + resumeWithRetry + 专用 connect 超时 client）。
 // 「分辨率跟随」与「应用回前台」两条路径共用它，失败出口仍是调用方的
 // cancel + launch；tag 只影响 W 级日志（"resize" / "paused stream"）。
 // 每个出口在产生调用方可见副作用之前复核 stop / generation / 后台意图：
@@ -1367,12 +1577,43 @@ ResumeStreamOutcome resumeStoppedStream(
   }
 }
 
+// 发 /launch（或 /resume）之前先登记「本会话正在主机上启动这个应用」：主机拉起
+// 应用实测要 9–10 秒，即使 /launch 的读写超时已放宽到 30 秒，读超时仍可能发生。
+// 超时说明请求很可能已经到达主机、应用正在启动，这时**保留**归属记录，重连看到
+// BUSY+同 appId+本会话记录就走 /resume，不再弹「结束并启动」。
+// 明确失败（服务端 HTTP/XML 错误、认证失败、其它非超时错误）→ 撤销这次登记；
+// launch/resume 的异常原样上抛。
+tg::sunshine::SessionLaunch requestSessionLaunch(
+    tg::sunshine::NvHttpClient& client, const SunshineOptions& session, int appId,
+    const tg::sunshine::LaunchOptions& options, bool resumeRequest) {
+  recordOwnedHostSession(session.host, session.sessionId, appId);
+  try {
+    tg::sunshine::SessionLaunch result =
+        resumeRequest ? client.resume(options) : client.launch(options);
+    // 成功：把归属记录收敛为「本会话 + 该 appId」。超时前的 tentative 登记本来
+    // 就在，这里再写一次是防御性的——保证无论哪条路径拿到会话，断开复核时记录都
+    // 属于本会话，不会因中途的清理竞态丢掉。
+    recordOwnedHostSession(session.host, session.sessionId, appId);
+    return result;
+  } catch (const tg::sunshine::NvTimeoutError&) {
+    logWarn(formatText(
+        "sunshine: %s request timed out after %d ms; keeping the ownership record "
+        "for resume",
+        resumeRequest ? "resume" : "launch", tg::sunshine::kLaunchIoTimeoutMs));
+    throw;
+  } catch (...) {
+    clearOwnedHostSession(session.host, session.sessionId);
+    throw;
+  }
+}
+
 // cancel -> 等空闲 -> 启动。cancel 后若服务端仍指向同一个应用，用 /resume 接管
 // （参数与 /launch 相同），否则 /launch。返回 false 表示被 stop/换代打断；内部
 // launch/resume 的异常原样抛出，调用方只会兜底一次。
 bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& host,
-                       int generation, const tg::sunshine::LaunchOptions& options,
-                       int appId, tg::sunshine::ServerInfo info,
+                       int generation, const SunshineOptions& session,
+                       const tg::sunshine::LaunchOptions& options, int appId,
+                       tg::sunshine::ServerInfo info,
                        tg::sunshine::SessionLaunch* launch, bool* resumed) {
   if (resumed != nullptr) *resumed = false;
   // 终审第 1 项：应用在后台时绝不 cancel / launch；返回 false 让调用方按
@@ -1392,36 +1633,49 @@ bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& h
     return false;
   }
   if (info.current_game == appId) {
-    *launch = client.resume(options);
+    *launch = requestSessionLaunch(client, session, appId, options,
+                                   /*resumeRequest=*/true);
     if (resumed != nullptr) *resumed = true;
     logWarn("sunshine: resumed the app that was already running on the host");
   } else {
-    *launch = client.launch(options);
+    *launch = requestSessionLaunch(client, session, appId, options,
+                                   /*resumeRequest=*/false);
   }
   return true;
 }
 
 enum PickLaunchOutcome {
   PickLaunchStarted = 0,
-  PickLaunchAborted = 1,  // stop 或换代：调用方结束/重启本次尝试
-  PickLaunchNoApps = 2    // /applist 为空
+  PickLaunchAborted = 1,    // stop 或换代：调用方结束/重启本次尝试
+  PickLaunchNoApps = 2,     // /applist 为空
+  PickLaunchCancelled = 3   // confirm-required 被拒绝/超时：本次连接以
+                            // disconnected + errorCode=cancelled 结束，不发 /cancel
 };
 
-// 选应用并通过 /launch（或 /resume）启动，处理两件事：
+// 选应用并通过 /launch（或 /resume）启动，处理三件事：
 //   * 应用 ID 缓存：本会话首次匹配到的应用缓存在 cachedAppId 里，重连不再拉
 //     /applist（实测一次 HTTPS 往返约 5 s）；只有 launch 用缓存 ID 报 404/400
 //     「应用不存在」时才重新拉一次 applist 并重试一次。
-//   * 主机残留会话：BUSY 且是目标应用 -> /resume；别的应用 -> cancel→等空闲→launch。
-// 返回 PickLaunchAborted 表示被 stop 或换代打断；异常原样抛出。
+//   * 主机残留会话的所有权（S-M1 / X1 / X3）：
+//       - BUSY 且运行的是目标应用、并且是本机建立过该会话（有本机归属记录）→
+//         /resume 接管（原流程，不询问用户）；
+//       - 其它情况（别的应用，或同应用但无法确认归属）→ 绝不自动 /cancel：
+//         进入 confirm-required，等用户 resolveSunshineConfirm() 或 30 s 超时；
+//       - 只有用户 allow=true 后才调用一次 cancelAndStartApp（/cancel + 等空闲 +
+//         /launch 或 /resume）。
+//   * 缓存 ID 失效时重拉 applist 再试一次。
+// 返回 PickLaunchAborted 表示被 stop/换代/后台打断；PickLaunchCancelled 表示
+// 用户拒绝或超时（*cancelReason 是主机上正在运行的应用名）。异常原样抛出。
 PickLaunchOutcome pickAndLaunchApp(
     const SunshineHost& host, int generation, tg::sunshine::NvHttpClient& client,
     const SunshineOptions& options, tg::sunshine::ServerInfo* info,
-    int* cachedAppId, std::string* cachedTitle,
-    tg::sunshine::LaunchOptions* launchOptions, tg::sunshine::SessionLaunch* launch,
-    bool* resumed) {
+    std::vector<tg::sunshine::AppInfo>* apps, int* cachedAppId,
+    std::string* cachedTitle, tg::sunshine::LaunchOptions* launchOptions,
+    tg::sunshine::SessionLaunch* launch, bool* resumed,
+    std::string* cancelReason) {
   if (*cachedAppId == 0) {
-    const std::vector<tg::sunshine::AppInfo> apps = client.get_app_list();
-    const tg::sunshine::AppInfo* app = pickApp(apps, options.app);
+    *apps = client.get_app_list();
+    const tg::sunshine::AppInfo* app = pickApp(*apps, options.app);
     if (app == nullptr) return PickLaunchNoApps;
     *cachedAppId = app->id;
     *cachedTitle = app->title;
@@ -1432,10 +1686,13 @@ PickLaunchOutcome pickAndLaunchApp(
 
   int busyRetry = 0;
   int appRefresh = 0;
+  // 配对前那次 /serverinfo 可能已过期；/launch 报 already running 时也要重读。
+  bool refreshInfo = serverBusy(*info);
   for (;;) {
-    // 配对前那次 /serverinfo 可能已过期：忙时只用已认证 HTTPS 重新读一次再决定
-    // resume/cancel。刷新失败则停止本次控制操作（尤其不能用明文状态去 cancel）。
-    if (serverBusy(*info)) {
+    // 忙时只用已认证 HTTPS 重新读一次再决定 resume/confirm。刷新失败则停止本次
+    // 控制操作（尤其不能用明文或陈旧状态去 cancel）。
+    if (refreshInfo) {
+      refreshInfo = false;
       try {
         *info = client.get_server_info_https();
       } catch (const tg::sunshine::PinMismatchError&) {
@@ -1449,7 +1706,16 @@ PickLaunchOutcome pickAndLaunchApp(
         return PickLaunchAborted;
       }
     }
-    *resumed = serverBusy(*info) && info->current_game == *cachedAppId;
+    const bool busy = serverBusy(*info);
+    const bool sameApp = busy && info->current_game == *cachedAppId;
+    // 只有「目标应用正在跑」且本会话建立过该会话（归属记录的持有者是本会话）才
+    // 允许 /resume 接管；本会话的 /resume 续播凭据走上面的快路径，不经过这里。
+    const bool owned =
+        sameApp && ownedHostAppId(options.host, options.sessionId) == *cachedAppId;
+    // 主机空闲、在跑别的应用、或归属无法确认：本会话的归属记录不再成立（只清
+    // 本会话自己的记录，别的会话的记录不动）。
+    if (!owned) clearOwnedHostSession(options.host, options.sessionId);
+    *resumed = owned;
     // 终审第 1 项：控制面期间转入后台时不要再 resume/launch（尤其不能
     // cancel+launch）。返回 aborted 让外层回到后台闸门等待回前台。
     if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
@@ -1458,34 +1724,60 @@ PickLaunchOutcome pickAndLaunchApp(
     }
     try {
       if (*resumed) {
-        // 同一个应用还在跑：/resume 接管续播，参数与 /launch 相同。
+        // 同一个应用还在跑、且是本机建立的会话：/resume 接管续播，参数相同。
         *launch = client.resume(*launchOptions);
-      } else if (serverBusy(*info)) {
-        if (!cancelAndStartApp(client, host, generation, *launchOptions, *cachedAppId,
-                               *info, launch, resumed))
+        // 续播成功：确保归属记录仍是「本会话 + 该 appId」（断开复核的依据）。
+        recordOwnedHostSession(options.host, options.sessionId, *cachedAppId);
+      } else if (busy) {
+        // 主机在跑别的应用，或同应用但无法确认归属：绝不自动 /cancel。
+        const std::string runningName = appNameForId(*apps, info->current_game);
+        const std::string targetName =
+            cachedTitle->empty() ? options.app : *cachedTitle;
+        const ConfirmOutcome confirm = waitForSunshineConfirm(
+            host, generation, runningName, runningName, targetName, targetName);
+        if (confirm == ConfirmBackground) {
+          // 离开 confirm-required（清空 confirm 对象），把控制权交回循环顶部的
+          // 后台闸门，回前台后重新走这次控制面。
+          setHostPhase(host, SunshinePhaseConnecting, "", "none", 0);
           return PickLaunchAborted;
+        }
+        if (confirm == ConfirmStopped || confirm == ConfirmRestarted)
+          return PickLaunchAborted;
+        if (confirm != ConfirmAllow) {
+          // 用户拒绝或 30 s 超时：本次连接以 disconnected/cancelled 结束。
+          if (cancelReason != nullptr) *cancelReason = runningName;
+          return PickLaunchCancelled;
+        }
+        // 用户已明确允许：只在这里执行一次 /cancel（+ 等空闲 + /launch 或 /resume）。
+        setHostPhase(host, SunshinePhaseConnecting, "正在结束主机上的应用…", "none", 0);
+        if (!cancelAndStartApp(client, host, generation, options, *launchOptions,
+                               *cachedAppId, *info, launch, resumed))
+          return PickLaunchAborted;
+        return PickLaunchStarted;
       } else {
-        *launch = client.launch(*launchOptions);
+        // 发 /launch 前先登记归属（tentative）：主机拉起应用要 9–10 秒，若 HTTP
+        // 读超时，重连看到 BUSY+同应用仍能凭本会话记录 /resume 而不是弹确认。
+        *launch = requestSessionLaunch(client, options, *cachedAppId,
+                                       *launchOptions, /*resumeRequest=*/false);
       }
       return PickLaunchStarted;
     } catch (const tg::sunshine::NvError& error) {
       if (!*resumed && busyRetry == 0 && launchAlreadyRunning(error)) {
-        // state 标记与实际不一致：/launch 仍可能 400 "already running"。
-        // 只重试一次（cancel -> 等空闲 -> launch/resume）。
+        // state 标记与实际不一致：主机上确实有应用在跑。重读一次已认证
+        // serverinfo 后按上面的归属规则处理——绝不再自动 cancel。
         ++busyRetry;
-        logWarn("sunshine: launch reported an app already running; retrying once");
-        if (!cancelAndStartApp(client, host, generation, *launchOptions, *cachedAppId,
-                               *info, launch, resumed))
-          return PickLaunchAborted;
-        return PickLaunchStarted;
+        refreshInfo = true;
+        logWarn("sunshine: launch reported an app already running; re-reading the "
+                "host state instead of cancelling");
+        continue;
       }
       if (appRefresh == 0 && *cachedAppId != 0 &&
           (error.nv_status_code() == 404 || error.http_status() == 404)) {
         // 缓存的应用 ID 已被服务端拒绝（应用列表变了）：重新拉一次再试一次。
         ++appRefresh;
         logWarn("sunshine: cached app id rejected by launch; refreshing app list once");
-        const std::vector<tg::sunshine::AppInfo> apps = client.get_app_list();
-        const tg::sunshine::AppInfo* app = pickApp(apps, options.app);
+        *apps = client.get_app_list();
+        const tg::sunshine::AppInfo* app = pickApp(*apps, options.app);
         if (app == nullptr) return PickLaunchNoApps;
         *cachedAppId = app->id;
         *cachedTitle = app->title;
@@ -1506,7 +1798,7 @@ struct MediaOutcome {
   MediaOutcome()
       : stopped(false), connected(false), restart(false), resize(false),
         paused(false), resizeWidth(0), resizeHeight(0), terminationCode(0),
-        pictureMs(0), failedStage(0) {}
+        pictureMs(0), failedStage(0), failedStageError(0) {}
   bool stopped;    // 宿主已要求停止
   bool connected;  // LiStartConnection 成功过
   bool restart;    // generation 变化（手动重连），应立即进入下一次尝试
@@ -1518,6 +1810,7 @@ struct MediaOutcome {
   int terminationCode;        // common-c 终止错误码（0 / -1 = 主机结束类）
   unsigned long long pictureMs;  // 本次会话正常画面持续时长（0 = 从未有画面）
   int failedStage;            // LiStartConnection 失败的阶段（0 = 不是阶段失败）
+  int failedStageError;       // 该阶段的 common-c/errno 错误码（0 = 无）
 };
 
 // 在 stop 可打断的前提下最多等 timeoutMs 拿到进程级串流槽，避免两条 Sunshine
@@ -1531,6 +1824,16 @@ bool acquireStreamSlot(const SunshineHost& host, int timeoutMs) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return true;
+}
+
+// RTSP 握手失败里「主机还没就绪」这一类：TCP 连接被拒/超时。common-c 把 connect
+// 的 errno 直接当作 stageFailed 的错误码（RtspConnection.c:414），所以 Sunshine
+// 的应用还没拉起 RTSP 端口时通常就是 ECONNREFUSED；其它失败类型（RTSP 状态码、
+// 主机不可达、编解码协商失败等）保持原规则。
+bool rtspFailureIsHostNotReady(const MediaOutcome& outcome) {
+  if (outcome.failedStage != STAGE_RTSP_HANDSHAKE) return false;
+  const int code = outcome.failedStageError;
+  return code == ECONNREFUSED || code == ETIMEDOUT;
 }
 
 MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& options,
@@ -1769,11 +2072,17 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
     LiStopConnection();
     media.active.store(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // 失败阶段与 common-c/errno 错误码必须一起带出 runMediaStream：调用方用它们
+    // 区分「RTSP 握手时主机还没就绪（连接被拒/超时）」和别的启动失败（契约 C）。
+    // 这一路径在成功路径之前 return，不填的话 rtspFailureIsHostNotReady() 永远
+    // 匹配不到。
+    outcome.failedStage = media.failedStage.load();
+    outcome.failedStageError = media.failedStageError.load();
     if (host.stopRequested(host.user)) {
       outcome.stopped = true;
       return outcome;
     }
-    const int failedStage = media.failedStage.load();
+    const int failedStage = outcome.failedStage;
     if (failedStage != 0) {
       unsigned int portFlags = LiGetPortFlagsFromStage(failedStage);
       char ports[128];
@@ -1781,7 +2090,7 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
       LiStringifyPortFlags(portFlags, ", ", ports, sizeof(ports));
       outcome.text = formatText(
           "Sunshine 串流启动失败（阶段「%s」，错误码 %d%s%s）",
-          LiGetStageName(failedStage), media.failedStageError.load(),
+          LiGetStageName(failedStage), outcome.failedStageError,
           ports[0] != '\0' ? "，可能被占用的端口：" : "", ports);
     } else {
       outcome.text = formatText("Sunshine 串流启动失败（LiStartConnection 返回 %d）",
@@ -2119,6 +2428,7 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   outcome.terminationCode = media.terminationCode.load();
   outcome.pictureMs = media.terminationPictureMs.load();
   outcome.failedStage = media.failedStage.load();
+  outcome.failedStageError = media.failedStageError.load();
   return outcome;
 }
 
@@ -2336,7 +2646,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     setHostPhase(host, SunshinePhaseFailed,
                  "缺少 Sunshine 状态目录（sunshineStateDir，须传应用沙箱绝对路径）",
                  "protocol", 0);
-    host.waitForReconnect(host.user);
+    parkAwaitingReconnect(host, options);
     return;
   }
 
@@ -2364,15 +2674,24 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   // 连续「服务端证书与本地记录不一致」的自动恢复次数（有界，防病态主机死循环）。
   int certificateChangedRecoveries = 0;
   // 本会话缓存的目标应用（首次 /applist 匹配结果）。重连不再拉 /applist，
-  // 除非 /launch 用缓存 ID 报 404（应用列表变了）才重拉一次。
+  // 除非 /launch 用缓存 ID 报 404（应用列表变了）才重拉一次。apps 留在这个
+  // 作用域里，confirm 对象用它把 currentgame 的 ID 换成人能看懂的应用标题。
   int cachedAppId = 0;
   std::string cachedAppTitle;
+  std::vector<tg::sunshine::AppInfo> apps;
   // 自动重连窗口里的总预算（60 s）：serverinfo 探测与 RTSP 阶段重试共同消耗，
   // 主机端在预算内恢复就能连上，超时才判定失败。hostNotReadyRetries 只用于
   // W 级日志「主机尚未就绪，第 n 次重试」。
   int hostNotReadyRetries = 0;
   std::chrono::steady_clock::time_point reconnectDeadline =
       std::chrono::steady_clock::now();
+  // RTSP 握手「主机尚未就绪」（连接被拒/超时类）的独立预算（契约 C）：从第一次
+  // 失败起算 90 s，退避 1→2→3 s（封顶 3 s）；连接成功后重置。与上面的 60 s
+  // 自动重连预算、配对传输失败计数互不影响。
+  int rtspNotReadyRetries = 0;
+  std::chrono::steady_clock::time_point rtspNotReadyStart =
+      std::chrono::steady_clock::now();
+  int rtspNotReadyBackoffMs = 1000;
 
   int generation = 0;
   // 分辨率调整的续跑标记：下一次尝试沿用同一个 generation，并且不重置请求槽
@@ -2417,7 +2736,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           "sunshine: application is in the background; deferring the stream "
           "attempt");
       if (!host.waitForForeground(host.user)) {
-        if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+        // 后台等待可能很久：别的设备可能已接管主机会话，停止时先复核归属。
+        if (launched && client != nullptr)
+          cancelHostSessionIfStillOurs(*client, current, cachedAppId);
         break;
       }
       logWarn(
@@ -2439,9 +2760,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       if (waitResult == PauseWaitAborted) {
         if (host.stopRequested(host.user)) {
           logWarn(
-              "sunshine: session closed while the stream was paused; cancelling "
-              "the host session");
-          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+              "sunshine: session closed while the stream was paused; verifying the "
+              "host session before cancelling");
+          // 长时间暂停后别的设备可能已经接管：只有主机上跑的还是本会话的应用
+          // 且本会话归属记录仍在时才 cancel。
+          if (launched && client != nullptr)
+            cancelHostSessionIfStillOurs(*client, current, cachedAppId);
           launched = false;
           break;
         }
@@ -2479,8 +2803,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         if (host.stopRequested(host.user)) {
           logWarn(
               "sunshine: session closed during a paused resume with a certificate "
-              "mismatch; cancelling the host session");
-          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+              "mismatch; not cancelling (host identity changed)");
+          // 主机证书都变了，旧会话不再可信：不发 cancel，只丢弃本会话归属。
+          clearOwnedHostSession(current.host, options.sessionId);
           launched = false;
           break;
         }
@@ -2511,7 +2836,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           setHostPhase(host, SunshinePhaseFailed,
                        std::string("无法清理本地配对记录（需人工处理）：") + conflict,
                        "protocol", 0);
-          host.waitForReconnect(host.user);
+          parkAwaitingReconnect(host, current);
           continue;
         }
         if (++certificateChangedRecoveries > 3) {
@@ -2521,7 +2846,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                        std::string("主机证书反复变化，无法自动恢复（") + error.what() +
                            "）；请检查主机后重新连接",
                        "protocol", 0);
-          host.waitForReconnect(host.user);
+          parkAwaitingReconnect(host, current);
           continue;
         }
         pendingPairReason = "certificate-changed";
@@ -2536,7 +2861,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         // 缺 pin（例如同一 host 的另一个会话刚完成恢复）：停止暂停续播，进入配对；
         // 尽力 cancel 只记日志，绝不回退 cancel + launch。
         if (host.stopRequested(host.user)) {
-          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          if (launched && client != nullptr)
+            cancelHostSessionIfStillOurs(*client, current, cachedAppId);
           launched = false;
           break;
         }
@@ -2561,7 +2887,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             formatText("Sunshine 会话错误：%s", error.what());
         logWarn(message);
         if (host.stopRequested(host.user)) {
-          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          if (launched && client != nullptr)
+            cancelHostSessionIfStillOurs(*client, current, cachedAppId);
           break;
         }
         pausedWaiting = false;
@@ -2569,7 +2896,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
           if (host.stopRequested(host.user)) {
-            if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+            if (launched && client != nullptr)
+              cancelHostSessionIfStillOurs(*client, current, cachedAppId);
             break;
           }
         }
@@ -2606,9 +2934,10 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       }
       if (pauseResume == ResumeStreamStopped) {
         logWarn(
-            "sunshine: session closed while resuming the paused stream; "
-            "cancelling the host session");
-        if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+            "sunshine: session closed while resuming the paused stream; verifying "
+            "the host session before cancelling");
+        if (launched && client != nullptr)
+          cancelHostSessionIfStillOurs(*client, current, cachedAppId);
         launched = false;
         break;
       }
@@ -2627,14 +2956,17 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
         continue;
       }
-      // 先退出暂停等待状态：即使下面的主动 cancel 抛出认证异常，外层 catch 的
+      // 先退出暂停等待状态：下面的主动 cancel 若抛出认证异常，外层 catch 的
       // continue 也会进入新的探测/配对 attempt，而不是再次回到“已暂停”等待。
+      // 长时间暂停后主机会话可能已被别的设备接管：先复核归属，不是本会话的应用
+      // 就绝不 cancel（返回 false 走下面的重连分支，下一轮会按 BUSY/无归属询问）。
       pausedWaiting = false;
-      if (launched && client != nullptr && !cancelServerSessionActive(*client)) {
-        // 主动 cancel 失败：不得进入暂停续播的重启分支，停止本次操作。
+      if (launched && client != nullptr &&
+          !cancelHostSessionIfStillOurs(*client, current, cachedAppId)) {
+        // 主动 cancel 失败或归属已不属于本会话：不得进入暂停续播的重启分支。
         logWarn(
-            "sunshine: cancel failed after the paused resume; stopping this control "
-            "operation");
+            "sunshine: cancel failed or the host session is no longer ours after the "
+            "paused resume; stopping this control operation");
         setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接", "network",
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -2891,7 +3223,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
               setHostPhase(host, SunshinePhaseFailed,
                            std::string("无法清理本地配对记录（需人工处理）：") + conflict,
                            "protocol", 0);
-              host.waitForReconnect(host.user);
+              parkAwaitingReconnect(host, current);
               terminal = true;
               break;
             }
@@ -2925,7 +3257,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
               setHostPhase(host, SunshinePhaseFailed,
                            std::string("无法加载新的客户端身份：") + error.what(),
                            "protocol", 0);
-              host.waitForReconnect(host.user);
+              parkAwaitingReconnect(host, current);
               terminal = true;
               break;
             }
@@ -2952,7 +3284,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                 host.setPairingCode(host.user, generation, "");
               setHostPhase(host, SunshinePhaseFailed,
                            "无法为本机生成新的客户端证书，请稍后重试", "protocol", 0);
-              host.waitForReconnect(host.user);
+              parkAwaitingReconnect(host, current);
               terminal = true;
               break;
             }
@@ -2967,7 +3299,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
               host.setPairingCode(host.user, generation, "");
             setHostPhase(host, SunshinePhaseFailed, "无法生成配对码（随机源不可用）",
                          "protocol", 0);
-            host.waitForReconnect(host.user);
+            parkAwaitingReconnect(host, current);
             terminal = true;
             break;
           }
@@ -3020,7 +3352,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             setHostPhase(host, SunshinePhaseFailed,
                          std::string("配对记录错误：") + error.what(),
                          "protocol", 0);
-            host.waitForReconnect(host.user);
+            parkAwaitingReconnect(host, current);
             terminal = true;
           } catch (const tg::sunshine::PairConflictError& error) {
             // 另一会话/写者并发改动了 pin 记录。旧码已失效：达到自动换码上限时
@@ -3090,7 +3422,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
               if (host.setPairingCode != nullptr)
                 host.setPairingCode(host.user, generation, "");
               setHostPhase(host, SunshinePhaseFailed, message, "network", 0);
-              host.waitForReconnect(host.user);
+              parkAwaitingReconnect(host, current);
               terminal = true;
             } else if (autoRecodeCount >= 3) {
               // 连续自动换码已达 3 次：保留当前码和最后的失败文案，等用户检查
@@ -3126,7 +3458,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           // 若等待期间已经手动换代，直接进入新 attempt，不再多等一次。
           if (host.generation != nullptr && host.generation(host.user) != generation)
             continue;
-          host.waitForReconnect(host.user);
+          parkAwaitingReconnect(host, current);
           continue;  // 用户手动重连后重新尝试
         }
         if (terminal) continue;
@@ -3182,7 +3514,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseFailed,
                      "服务端 /serverinfo 缺少 appversion，无法建立 Moonlight 会话",
                      "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
       if (info.server_codec_mode_support == 0) {
@@ -3191,13 +3523,14 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseFailed,
                      "服务端 /serverinfo 未声明 ServerCodecModeSupport，无法协商视频格式",
                      "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
 
       // 5/6. 应用与启动：首次拉 /applist 并缓存目标应用 ID，重连直接用缓存 ID；
-      //       /launch 处理主机残留会话（resume / cancel→等空闲），缓存 ID 失效
-      //       时重拉 applist 再试一次（见 pickAndLaunchApp）。
+      //       /launch 处理主机残留会话（本机建立的同应用 -> resume；否则
+      //       confirm-required），缓存 ID 失效时重拉 applist 再试一次（见
+      //       pickAndLaunchApp）。
       if (cachedAppId != 0) {
         logWarn(formatText("sunshine: reusing cached app \"%s\" (#%d), skipping /applist",
                            cachedAppTitle.c_str(), cachedAppId));
@@ -3207,26 +3540,46 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       launchOptions.height = current.height;
       launchOptions.fps = current.fps;
       bool resumed = false;
+      std::string cancelReason;
       const PickLaunchOutcome pickOutcome = pickAndLaunchApp(
-          host, generation, *client, current, &info, &cachedAppId, &cachedAppTitle,
-          &launchOptions, &launch, &resumed);
+          host, generation, *client, current, &info, &apps, &cachedAppId,
+          &cachedAppTitle, &launchOptions, &launch, &resumed, &cancelReason);
       if (pickOutcome == PickLaunchAborted) {
         if (host.stopRequested(host.user)) break;
-        continue;  // 手动换代
+        continue;  // 手动换代 / 转入后台
+      }
+      if (pickOutcome == PickLaunchCancelled) {
+        // 用户拒绝或 30 s 超时（超时视同拒绝）：本次连接以 disconnected 结束，
+        // 不发 /cancel，主机上正在运行的应用继续运行。
+        setHostPhase(host, SunshinePhaseDisconnected,
+                     "已取消：主机正在运行 " +
+                         (cancelReason.empty() ? std::string("该应用") : cancelReason),
+                     "cancelled", 0);
+        parkAwaitingReconnect(host, current);
+        continue;
       }
       if (pickOutcome == PickLaunchNoApps) {
         setHostPhase(host, SunshinePhaseFailed,
                      "服务端应用列表为空，无法启动 Sunshine 应用", "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
       // /launch（或 /resume 接管）已成功：从这一刻起本次尝试持有主机会话，
       // 停止/换代时必须按「走到过 /launch」的规则尽力 /cancel。
       launched = true;
+      // 记录「这个主机上的会话是本会话建立的」：掉线重连时可以在主机 BUSY 且运行
+      // 同一应用的情况下 /resume 接管而不用询问用户是否取消（记录带 owner，
+      // 别的会话不能凭它 resume）。
+      recordOwnedHostSession(current.host, options.sessionId, cachedAppId);
       logWarn(formatText("sunshine launch: app=\"%s\" (id %d), resumed=%d, sessionUrl set=%d",
                          cachedAppTitle.c_str(), cachedAppId, resumed ? 1 : 0,
                          launch.session_url0.empty() ? 0 : 1));
       }  // !startReady（控制面）
+
+      // /resume 续播快路径（resize/暂停续播）不经过上面的控制面，但会话仍然
+      // 是本会话建立的：补记一次归属（对已有记录是幂等更新）。
+      if (resumedFastPath)
+        recordOwnedHostSession(current.host, options.sessionId, cachedAppId);
 
       logWarn(formatText("sunshine stream start: %dx%d @ %d fps, %d kbps, resume=%d",
                          current.width, current.height, current.fps,
@@ -3243,6 +3596,11 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                          launch.session_url0, launch.rikey, launch.rikeyid,
                          generation);
       backoffMs = 1000;
+      // 连接成功（或用户手动换代重新开始）后重置 RTSP「主机尚未就绪」的独立预算。
+      if (outcome.connected || outcome.restart) {
+        rtspNotReadyRetries = 0;
+        rtspNotReadyBackoffMs = 1000;
+      }
       // 应用退到后台：runMediaStream 已按暂停请求停流（顺序与 resize 分支相同），
       // 没有向主机发 /cancel，会话保持 connected。等待/续播逻辑在循环顶部的
       // pausedWaiting 块（resize 失败转暂停也用同一条路径）。
@@ -3296,11 +3654,11 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         resumeOptions.width = newWidth;
         resumeOptions.height = newHeight;
         resumeOptions.fps = current.fps;
-        // 停流后主机要拆掉旧会话才会处理 /resume（真机约 10.5 s），而共享 client
-        // 的超时继承自首连/重连（10 s / 5 s），正好卡在它上面：超时 -> cancel +
-        // launch -> 主机端口还没释放、RTSP 握手连败。所以这次 /resume 用一个专用
-        // client（io 超时 15000 ms）交给 resumeWithRetry 重试；用完即弃，不改
-        // makeClientOptions 的全局默认值（首连与重连的既有节奏保持不变）。
+        // 停流后主机要拆掉旧会话才会处理 /resume（真机约 10.5 s）。/resume 的
+        // 读写超时由 nv_http 单独放宽到 30 s（kLaunchIoTimeoutMs），不再受共享
+        // client 的 10 s / 5 s 限制；这里仍用一个专用 connect 超时（15000 ms）的
+        // client 交给 resumeWithRetry 重试，用完即弃，不改 makeClientOptions 的
+        // 全局默认值（首连与重连的既有节奏保持不变）。
         // 专用 client 的构造也放在 resumeStoppedStream 的 try 里：这一段的任何
         // 失败都走原有的 cancel + launch 回退，而不是落到外层「会话错误 + 退避重连」。
         tg::sunshine::SessionLaunch resumedLaunch;
@@ -3338,11 +3696,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         }
         if (resizeResume == ResumeStreamStopped) {
           // 终审第 3 项：/resume 期间被停止（含成功后的 D3 复核），丢弃结果，
-          // 走停止清理（尽力 /cancel）。
+          // 走停止清理：先复核主机会话是否仍属于本会话再决定是否 cancel。
           logWarn(
               "sunshine: session closed while resuming the resized stream; "
-              "cancelling the host session");
-          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+              "verifying the host session before cancelling");
+          if (launched && client != nullptr)
+            cancelHostSessionIfStillOurs(*client, current, cachedAppId);
           launched = false;
           break;
         }
@@ -3363,11 +3722,13 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
           continue;
         }
-        if (launched && client != nullptr && !cancelServerSessionActive(*client)) {
-          // 主动 cancel 失败：不得进入 resize 的重启分支，停止本次操作。
+        // 回退 cancel+launch 前先复核主机会话是否仍属于本会话（别误停别人的）。
+        if (launched && client != nullptr &&
+            !cancelHostSessionIfStillOurs(*client, current, cachedAppId)) {
+          // 主动 cancel 失败或归属已不属于本会话：不得进入 resize 的重启分支。
           logWarn(
-              "sunshine: cancel failed after the resize resume; stopping this control "
-              "operation");
+              "sunshine: cancel failed or the host session is no longer ours after the "
+              "resize resume; stopping this control operation");
           setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接",
                        "network", backoffMs);
           if (!host.sleepUnlessStopped(host.user, backoffMs)) {
@@ -3385,12 +3746,30 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       // 网络超时（真机实测 10.5 s）。只有客户端主动停止、或其它错误码（服务端上
       // 可能还留着会话）才发 /cancel。closeSession() 只置 stop 并唤醒本线程，
       // cancel 仍由会话线程在这里发出；进程被杀来不及发的情况由连接时的残留会话
-      // 处理兜底（见 cancelAndStartApp）。
+      // 处理兜底（见 pickAndLaunchApp）。
       const bool hostEndedStream =
           outcome.connected &&
           (outcome.terminationCode == 0 || outcome.terminationCode == -1);
-      if (client != nullptr && (outcome.stopped || !hostEndedStream))
-        cancelServerSessionBestEffort(*client);
+      // 「主机未就绪」的 RTSP 重试链：不 cancel（那会杀掉主机上正在启动的应用），
+      // 保持归属记录，继续 90 s 预算内的重试；只有用户 stop 才按停止清理处理。
+      const bool hostNotReadyRtsp =
+          !outcome.connected && rtspFailureIsHostNotReady(outcome);
+      if (hostEndedStream && !outcome.stopped) {
+        // 主机结束了本机串流：主机会话已经不在本会话手里，归属记录立即作废，
+        // 重连时必须重新证明归属——否则会凭旧 appId 自动 /resume，之后正常关窗
+        // 还会按旧 launched 误 cancel 别的设备的会话。
+        // 用户同时 stop 时不能先清：停止清理要用这条记录复核「主机上跑的是不是
+        // 本会话启动的应用」（主机可能只是断开了控制流、应用仍在跑，主机会话
+        // 仍属本会话），由 cancelHostSessionIfStillOurs() 收尾清记录。
+        clearOwnedHostSession(current.host, options.sessionId);
+      }
+      if (outcome.stopped) {
+        // 停止清理：长时间暂停/后台后别的设备可能已接管主机会话，先复核再 cancel。
+        if (client != nullptr)
+          cancelHostSessionIfStillOurs(*client, current, cachedAppId);
+      } else if (!hostEndedStream && !hostNotReadyRtsp) {
+        if (client != nullptr) cancelServerSessionBestEffort(*client);
+      }
       launched = false;
       if (outcome.stopped) break;
       if (outcome.restart) {
@@ -3401,9 +3780,46 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       }
 
       if (!outcome.connected) {
-        // RTSP 握手失败通常意味着主机端还没从上一段会话里恢复。保持 1 s 退避
-        // 重试（backoffMs 每次尝试都会重置回 1000），但把它计入自动重连的总
-        // 预算（60 s），并用 W 级日志打出「主机尚未就绪，第 n 次重试」。
+        // 首连/重连时主机可能还没把 RTSP 端口拉起来（应用正在启动）：把
+        // 「连接被拒/超时类」的握手失败单独计时（契约 C：从第一次失败起 90 s，
+        // 退避 1→2→3 s 封顶 3 s），不计入配对「连续 2 次传输失败转 failed」的
+        // 计数，也不走下面的通用网络退避。其它启动失败维持原规则。
+        if (rtspFailureIsHostNotReady(outcome)) {
+          const std::chrono::steady_clock::time_point now =
+              std::chrono::steady_clock::now();
+          if (rtspNotReadyRetries == 0) rtspNotReadyStart = now;
+          const long long elapsedMs = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - rtspNotReadyStart).count());
+          if (elapsedMs >= 90000) {
+            rtspNotReadyRetries = 0;
+            rtspNotReadyBackoffMs = 1000;
+            logWarn(formatText(
+                "sunshine: host still not ready for RTSP after 90 s (%lld ms); "
+                "stopping the retry",
+                elapsedMs));
+            setHostPhase(
+                host, SunshinePhaseFailed,
+                "主机 90 秒内仍未就绪（RTSP 握手持续被拒/超时）：请确认主机上的应用已启动后重试",
+                "network", 0);
+            parkAwaitingReconnect(host, current);
+            continue;
+          }
+          ++rtspNotReadyRetries;
+          logWarn(formatText(
+              "sunshine: host not ready for RTSP yet (attempt %d, %d ms elapsed)",
+              rtspNotReadyRetries, static_cast<int>(elapsedMs)));
+          setHostPhase(host, SunshinePhaseReconnecting, outcome.text, "network",
+                       rtspNotReadyBackoffMs);
+          if (!host.sleepUnlessStopped(host.user, rtspNotReadyBackoffMs)) {
+            if (host.stopRequested(host.user)) break;
+          }
+          rtspNotReadyBackoffMs = std::min(rtspNotReadyBackoffMs + 1000, 3000);
+          continue;
+        }
+        // 其它 RTSP 阶段失败沿用原规则：保持 1 s 退避重试（backoffMs 每次尝试都
+        // 会重置回 1000），自动重连窗口内计入 60 s 总预算，W 级日志打出
+        // 「主机尚未就绪，第 n 次重试」。
         if (autoReconnects > 0 && outcome.failedStage == STAGE_RTSP_HANDSHAKE) {
           const std::chrono::steady_clock::time_point now =
               std::chrono::steady_clock::now();
@@ -3416,7 +3832,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                 host, SunshinePhaseFailed,
                 "主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试",
                 "network", 0);
-            host.waitForReconnect(host.user);
+            parkAwaitingReconnect(host, current);
             continue;
           }
           ++hostNotReadyRetries;
@@ -3458,7 +3874,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             "reconnect",
             outcome.pictureMs));
         setHostPhase(host, SunshinePhaseDisconnected, "主机结束了串流", "none", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
       if (hostEndedStream) {
@@ -3474,7 +3890,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           setHostPhase(host, SunshinePhaseFailed,
                        "主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试",
                        "network", 0);
-          host.waitForReconnect(host.user);
+          parkAwaitingReconnect(host, current);
           continue;
         }
         ++autoReconnects;
@@ -3536,7 +3952,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseFailed,
                      std::string("无法清理本地配对记录（需人工处理）：") + conflict,
                      "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
       if (++certificateChangedRecoveries > 3) {
@@ -3547,7 +3963,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             std::string("主机证书反复变化，无法自动恢复（") + error.what() +
                 "）；请检查主机后重新连接",
             "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
         continue;
       }
       pendingPairReason = "certificate-changed";
@@ -3598,7 +4014,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         backoffMs = std::min(backoffMs * 2, 4000);
       } else {
         setHostPhase(host, SunshinePhaseFailed, message, "protocol", 0);
-        host.waitForReconnect(host.user);
+        parkAwaitingReconnect(host, current);
       }
     } catch (const std::exception& error) {
       const std::string message = formatText("Sunshine 会话错误：%s", error.what());
@@ -3611,6 +4027,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       backoffMs = std::min(backoffMs * 2, 4000);
     }
   }
+
+  // 会话线程退出都是因为 stop（其它终态都在 parkAwaitingReconnect 后继续循环）：
+  // 只清本会话自己的归属记录，别的会话（例如同一主机的另一个窗口）的记录不动，
+  // 否则对方掉线重连会被要求「先结束自己的应用」。
+  if (host.stopRequested(host.user))
+    clearOwnedHostSession(options.host, options.sessionId);
 
   // 终态不在这里写 phase：宿主的适配层按和 RDP 完全相同的规则收尾
   // （failed / trust-required 保持原样，其余收成 disconnected）。
@@ -3625,7 +4047,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
               error.what());
       setHostPhase(host, SunshinePhaseFailed,
                    "Sunshine 会话线程异常终止，请重试", "protocol", 0);
-      host.waitForReconnect(host.user);
+      parkAwaitingReconnect(host, options);
     } catch (...) {
     }
   } catch (...) {

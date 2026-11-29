@@ -26,6 +26,7 @@
 | `forgetTrustedFingerprint(sessionId: string): string` | 清空该会话的 `expectedPin` 与 `fingerprint`，并按与 `reconnectSession` 相同的逻辑立即重连（`generation` 递增）。返回 `OK` / `INVALID_SESSION`。 |
 | `pauseSunshineStream(sessionId: string): boolean` | **Sunshine/Moonlight 专用**：记录「应用退到后台」并暂停正在跑的串流（停媒体、**不发 `/cancel`**，主机上的应用继续运行，会话保持 `state=connected` 并出现 `streamPaused: true`）。意图对所有相位都记录（连接中/重连中不会起新流）；`true` = 这次新排入了暂停请求；`false` = 会话不存在 / 不是 Sunshine / 只记录了意图（未连接、已在暂停或续播中）。 |
 | `resumeSunshineStream(sessionId: string, windowVisible?: boolean): boolean` | **Sunshine/Moonlight 专用**：记录「应用回前台」并续播暂停的串流，走与分辨率调整相同的 `/resume` 续播路径（失败才回退 `cancel + launch`，且只在应用仍在前台时回退）。`windowVisible` 缺省 `true`；为 `false`（会话页已销毁、没有 surface）时不排续播，保持暂停，只清后台意图——否则会在没有 surface 时落入 Buffer 模式。`true` = 这次新排入了续播请求；`false` = 会话不存在 / 不是 Sunshine / 当前没有暂停（或已在续播）/ `windowVisible=false`。会话线程领取续播请求时清除 `streamPaused`；领取时应用仍在后台则丢弃该续播。 |
+| `resolveSunshineConfirm(sessionId: string, allow: boolean): boolean` | **Sunshine/Moonlight 专用**：回答 `state=confirm-required` 的「主机正在运行别的应用」确认。`allow=true` = 结束主机上正在运行的应用并启动请求的应用；`allow=false` = 取消（与 30 秒无应答等价），会话随后以 `state=disconnected` + `errorCode=cancelled` 结束。**同步**返回：`true` = 已受理；`false` = 会话不存在 / 不是 Sunshine / 不在 `confirm-required`（已应答或已超时）。 |
 
 `optionsJson` 字段：
 
@@ -74,8 +75,8 @@
 ## 状态 JSON
 
 ```json
-{ "id": "s1", "state": "connecting|connected|disconnected|failed|trust-required|reconnecting|pairing-required",
-  "error": "", "errorCode": "none|auth-failed|fingerprint-mismatch|network|protocol|session-taken-over|pair-failed",
+{ "id": "s1", "state": "connecting|connected|disconnected|failed|trust-required|reconnecting|pairing-required|confirm-required",
+  "error": "", "errorCode": "none|auth-failed|fingerprint-mismatch|network|protocol|session-taken-over|pair-failed|cancelled",
   "width": 1920, "height": 1200, "generation": 3,
   "version": 118, "cursor": {"w":16,"h":23,"hotX":2,"hotY":0,"blank":false,"version":4},
   "clipboard": { "version": 7 },
@@ -83,6 +84,8 @@
   "resizeSupport": "unknown",
   "pictureBlack": false,
   "pairing": { "host": "192.168.50.62", "appVersion": "7.1.431.-1", "pin": "0427", "clientCertSha256": "a1b2c3…", "reason": "certificate-changed" },
+  "confirm": { "kind": "cancel-and-start", "runningApp": "steam", "runningAppName": "Steam",
+    "targetApp": "desktop", "targetAppName": "Desktop", "timeoutMs": 30000 },
   "app": "Desktop",
   "resize": { "width": 1600, "height": 900 },
   "streamPaused": false,
@@ -91,6 +94,8 @@
 
 - `state=trust-required` 时附带 `fingerprint`，界面据此展示确认；确认写入 ArkTS 侧信任库后由界面调用 `reconnectSession`。
 - `state=pairing-required`（Sunshine 专用）时附带 `pairing: {host, appVersion, pin?, clientCertSha256?, reason?}`：客户端自动生成 4 位配对码，放在 `pin`（字符串，保留前导零；进入该状态的第一拍可能尚未生成，字段暂缺），界面直接显示给用户，由用户在主机 Sunshine 网页端「PIN」页输入。`clientCertSha256` 是本设备客户端证书的完整 SHA-256 指纹（仅 pairing-required 相位；主机拒绝指引的 `error` 里只显示前 16 位），用于在主机网页端定位并删除本设备的记录。`reason` 是进入配对的原因：`not-paired`（尚未配对）、`host-revoked`（主机已移除本设备，正在重新配对）、`certificate-changed`（主机证书已变化，正在重新配对）、`pair-failed`（上次配对失败，已更换新的配对码）；缺省时界面不显示原因行。它是「等用户动作」的状态（与 `trust-required` 同级），不是失败；配对进行期间相位保持 `pairing-required`，关窗/停止/`closeSession` 都能打断它。
+- `state=confirm-required`（Sunshine 专用）时附带 `confirm: {kind, runningApp, runningAppName, targetApp, targetAppName, timeoutMs}`：主机上已经在运行别的应用，原生侧等用户决定是否结束它并启动本会话请求的应用。`kind` 当前固定为 `"cancel-and-start"`；`runningApp`/`targetApp` 是应用 ID（或可执行名），`runningAppName`/`targetAppName` 是界面显示名；`timeoutMs` 是应答预算（当前 30000）。界面显示中央确认卡片，两个按钮分别调用 `resolveSunshineConfirm(sessionId, true)`（结束并启动）和 `resolveSunshineConfirm(sessionId, false)`（取消）。**30 秒无应答视同拒绝**（与 `allow=false` 等价）；离开该相位时 `confirm` 对象清空。它是「等用户动作」的状态，不是失败。
+- `errorCode=cancelled`（Sunshine 专用，相位 `disconnected`）：用户在「结束并启动」确认里点了「取消」，或 30 秒无应答。`error` 为「已取消：主机正在运行 <名>」；界面按用户取消处理（关闭会话页 / 回主列表，连接卡片回到「未连接」），**不显示为失败**。
 - `errorCode=pair-failed`（Sunshine 专用）表示上一次配对失败：配对码输错或 5 分钟内网页端未确认时，原生侧自动生成**新的配对码**，相位仍是 `state=pairing-required`，`error` 带服务端消息；界面刷新显示 `pairing.pin` 即可，**不需要**重连，也没有提交接口。外层 `PairError` 兜底分支也可能以 `state=reconnecting` + `pair-failed` 出现，界面不应假定两者绑定。连续两次传输层失败会转为 `state=failed` + `errorCode="network"`。
 - **服务端撤销客户端授权**（Sunshine）：HTTPS 请求返回 401/403 且服务端证书仍通过本地 pin 校验时，视为主机已移除本客户端的授权，不是网络故障。会话保留服务端 pin 并进入配对流程（`state=pairing-required`，客户端生成并显示新的配对码，由用户在主机网页输入）；配对第五阶段照常校验服务端证书，**不再**按 `errorCode="network"` 退避重试。
 - `app`（Sunshine 专用，可选）是 `/applist` 实际匹配并启动的应用标题；没有匹配时会回退到第一个应用，与请求的 `sunshineApp` 可能不同。
@@ -159,6 +164,19 @@ forgetTrustedFingerprint(sessionId: string): string
 - 触发自动重新配对的 `pairing.reason`：`not-paired`（尚未配对）、`host-revoked`（主机已移除本设备）、`certificate-changed`（主机证书已变化）、`pair-failed`（上次配对失败，已更换新的配对码）。
 - 主机页若因重复记录或本设备被禁用而拒绝本设备证书，自动流程不能清除主机侧记录：按 `error` 指引在主机 PIN 页删掉本设备的全部记录后**只重试一次**；每重试一次主机都会新增一条记录。
 - 自动流程只清本机记录，不删除主机侧记录；`fingerprint-mismatch` 不再作为终态，旧包偶发该状态时界面只提示「主机证书已变化，正在准备重新配对…」。
+
+### 主机忙确认（Sunshine）
+
+```
+resolveSunshineConfirm(sessionId: string, allow: boolean): boolean
+```
+
+- 会话处于 `state=confirm-required` 时，状态 JSON 带 `confirm` 对象（字段见「状态 JSON」）。界面显示「主机正在运行：<runningAppName>」以及「结束并启动」/「取消」两个按钮。
+- `allow=true`（结束并启动）：原生侧结束主机上正在运行的应用并启动 `targetApp`，会话离开 `confirm-required`；随后按正常连接流程进入 `connected`（期间可能是 `connecting`/`reconnecting`）。界面在受理后应禁用两个按钮，直到相位变化。
+- `allow=false`（取消）：会话以 `state=disconnected`、`errorCode=cancelled`、`error`「已取消：主机正在运行 <名>」结束；界面按用户取消处理（关闭会话页 / 回主列表），**不显示为失败**。
+- **30 秒无应答视同拒绝**：`confirm.timeoutMs` 到期且没有调用本接口时，原生侧按 `allow=false` 结束会话，`error` 同上。因此界面不需要自己计时；若用户点得太晚，本接口返回 `false`（相位已结束），随后的状态轮询会带出 `disconnected` + `cancelled`。
+- **同步**返回。`true` = 答案已受理；`false` = 会话不存在 / 不是 Sunshine / 当前不在 `confirm-required`（已应答或已超时）。重复调用不会产生第二次副作用。
+- 离开 `confirm-required` 时 `confirm` 对象清空；再次进入该相位（例如主机又启动了别的应用）会带新的 `confirm`。
 
 ## 画面
 

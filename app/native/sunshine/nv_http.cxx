@@ -82,7 +82,7 @@ void wait_fd(int fd, short events, const Deadline& deadline) {
     for (;;) {
         int timeout = deadline.remaining_ms();
         if (timeout <= 0) {
-            throw transport_error("网络操作超时");
+            throw NvTimeoutError("网络操作超时");
         }
         struct pollfd entry {};
         entry.fd = fd;
@@ -92,7 +92,7 @@ void wait_fd(int fd, short events, const Deadline& deadline) {
             return;
         }
         if (ready == 0) {
-            throw transport_error("网络操作超时");
+            throw NvTimeoutError("网络操作超时");
         }
         if (errno == EINTR) {
             continue;
@@ -562,6 +562,13 @@ NvError::NvError(const std::string& message, int http_status, int nv_status_code
       response_body_(response_body) {}
 
 NvError::~NvError() = default;
+
+const int kLaunchIoTimeoutMs = 30000;
+
+NvTimeoutError::NvTimeoutError(const std::string& message)
+    : NvError(message, 0, 0, "", "") {}
+
+NvTimeoutError::~NvTimeoutError() = default;
 
 PinMismatchError::PinMismatchError(const std::string& message, const std::string& expected_sha256,
                                    const std::string& actual_sha256)
@@ -1126,8 +1133,11 @@ SessionLaunch NvHttpClient::start_app(const char* verb, const LaunchOptions& opt
     uint32_t rikeyid = 0;
     std::string query = build_launch_query(impl_->common_query(), options, rikey, rikeyid);
 
+    // 主机拉起应用实测要 9–10 秒：/launch 与 /resume 单独用 30 秒的读写超时，
+    // 避免把「主机正在启动应用」误判成网络超时（其它请求仍用客户端默认值）。
     RawResponse response =
-        impl_->request("GET", true, https_port(), std::string("/") + verb, query, "", "");
+        impl_->request("GET", true, https_port(), std::string("/") + verb, query, "", "",
+                       kLaunchIoTimeoutMs);
     check_nv_status(response);
 
     XmlDocument document = parse_xml(response.body);

@@ -187,6 +187,17 @@ bool pauseSunshineStream(const std::string& sessionId);
 // newly queued.
 bool resumeSunshineStream(const std::string& sessionId,
                           bool windowVisible = true);
+// Sunshine only: answer the "the host is running an application this client did
+// not start" question (state=confirm-required, statusJson().confirm). Synchronous
+// bool: true when the answer was accepted, false when the session is unknown, is
+// not a Sunshine session, is not in confirm-required, or the parameters are
+// invalid. allow=true lets the session thread execute exactly one /cancel +
+// /launch for the target app; allow=false ends this connection attempt in
+// state=disconnected with errorCode="cancelled" and error
+// "已取消：主机正在运行 <runningAppName>" WITHOUT sending /cancel. The 30 s
+// timeout published in confirm.timeoutMs behaves like allow=false. Only the
+// first answer is consumed; the phase leaves confirm-required immediately after.
+bool resolveSunshineConfirm(const std::string& sessionId, bool allow);
 
 // Legacy single-session wrappers. They resolve the "default" session that
 // startSession() creates, so the existing ArkTS pages keep compiling until they

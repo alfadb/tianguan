@@ -10,7 +10,7 @@
  *    [Sunshine 应用名 + 画质档位/自定义宽高帧率码率编码]/分组/
  *    无需密码(VNC)/密码/保存密码 + 保存 / 保存并连接;
  *  - per-connection live status from the SessionRegistry (未连接/连接中/已连接·N个/
- *    重连中/已断开/需要确认身份/需要配对/失败), fingerprint confirm inline.
+ *    重连中/已断开/需要确认身份/需要配对/等待确认/失败), fingerprint confirm inline.
  *
  * Cards are keyed by entry.id only. Their live data (status, action label,
  * edited fields) lives in an @Observed ConnectionView that the card component
@@ -23,7 +23,8 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import type { common } from '@kit.AbilityKit';
 import {
   createSession, diagMultiSessionAvailable, forgetTrustedFingerprint,
-  SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_STATE_PAIRING_REQUIRED
+  SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_STATE_PAIRING_REQUIRED,
+  SESSION_STATE_CONFIRM_REQUIRED, SESSION_ERROR_CANCELLED
 } from '../diag/SessionApi';
 import type { SessionOptions } from '../diag/SessionApi';
 import {
@@ -60,7 +61,7 @@ const NARROW_BREAKPOINT_VP: number = 600;
 
 /** Aggregated per-connection status for one list row. */
 interface RowStatus {
-  kind: string; // idle | connecting | connected | reconnecting | disconnected | trust | failed
+  kind: string; // idle | connecting | connected | reconnecting | disconnected | trust | pairing | confirm | failed
   label: string;
   count: number;
   fingerprint: string;
@@ -158,6 +159,7 @@ struct ConnectionCard {
       case 'reconnecting':
       case 'trust':
       case 'pairing':
+      case 'confirm':
         return $r('app.color.warning');
       case 'failed':
         return $r('app.color.danger');
@@ -177,10 +179,10 @@ struct ConnectionCard {
       });
     }
     if (this.view.hasSessions) {
-      // RDP: one Windows account owns one session window at most. Offering
-      // 「新建会话」 here would be a direct way around that rule, so the entry
-      // is VNC-only; 「连接」 on an RDP row switches to the existing window.
-      if (this.view.protocol !== 'rdp') {
+      // RDP: one Windows account owns one session window at most. Sunshine: one
+      // host runs one stream at most. Offering 「新建会话」 here would be a
+      // direct way around those rules, so the entry stays VNC-only.
+      if (this.view.protocol !== 'rdp' && this.view.protocol !== 'sunshine') {
         items.push({
           value: '新建会话',
           action: (): void => {
@@ -495,10 +497,11 @@ struct Index {
   // Sessions whose window is being opened right now: a double click must not
   // start two multiton instances for the same session.
   private openingSessions: Set<string> = new Set<string>();
-  // RDP account keys (see rdpAccountKey) with a connect attempt in flight: the
-  // registry has no session yet while the first attempt waits for its password,
-  // so two entries of the same Windows account must not both get through.
-  private connectingRdpKeys: Set<string> = new Set<string>();
+  // Session guard keys (rdpAccountKey for RDP, sunshineHostKey for Sunshine)
+  // with a connect attempt in flight: the registry has no session yet while the
+  // first attempt waits for its password (RDP) or is still creating the session,
+  // so two entries of the same account/host must not both get through.
+  private connectingSessionKeys: Set<string> = new Set<string>();
   private listener: () => void = (): void => {};
   private hintTimer: number = -1;
   private viewMap: Map<string, ConnectionView> = new Map<string, ConnectionView>();
@@ -594,6 +597,30 @@ struct Index {
     return entry.host.trim().toLowerCase() + ':' + entry.port + '|' + username.toLowerCase();
   }
 
+  /**
+   * Identity of the Sunshine host an entry streams from. One Sunshine host runs
+   * at most one stream at a time, so one session window per host, across entries
+   * (a 复制 copy and an entry with another port are the same host). The port is
+   * deliberately not part of the key. '' for non-Sunshine entries and for an
+   * empty host (never blocked: an unconfirmed host is not treated as the same).
+   */
+  private sunshineHostKey(entry: ConnectionEntry): string {
+    if (entry.protocol !== 'sunshine') {
+      return '';
+    }
+    return entry.host.trim().toLowerCase();
+  }
+
+  /**
+   * The single-session guard key of an entry: RDP = its Windows account (one
+   * account, one session window), Sunshine = its host (one host, one stream).
+   * VNC yields '' and keeps its multi-session behaviour.
+   */
+  private sessionGuardKey(entry: ConnectionEntry): string {
+    const rdpKey = this.rdpAccountKey(entry);
+    return rdpKey.length > 0 ? rdpKey : this.sunshineHostKey(entry);
+  }
+
   private statusOf(entry: ConnectionEntry): RowStatus {
     const sessions: RuntimeSession[] = sessionsForConnection(entry.id);
     if (sessions.length === 0) {
@@ -623,6 +650,15 @@ struct Index {
           fingerprint: '', errorCode: ''
         };
       }
+      if (state === SESSION_STATE_CONFIRM_REQUIRED) {
+        // Sunshine host-busy prompt: the session window shows the
+        // 结束并启动/取消 card and waits for the user (30 s, then refusal).
+        // Not a failure; 打开 brings that card back.
+        return {
+          kind: 'confirm', label: '等待确认', count: sessions.length,
+          fingerprint: '', errorCode: ''
+        };
+      }
       if (state === 'failed') {
         // errorCode and the fingerprint the server presented travel with the
         // failed status so the card can explain a mismatch and offer a reset.
@@ -644,6 +680,12 @@ struct Index {
         };
       }
       if (state === 'disconnected') {
+        if (sessions[i].errorCode === SESSION_ERROR_CANCELLED) {
+          // The host-busy prompt was declined (or expired): a user cancellation,
+          // not a failure. Skip it so the row falls back to 未连接 (or shows
+          // another live session of the same connection).
+          continue;
+        }
         return {
           kind: 'disconnected', label: '已断开', count: sessions.length,
           fingerprint: '', errorCode: ''
@@ -1250,13 +1292,14 @@ struct Index {
   }
 
   /**
-   * First live session of the same RDP account, resolved across connection
-   * entries. A session whose owner entry is missing (orphan: connectionId '')
-   * or whose entry is not confirmably RDP has no usable key and is skipped:
-   * only a proven same-account match blocks a new session.
+   * First live session sharing the same guard key with this entry, resolved
+   * across connection entries. RDP keys span the Windows account; Sunshine keys
+   * span the host (any port). A session whose owner entry is missing (orphan:
+   * connectionId '') or whose owner cannot be confirmed has no usable key and
+   * is skipped: only a proven match blocks a new session.
    */
-  private existingRdpAccountSession(entry: ConnectionEntry): RuntimeSession | undefined {
-    const key = this.rdpAccountKey(entry);
+  private existingGuardedSession(entry: ConnectionEntry): RuntimeSession | undefined {
+    const key = this.sessionGuardKey(entry);
     if (key.length === 0) {
       return undefined;
     }
@@ -1266,7 +1309,7 @@ struct Index {
       if (owner === undefined) {
         continue;
       }
-      if (this.rdpAccountKey(owner) === key) {
+      if (this.sessionGuardKey(owner) === key) {
         return sessions[i];
       }
     }
@@ -1276,20 +1319,25 @@ struct Index {
   /**
    * Hard guard for every path that would create a session. Returns true when
    * the new session was replaced by "switch to the existing window": a
-   * failed/disconnected/reconnecting session goes through the existing
-   * reconnect logic, every other state just gets its window activated.
+   * failed/disconnected/reconnecting session is reconnected and its window
+   * activated, every other state just gets its window activated. RDP and
+   * Sunshine use their own wording; VNC never matches (empty key).
    */
-  private activateExistingRdpSession(entry: ConnectionEntry): boolean {
-    const existing = this.existingRdpAccountSession(entry);
+  private activateExistingGuardedSession(entry: ConnectionEntry): boolean {
+    const existing = this.existingGuardedSession(entry);
     if (existing === undefined) {
       return false;
     }
+    const sunshine = entry.protocol === 'sunshine';
     if (this.isReconnectKind(existing.state)) {
       reconnectById(existing.sessionId);
-      this.showHint('同一个 Windows 账号只允许一个远程会话，已切换到现有会话并重连');
+      this.activateSession(existing.sessionId, existing.name);
+      this.showHint(sunshine ? '同一主机只允许一个串流会话，已切换到现有会话' :
+        '同一个 Windows 账号只允许一个远程会话，已切换到现有会话并重连');
     } else {
       this.activateSession(existing.sessionId, existing.name);
-      this.showHint('同一个 Windows 账号只允许一个远程会话，已切换到现有会话');
+      this.showHint(sunshine ? '同一主机只允许一个串流会话，已切换到现有会话' :
+        '同一个 Windows 账号只允许一个远程会话，已切换到现有会话');
     }
     return true;
   }
@@ -1512,10 +1560,11 @@ struct Index {
 
   private async connect(entry: ConnectionEntry, explicitPassword: string): Promise<void> {
     // RDP: one Windows account owns at most one session window at any moment.
-    // Every new-session path ends here, so the hard guard runs before anything
-    // else: a blocked attempt leaves the row untouched and switches to (or
-    // reconnects) the existing window instead.
-    if (this.activateExistingRdpSession(entry)) {
+    // Sunshine: one host runs at most one stream, so one session window per
+    // host (port ignored). Every new-session path ends here, so the hard guard
+    // runs before anything else: a blocked attempt leaves the row untouched and
+    // switches to (or reconnects) the existing window instead.
+    if (this.activateExistingGuardedSession(entry)) {
       return;
     }
     // A new attempt clears the previous failure reason (the row must leave the
@@ -1533,18 +1582,19 @@ struct Index {
     if (this.connectingEntryIds.has(entry.id)) {
       return;
     }
-    // Same RDP account reached from two different entries: while the first
-    // attempt waits for its password there is no registered session yet, so
-    // the registry check above cannot see it. One in-flight attempt per account
-    // closes that hole too.
-    const rdpKey = this.rdpAccountKey(entry);
-    if (rdpKey.length > 0 && this.connectingRdpKeys.has(rdpKey)) {
-      this.showHint('同一个 Windows 账号只允许一个远程会话，该账号已有连接正在建立', true);
+    // Same RDP account / Sunshine host reached from two different entries: while
+    // the first attempt waits for its password (RDP) or is still creating the
+    // session, there is no registered session yet, so the registry check above
+    // cannot see it. One in-flight attempt per guard key closes that hole too.
+    const guardKey = this.sessionGuardKey(entry);
+    if (guardKey.length > 0 && this.connectingSessionKeys.has(guardKey)) {
+      this.showHint(entry.protocol === 'sunshine' ? '该主机已有连接正在建立' :
+        '同一个 Windows 账号只允许一个远程会话，该账号已有连接正在建立', true);
       return;
     }
     this.connectingEntryIds.add(entry.id);
-    if (rdpKey.length > 0) {
-      this.connectingRdpKeys.add(rdpKey);
+    if (guardKey.length > 0) {
+      this.connectingSessionKeys.add(guardKey);
     }
     try {
       // Sunshine never asks for a password (the pairing-code flow replaces it),
@@ -1681,13 +1731,20 @@ struct Index {
       // Result received (success or failure): let the button act again. Only
       // this entry's guard is cleared, so another entry's connect keeps its own.
       this.connectingEntryIds.delete(entry.id);
-      this.connectingRdpKeys.delete(rdpKey);
+      this.connectingSessionKeys.delete(guardKey);
     }
   }
 
   /** Chinese short reason for a failed session. */
   private reasonOf(session: RuntimeSession): string {
+    if (session.state === SESSION_STATE_CONFIRM_REQUIRED) {
+      return '等待确认';
+    }
     switch (session.errorCode) {
+      case SESSION_ERROR_CANCELLED:
+        // The host-busy prompt was declined (or expired): a user cancellation,
+        // not a failure. No failure hint is raised for it.
+        return '已取消';
       case 'auth-failed':
         return '密码错误';
       case 'fingerprint-mismatch':

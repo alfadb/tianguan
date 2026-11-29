@@ -896,7 +896,13 @@ enum SessionPhase {
   // Sunshine only: the session is waiting for the user to type the 4-digit PIN
   // shown by the server's web page. It is a "waiting for the user" state like
   // trust-required, not a failure; closing/stopping still tears it down.
-  PhasePairingRequired
+  PhasePairingRequired,
+  // Sunshine only: the host is running an application this client did not
+  // start, so the native backend refuses to /cancel it until the user answers
+  // resolveSunshineConfirm() (or the published 30 s timeout expires, treated as
+  // "deny"). statusJson().confirm carries what is running and what was asked
+  // for; the object disappears when the phase leaves.
+  PhaseConfirmRequired
 };
 
 const char* phaseName(int phase) {
@@ -908,6 +914,7 @@ const char* phaseName(int phase) {
     case PhaseTrustRequired: return "trust-required";
     case PhaseReconnecting: return "reconnecting";
     case PhasePairingRequired: return "pairing-required";
+    case PhaseConfirmRequired: return "confirm-required";
   }
   return "failed";
 }
@@ -1295,7 +1302,7 @@ struct SessionState {
   std::string error;        // meta, always a single line
   std::string errorCode;    // meta: none|auth-failed|fingerprint-mismatch|network|
                             //       protocol|session-taken-over (RDP only)|
-                            //       pair-failed (Sunshine only)
+                            //       pair-failed|cancelled (Sunshine only)
   std::string fingerprint;  // meta
   // Sunshine: /serverinfo appversion and the client-generated 4-digit pairing
   // code. Both are published only while state=pairing-required; the code is
@@ -1306,6 +1313,19 @@ struct SessionState {
                                   //       certificate-changed|pair-failed
   std::string clientCertSha256;   // meta: full "AA:BB:..." client cert digest
   std::string appTitle;           // meta
+
+  // Sunshine only: confirm-required (the host is running an app this client did
+  // not start). Published as statusJson().confirm only while
+  // phase=confirm-required; cleared when the phase leaves. confirmAnswer is the
+  // NAPI-side answer consumed once by the session thread (1 allow, -1 deny, 0
+  // none); every new question resets it so a stale answer is never reused.
+  std::string confirmKind;           // meta: "cancel-and-start"
+  std::string confirmRunningApp;     // meta: running app title ("#<id>" fallback)
+  std::string confirmRunningAppName; // meta: same title, for the user-facing text
+  std::string confirmTargetApp;      // meta: requested app title
+  std::string confirmTargetAppName;  // meta: same title
+  int confirmTimeoutMs = 0;          // meta: 30000
+  int confirmAnswer = 0;             // meta: 0 none, 1 allow, -1 deny
 
   // Sunshine 主机光标（本地光标模式）。Sunshine 的 display_cursor 是主机进程级、
   // 跨会话保持的，客户端只能记录：cursorHidden 是本地记录/已确认值；
@@ -1470,6 +1490,17 @@ void setPhase(SessionState& state, int phase, const std::string& error,
     state.pairingPin.clear();
     state.pairingReason.clear();
     state.clientCertSha256.clear();
+  }
+  // The confirm object only exists while state=confirm-required (contract): any
+  // other phase clears it together with an answer nobody consumed.
+  if (phase != PhaseConfirmRequired) {
+    state.confirmKind.clear();
+    state.confirmRunningApp.clear();
+    state.confirmRunningAppName.clear();
+    state.confirmTargetApp.clear();
+    state.confirmTargetAppName.clear();
+    state.confirmTimeoutMs = 0;
+    state.confirmAnswer = 0;
   }
 }
 
@@ -2970,6 +3001,9 @@ static_assert(static_cast<int>(PhaseReconnecting) ==
 static_assert(static_cast<int>(PhasePairingRequired) ==
                   static_cast<int>(tianguan::SunshinePhasePairingRequired),
               "Sunshine phase mapping changed");
+static_assert(static_cast<int>(PhaseConfirmRequired) ==
+                  static_cast<int>(tianguan::SunshinePhaseConfirmRequired),
+              "Sunshine phase mapping changed");
 
 bool sunshineHostStopRequested(void* user) {
   SessionState& state = *static_cast<SessionState*>(user);
@@ -3196,6 +3230,38 @@ void sunshineHostSetAppTitle(void* user, int generation, const char* title) {
   std::lock_guard<std::mutex> lock(state.meta);
   if (state.stop || state.generation.load() != generation) return;
   state.appTitle = title != nullptr ? title : "";
+}
+
+// confirm-required: the backend publishes the question before it enters the
+// phase (so the UI never sees confirm-required with an empty confirm object).
+// Any answer left over from a previous question is dropped here.
+void sunshineHostSetConfirmRequired(void* user, int generation, const char* kind,
+                                    const char* runningApp,
+                                    const char* runningAppName,
+                                    const char* targetApp,
+                                    const char* targetAppName, int timeoutMs) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.meta);
+  if (state.stop || state.generation.load() != generation) return;
+  state.confirmKind = kind != nullptr ? kind : "";
+  state.confirmRunningApp = runningApp != nullptr ? runningApp : "";
+  state.confirmRunningAppName = runningAppName != nullptr ? runningAppName : "";
+  state.confirmTargetApp = targetApp != nullptr ? targetApp : "";
+  state.confirmTargetAppName = targetAppName != nullptr ? targetAppName : "";
+  state.confirmTimeoutMs = timeoutMs;
+  state.confirmAnswer = 0;
+}
+
+// The session thread polls this while it waits for the user (100 ms). Only a
+// session that is currently in confirm-required can answer; each answer is
+// consumed exactly once.
+int sunshineHostTakeConfirmAnswer(void* user) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.meta);
+  if (state.phase.load() != PhaseConfirmRequired) return 0;
+  const int answer = state.confirmAnswer;
+  state.confirmAnswer = 0;
+  return answer;
 }
 
 // Same body as rdpResizeFrame(): rebuild the mirror and reset every dirty layer
@@ -3430,6 +3496,10 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
   {
     std::lock_guard<std::mutex> lock(state->meta);
     options.host = state->host;
+    // The session id is the owner marker of this session's host-session
+    // ownership record: only the session that launched the app may /resume it or
+    // /cancel it without asking the user (S-M1).
+    options.sessionId = state->id;
     options.port = state->port;
     options.stateDir = state->sunshineStateDir;
     options.app = state->sunshineApp;
@@ -3454,6 +3524,8 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
   bridge.setClientCertFingerprint = sunshineHostSetClientCertFingerprint;
   bridge.setServerAppVersion = sunshineHostSetAppVersion;
   bridge.setAppTitle = sunshineHostSetAppTitle;
+  bridge.setConfirmRequired = sunshineHostSetConfirmRequired;
+  bridge.takeConfirmAnswer = sunshineHostTakeConfirmAnswer;
   bridge.resizeFrame = sunshineResizeFrame;
   bridge.commitFrame = sunshineCommitFrame;
   bridge.acquireExternalSource = sunshineAcquireExternalSource;
@@ -3492,6 +3564,14 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
     // The pairing code/reason die with the session thread.
     state->pairingPin.clear();
     state->pairingReason.clear();
+    // A confirm dialog cannot outlive its session thread either.
+    state->confirmKind.clear();
+    state->confirmRunningApp.clear();
+    state->confirmRunningAppName.clear();
+    state->confirmTargetApp.clear();
+    state->confirmTargetAppName.clear();
+    state->confirmTimeoutMs = 0;
+    state->confirmAnswer = 0;
     if (state->phase != PhaseFailed && state->phase != PhaseTrustRequired)
       state->phase = PhaseDisconnected;
   }
@@ -3989,6 +4069,9 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   int retryInMs = 0;
   std::string error, errorCode, fingerprint;
   std::string pairingAppVersion, pairingPin, pairingReason, clientCertSha256, appTitle;
+  std::string confirmKind, confirmRunningApp, confirmRunningAppName;
+  std::string confirmTargetApp, confirmTargetAppName;
+  int confirmTimeoutMs = 0;
   {
     std::lock_guard<std::mutex> lock(state->meta);
     phase = state->phase.load();
@@ -4001,6 +4084,12 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
     pairingReason = state->pairingReason;
     clientCertSha256 = state->clientCertSha256;
     appTitle = state->appTitle;
+    confirmKind = state->confirmKind;
+    confirmRunningApp = state->confirmRunningApp;
+    confirmRunningAppName = state->confirmRunningAppName;
+    confirmTargetApp = state->confirmTargetApp;
+    confirmTargetAppName = state->confirmTargetAppName;
+    confirmTimeoutMs = state->confirmTimeoutMs;
   }
   int width = 0, height = 0, version = 0;
   int cursorW = 0, cursorH = 0, cursorHotX = 0, cursorHotY = 0, cursorVersion = 0;
@@ -4137,6 +4226,18 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
            "\",\"pin\":\"" + jsonEscape(pairingPin) +
            "\",\"clientCertSha256\":\"" + jsonEscape(clientCertSha256) +
            "\",\"reason\":\"" + jsonEscape(pairingReason) + "\"}";
+  }
+  // Additive, Sunshine only: the cancel-and-start question. Present exactly
+  // while state=confirm-required (contract); resolveSunshineConfirm() answers it,
+  // and leaving the phase removes the object. runningAppName is the text the UI
+  // shows in "主机正在运行 …"; targetAppName is what the user asked to start.
+  if (phase == PhaseConfirmRequired) {
+    out += ",\"confirm\":{\"kind\":\"" + jsonEscape(confirmKind) +
+           "\",\"runningApp\":\"" + jsonEscape(confirmRunningApp) +
+           "\",\"runningAppName\":\"" + jsonEscape(confirmRunningAppName) +
+           "\",\"targetApp\":\"" + jsonEscape(confirmTargetApp) +
+           "\",\"targetAppName\":\"" + jsonEscape(confirmTargetAppName) +
+           "\",\"timeoutMs\":" + std::to_string(confirmTimeoutMs) + "}";
   }
   // Additive, Sunshine only: the /applist title that was actually launched
   // (the requested title may match a different app, or none at all).
@@ -4948,6 +5049,24 @@ bool tianguan::resumeSunshineStream(const std::string& sessionId,
   // first resume is still queued is a no-op.
   if (!state->streamPaused || state->resumePending) return false;
   state->resumePending = true;
+  return true;
+}
+
+// Sunshine only: answer the confirm-required question (contract). Synchronous:
+// true means the answer was accepted (the session thread will consume it exactly
+// once), false means there is nothing to answer — unknown session, not Sunshine,
+// or the phase is not confirm-required (already answered / timed out / left).
+// allow=false ends the attempt in disconnected/cancelled without /cancel; the
+// backend treats the published 30 s timeout the same way.
+bool tianguan::resolveSunshineConfirm(const std::string& sessionId, bool allow) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return false;
+  // Same short meta-only critical section as the other Sunshine NAPI helpers.
+  std::lock_guard<std::mutex> lock(state->meta);
+  if (state->protocol != "sunshine") return false;
+  if (state->stop.load()) return false;
+  if (state->phase.load() != PhaseConfirmRequired) return false;
+  state->confirmAnswer = allow ? 1 : -1;
   return true;
 }
 
