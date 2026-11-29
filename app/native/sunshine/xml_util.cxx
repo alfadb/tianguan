@@ -347,6 +347,16 @@ bool XmlNode::has_attribute(const std::string& key) const {
     return false;
 }
 
+size_t XmlNode::attribute_count(const std::string& key) const {
+    size_t count = 0;
+    for (const auto& attribute_entry : attributes) {
+        if (attribute_entry.first == key) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::string XmlNode::attribute(const std::string& key, const std::string& fallback) const {
     for (const auto& attribute_entry : attributes) {
         if (attribute_entry.first == key) {

@@ -4,6 +4,7 @@
 // 支持元素名、属性、文本、可重复的同名子元素；不追求 DTD、命名空间等通用特性。
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,8 @@ struct XmlNode {
     std::vector<XmlNode> children;
 
     bool has_attribute(const std::string& key) const;
+    // 同名属性出现次数；解析器保留重复属性，调用方可据此拒绝有歧义的文档。
+    size_t attribute_count(const std::string& key) const;
     std::string attribute(const std::string& key, const std::string& fallback = "") const;
 
     // 直接子元素中第一个同名者；没有返回 nullptr。

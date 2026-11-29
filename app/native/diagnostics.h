@@ -37,13 +37,28 @@ std::string reconnectSession(const std::string& sessionId);
 // It trusts nothing and never touches the ArkTS trust store: the user still has
 // to confirm, and the UI still saves the pin and calls reconnectSession().
 std::string forgetTrustedFingerprint(const std::string& sessionId);
-// Sunshine only: hands the 4-digit PIN shown by the server's web page to the
-// session currently waiting in state=pairing-required. Returns true when the
-// PIN was accepted into that session's slot; false for an unknown / non-
-// Sunshine session, a session that is not waiting for a PIN, or a value that is
-// not exactly 4 digits. The backend takes it once ("PIN 用完即清"); it is never
-// logged and never part of the status JSON.
-bool submitPin(const std::string& sessionId, const std::string& pin);
+// Sunshine only, pairing contract (matches upstream Moonlight: the client shows
+// the code, the user enters it on the host):
+//   * when a session needs pairing it enters state=pairing-required; the native
+//     backend generates a 4-digit decimal code (0000-9999, leading zeros kept)
+//     from a CSPRNG and exposes it as statusJson().pairing.pin together with
+//     pairing.host / pairing.appVersion / pairing.reason
+//     (not-paired | host-revoked | certificate-changed | pair-failed);
+//   * the phase stays pairing-required for the whole in-flight /pair request
+//     (Sunshine hangs getservercert until the user submits the same code on the
+//     host's PIN page); on success it moves to connecting -> connected;
+//   * pairing is fully automatic: before pairing the backend deletes the host's
+//     local pin record (if any) and generates a fresh client identity for that
+//     host, so a host that removed this device, a host whose certificate changed,
+//     and a client whose local record was lost all recover without any manual
+//     "forget pairing" action. Every automatic re-code retry (max 3) rotates the
+//     identity again, so records left on the host by a half-finished attempt
+//     belong to an old certificate;
+//   * on a wrong code or a timeout the backend automatically generates and shows
+//     a NEW code and retries without user action; consecutive transport failures
+//     still end in failed/network; the getservercert wait stays 5 minutes;
+//   * there is no client-side PIN entry or "forget pairing" API (submitPin and
+//     forgetSunshinePairing were removed) and the code is never logged.
 // Sunshine only: hide/show the host's cursor ("local cursor" mode). Sunshine draws
 // its cursor inside the video, so the client hides it with the Ctrl+Alt+Shift+N
 // shortcut and shows its own. The host state is process-global and cannot be

@@ -3,13 +3,14 @@
 // Moonlight / Sunshine 的 HTTP 协议端点（nvhttp）。
 //
 // moonlight-common-c 不发任何 HTTP，因此下列端点都由本模块直接实现：
-//   /serverinfo  /applist  /launch  /resume  /cancel  /unpair  /pair
+//   /serverinfo  /applist  /launch  /resume  /cancel  /pair
 // 参数与响应格式以 Sunshine 服务端源码为准（.work/ref/sunshine/src/nvhttp.cpp），
 // 客户端意图参考 moonlight-qt（.work/ref/moonlight-qt/app/backend/nvhttp.cpp）。
 // /pair 五阶段握手与证书指纹固定见 pairing.h。
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -42,7 +43,7 @@ private:
 };
 
 // 已固定的服务端证书指纹与本次 TLS 握手不一致：所有 TLS 请求在握手后、发请求前失败。
-class PinMismatchError : public NvError {
+class PinMismatchError : public NvError, public PinAuthError {
 public:
     PinMismatchError(const std::string& message, const std::string& expected_sha256,
                      const std::string& actual_sha256);
@@ -54,6 +55,20 @@ public:
 private:
     std::string expected_sha256_;
     std::string actual_sha256_;
+};
+
+// 该主机在本机没有任何已固定的服务端证书，而本次 TLS 请求又不是配对流程的最后
+// 阶段（pairchallenge，TOFU 写 pin 的时刻）：TLS 无法认证，请求在发出任何字节
+// 之前失败。上层据此转入配对流程（pairing-required），绝不能当作已配对继续。
+class NotPairedError : public NvError, public PinAuthError {
+public:
+    NotPairedError(const std::string& message, const std::string& host);
+    ~NotPairedError() override;
+
+    const std::string& host() const { return host_; }
+
+private:
+    std::string host_;
 };
 
 // 原始响应，供上层打印/调试。
@@ -101,8 +116,14 @@ struct ServerInfoProbe {
     std::string https_xml;
     ServerInfo https;
     std::string https_cert_sha256;
+    // 该 host 没有可用 pin（TLS 探测被 NotPairedError 拒绝），或 pin 匹配但服务端
+    // 在 HTTPS /serverinfo 明确返回 401/403（撤销了本客户端授权）：都必须进入配对。
+    // 后者服务端证书已经通过 pin 校验，已有 pin 保留，不做删除。
+    bool https_unpaired = false;
 
-    ServerInfo server;  // 优先 HTTPS，否则明文 HTTP
+    // 明文探测只提供发现信息（HttpStatus/HttpError/Http/HttpsPort），不提供可用于
+    // 业务决策的已认证状态。HTTPS 成功时以 https 为准；失败时上层只能配对或停止，
+    // 绝不能拿 http 的 state/current_game 去 resume/cancel/launch。
     int https_port_used = 0;
 };
 
@@ -146,7 +167,9 @@ public:
     struct Options {
         std::string host = "127.0.0.1";
         uint16_t http_port = 47989;
-        uint16_t https_port = 0;  // 0 = 从 /serverinfo 的 HttpsPort 发现
+        // 0 = 从 /serverinfo 的 HttpsPort 发现。非 0 只作为明文应答缺失/不可用时的
+        // 回退：get_server_info() 优先使用服务端公布的端口，避免「端口-5」的猜测。
+        uint16_t https_port = 0;
         // 由调用方传入（应用沙箱目录的绝对路径），没有默认值：证书/私钥/uniqueid
         // 与 pin 全部落在该目录下。
         std::string state_dir;
@@ -154,6 +177,8 @@ public:
         int io_timeout_ms = 10000;
         // getservercert 阶段要等网页端提交 PIN；服务端此时挂起响应，所以单独给更长的时限。
         int pin_wait_ms = 300000;
+        // 可选 W 级日志出口（backend 注入 logWarn）：pin 迁移/提交与并发写者冲突时使用。
+        std::function<void(const std::string&)> log_warn;
     };
 
     explicit NvHttpClient(Options options);
@@ -173,13 +198,15 @@ public:
     // discovered_https_port，供后续 /applist、/launch、/cancel 复用。
     ServerInfo get_server_info_https();
 
+    // 当前实际用于 HTTPS 的端口（0 = 尚未确定）。只应缓存成功请求过的端口。
+    uint16_t current_https_port() const;
+
     std::vector<AppInfo> get_app_list();
 
     SessionLaunch launch(const LaunchOptions& options);
     SessionLaunch resume(const LaunchOptions& options);
 
     void cancel();
-    void unpair();
 
     // 通用请求（HTTPS，自动附加 uniqueid/uuid 公共参数）。配对阶段可复用；
     // 协议端点本身全部使用 GET。
@@ -193,6 +220,8 @@ public:
     // -> clientpairingsecret（前四步明文 HTTP，nvhttp.cpp:553-628）-> pairchallenge
     //（最后一步 HTTPS + 客户端证书，nvhttp.cpp:605-608）。
     // 成功后把服务端证书与 SHA-256 指纹固定到 state_dir；失败抛 PairError。
+    // TLS 客户端证书取自构造时加载的按主机身份（没有专用文件时用全局身份），
+    // clientcert 参数与签名私钥同源：配对与该会话之后的普通请求使用同一份身份。
     PairResult pair(const std::string& pin, const std::string& device_name,
                     const PairProgress& progress = {});
 
@@ -201,8 +230,6 @@ private:
 
     void ensure_https_port();
     uint16_t https_port() const;
-    // 只走明文 HTTP /serverinfo 取 HttpsPort（配对前不能依赖已授权证书）。
-    uint16_t ensure_https_port_plaintext();
     SessionLaunch start_app(const char* verb, const LaunchOptions& options);
 
     std::unique_ptr<Impl> impl_;

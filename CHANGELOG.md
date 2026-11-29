@@ -4,11 +4,11 @@
 
 ## 未发布
 
-新增第三种协议 Sunshine（Moonlight 客户端，服务端为 Sunshine），并补上获取上游的脚本与 host 侧实验目录。2026-11-28 补上零拷贝呈现、跟随窗口分辨率、光标开关、手柄与延迟度量；同日修复零拷贝会话重开/表面重建后的黑屏与分辨率续播的 `/resume` 连锁，并新增非 2in1 设备的退后台暂停 / 回前台续播。
+新增第三种协议 Sunshine（Moonlight 客户端，服务端为 Sunshine），并补上获取上游的脚本与 host 侧实验目录。2026-11-28 补上零拷贝呈现、跟随窗口分辨率、光标开关、手柄与延迟度量；同日修复零拷贝会话重开/表面重建后的黑屏与分辨率续播的 `/resume` 连锁，并新增非 2in1 设备的退后台暂停 / 回前台续播。2026-11-29 补上配对信任第一批：pin 记录改为按主机建键、TLS 闸门 fail-closed，配对码改由客户端生成，并把配对恢复改为全自动（删本地旧记录 + 按主机换新客户端证书），主机重复配对记录（Sunshine 2026.906+，上游 #5696）不再锁死本设备。
 
 ### 新增
 
-- Sunshine/Moonlight 协议：首次连接用 4 位 PIN 配对，配对后固定服务端证书指纹，变化即拒绝；连接表单提供流畅 / 均衡 / 高清 / 超清四档画质与自定义（宽、高、帧率、码率、H.264/HEVC）；视频经系统 AVCodec 硬解 H.264/HEVC（8-bit）后与 VNC/RDP 共用 EGL/GLES 渲染路径；音频为 Opus（libopus → OH_AudioRenderer）；键鼠按绝对鼠标与物理按键转发；强杀应用后重连可自动接管服务端残留会话。
+- Sunshine/Moonlight 协议：首次连接用客户端生成的 4 位配对码配对，配对后固定服务端证书指纹，主机换证书或移除本设备时自动重新配对；连接表单提供流畅 / 均衡 / 高清 / 超清四档画质与自定义（宽、高、帧率、码率、H.264/HEVC）；视频经系统 AVCodec 硬解 H.264/HEVC（8-bit）后与 VNC/RDP 共用 EGL/GLES 渲染路径；音频为 Opus（libopus → OH_AudioRenderer）；键鼠按绝对鼠标与物理按键转发；强杀应用后重连可自动接管服务端残留会话。
 - 新增 `experiments/sunshine-core/`：host 侧配对、取会话参数与拉流的复现实验。
 - Sunshine 视频零拷贝（2026-11-28）：AVCodec 以 Surface 模式把帧直接渲染进 `OH_NativeImage` 的外部纹理，渲染线程按 OES 纹理采样上屏，不再做 CPU 转换、镜像拷贝与逐帧上传；渲染表面未就绪、窗口隐藏或解码器 `SetSurface` 失败时回退原 Buffer 模式。实测 3000×2000 全屏下 CPU 转换 25.6 ms→0、送解码到出帧 P95 82–94 ms→4–5 ms。
 - Sunshine 跟随窗口分辨率（2026-11-28，默认开、可关）：内置 74 条主机模式表，按「黑边面积最小 + 缩放接近 1:1」为目标窗口选档，拖动 / 最大化 / 全屏后防抖 700 ms 触发；原生停流后以新分辨率续播（`/resume`，失败才回退 `cancel` 重启），从 resize 请求到新流首帧 11.7–12.5 秒（此前约 20 秒）；码率按像素比 0.8 次方缩放、HEVC 再乘 0.7，钳 15–80 Mbps；调整期间状态 JSON 带 `resize`、界面显示「正在按窗口调整分辨率…」。主机需开启 `dd_configuration_option`。
@@ -18,18 +18,24 @@
 - Sunshine 延迟度量（2026-11-28）：`perf` 追加 5 秒窗口的 `rttMsAvg` / `rttMsMin`、输入入队延迟与抓屏到上屏延迟（`captureToSwap` / `receiveToSwap`）；「低延迟呈现」（不等垂直同步）实测无收益，默认关。
 - Sunshine 气泡径向菜单改为两级（2026-11-28）：主环最小化 / 全屏 / 光标▸ / 断开，二级为本地光标 / 远端光标；图标改用系统 Symbol 字形，像素级居中复测 ≤1 px；VNC / RDP 菜单不变。
 - 非 2in1 设备前后台暂停 / 续播（2026-11-28）：应用退到后台时暂停 Sunshine 串流、回前台续播（`pauseSunshineStream` / `resumeSunshineStream`，状态 JSON `streamPaused`）。退后台后系统会施加后台网络约束并冻结进程，约 8 秒后串流套接字被中止（错误码 103）；暂停不发 `/cancel`、会话保持 `connected`，后台期间不发起控制面请求，回前台走与分辨率调整相同的 `/resume` 路径。PC（2in1）行为不变。
+- 配对改为全自动恢复（2026-11-29）：删除全部手动「忘记配对」入口（卡片菜单项、指纹不匹配面板按钮与 `forgetSunshinePairing` API）。本机没有可信记录、已认证 HTTPS 返回 401/403（主机移除本设备）、服务端证书与本地记录不符（主机重装或换证书）三种情况走同一条路径：自动删除该主机的本地旧 pin、按主机生成新的客户端身份证书（不影响其它主机）、显示新配对码进入配对，用户只需在主机网页「PIN」页输入；状态 JSON 新增 `pairing.reason`（`not-paired` / `host-revoked` / `certificate-changed` / `pair-failed`），面板显示对应原因行。指纹不匹配不再是终态（连续 4 次自动恢复仍不符才报 `protocol`）。每次自动换码重试也换证书，因此主机重复记录缺陷（上游 #5696）不再锁死本设备。已配对主机继续用全局身份，升级不触发配对。
 
 ### 变更
 
 - NAPI 变更：新增 `logLine`、`setRemoteCursorHidden(force)`、`sendGamepadState`、`releaseGamepad`；状态 JSON 增加 `pictureBlack`、`resize`、`remoteCursorHidden` 与 `perf` 的延迟字段（`rttMsAvg` / `rttMsMin` / `captureToSwapMsAvg` / `captureToSwapMsP95` / `latencySource` 等），详见 `docs/napi-contract.md`。
 - `detachRenderSurface` 增加 `surfaceId`（十进制字符串）身份核对，迟到的旧窗口通知被忽略（返回 `OK:IGNORED`）；持源的渲染线程在 detach 时无窗待命、attach 时换绑。
 - Sunshine 并发修正：建源命令带身份仲裁、释放带源代次、EGL 上下文丢失即失败。
+- Sunshine pin 记录改为按主机建键的单文件（`<stateDir>/pins/h-…pin`，内含 host / port / sha256 与服务端证书 PEM），旧 `server-<host>-<port>.pem` / `.sha256` 成对且归属可解析时兼容读取，并在校验通过后迁移（旧文件保留）；记录损坏、归属冲突或多个 `host=` 字段不使用、不覆盖，自动恢复清理时归属冲突也不删除，并把清理失败当作 `protocol` 停下（需人工处理）。
+- Sunshine 配对交互改为与上游 Moonlight 一致：客户端自动生成 4 位配对码并显示（状态 JSON `pairing.pin`，保留前导零），用户在主机 Sunshine 网页「PIN」页输入；输错或超时自动换新码并换新客户端证书，最多 3 次，之后等用户手动重连；删除 `submitPin` 接口与 PIN 输入框。
+- NAPI：删除 `submitPin`；状态 JSON 的 `pairing` 增加 `pin`、`clientCertSha256` 与 `reason`，详见 `docs/napi-contract.md`。
 
 ### 修复
 
 - Sunshine 零拷贝会话在手机「主列表 → 打开」（页面重开）与表面重建后永久黑屏（V-B1）：渲染器改为跨窗口存活并换绑表面，解码器输出窗口不变；实测 4 遍重开 0.5–1.6 秒恢复画面。
 - 分辨率跟随的「跳过首次尺寸报告」按目标模式判定，回前台不再误触发重启。
 - 分辨率重启的 `/resume` 改用专用超时与有限重试，消除 `/resume` 超时 → cancel → RTSP 握手连败的连锁；PC 全屏切换约 20 秒 → 12–14 秒。
+- Sunshine TLS 闸门 fail-closed（2026-11-29）：有 pin 必须匹配、无 pin 只允许配对第五阶段（TOFU）；不再把明文 `/serverinfo` 或主机 `PairStatus` 自述当已认证，本地没有 pin 时即使主机自报已配对也进入配对。
+- Sunshine 有副作用的决定只采信通过 pin 校验的 HTTPS `/serverinfo`（`/resume` / `/cancel` / `/launch`），明文只用于发现，配对后重读一次；首连优先用明文公布的 `HttpsPort` 发第一条 TLS；HTTP/XML 状态严格解析（空值 / 非数字 / 重复 `status_code` / 溢出不算成功，矛盾以更拒绝者为准）；认证错误类别保留（缺 pin → `pairing-required`，指纹不符 → 自动删本地记录、换新证书并重新配对，已过 pin 校验的 401/403 → `host-revoked` 重新配对）；端口缓存只来自已认证探测，失效后有一次有界重新发现。
 
 ### 构建
 

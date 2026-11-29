@@ -21,9 +21,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -275,49 +278,53 @@ Bytes sign_sha256(EVP_PKEY* key, const Bytes& data) {
     return signature;
 }
 
-std::string read_text_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return {};
-    }
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
+enum FileState {
+    FileMissing = 0,
+    FileExists = 1,
+    FileError = 2
+};
 
-bool file_exists(const std::string& path) {
+FileState file_state(const std::string& path) {
     struct stat info {};
-    return ::stat(path.c_str(), &info) == 0;
+    if (::stat(path.c_str(), &info) == 0) {
+        return FileExists;
+    }
+    return errno == ENOENT ? FileMissing : FileError;
 }
 
-void write_file_atomic(const std::string& path, const std::string& data, mode_t mode) {
-    const std::string temp = path + ".tmp";
-    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (fd < 0) {
-        fail("无法写入 " + temp + ": " + std::strerror(errno));
+bool read_file_text(const std::string& path, std::string* out) {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) {
+        return false;
     }
-    size_t written = 0;
-    while (written < data.size()) {
-        ssize_t count = ::write(fd, data.data() + written, data.size() - written);
-        if (count < 0) {
-            int saved = errno;
-            ::close(fd);
-            ::unlink(temp.c_str());
-            fail("写入 " + temp + " 失败: " + std::strerror(saved));
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        return false;
+    }
+    out->swap(data);
+    return true;
+}
+
+// 记录文本规范化：剥掉文件开头的 UTF-8 BOM；行边界只认 LF 与 CRLF。
+// 出现裸 CR（不在 CRLF 里）→ false，表示元数据行边界无法可靠确定，
+// 调用方必须按“归属不可确认”处理（不使用、不覆盖、不删除）。
+bool normalize_pin_record_text(std::string* text) {
+    if (text->size() >= 3 && static_cast<unsigned char>((*text)[0]) == 0xEF &&
+        static_cast<unsigned char>((*text)[1]) == 0xBB &&
+        static_cast<unsigned char>((*text)[2]) == 0xBF) {
+        text->erase(0, 3);
+    }
+    const size_t length = text->size();
+    for (size_t i = 0; i < length; ++i) {
+        if ((*text)[i] != '\r') {
+            continue;
         }
-        written += static_cast<size_t>(count);
+        if (i + 1 >= length || (*text)[i + 1] != '\n') {
+            return false;
+        }
+        ++i;  // 跳过 CRLF 的 LF
     }
-    // O_CREAT 的 mode 受 umask 影响，显式 chmod 保证 0644。
-    if (::fchmod(fd, mode) != 0) {
-        int saved = errno;
-        ::close(fd);
-        ::unlink(temp.c_str());
-        fail("设置 " + temp + " 权限失败: " + std::strerror(saved));
-    }
-    ::close(fd);
-    if (::rename(temp.c_str(), path.c_str()) != 0) {
-        int saved = errno;
-        ::unlink(temp.c_str());
-        fail("重命名 " + temp + " 失败: " + std::strerror(saved));
-    }
+    return true;
 }
 
 std::string sanitize_path_component(const std::string& value) {
@@ -334,10 +341,7 @@ std::string sanitize_path_component(const std::string& value) {
     return out.empty() ? "_" : out;
 }
 
-std::string pin_base_path(const std::string& state_dir, const std::string& host,
-                          uint16_t https_port) {
-    std::string name =
-        "server-" + sanitize_path_component(host) + "-" + std::to_string(https_port);
+std::string join_state_dir(const std::string& state_dir, const std::string& name) {
     // 本目标编译选项是 gnu++11，没有 <filesystem>，按目录 + 文件名拼接。
     if (state_dir.empty()) {
         return name;
@@ -346,6 +350,507 @@ std::string pin_base_path(const std::string& state_dir, const std::string& host,
         return state_dir + name;
     }
     return state_dir + "/" + name;
+}
+
+bool valid_https_port(long value) {
+    return value > 0 && value <= 65535;
+}
+
+bool all_digits(const std::string& text) {
+    return !text.empty() &&
+           std::all_of(text.begin(), text.end(),
+                       [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+bool ends_with(const std::string& text, const char* suffix) {
+    const size_t length = std::strlen(suffix);
+    return text.size() >= length && text.compare(text.size() - length, length, suffix) == 0;
+}
+
+std::string directory_prefix(const std::string& state_dir) {
+    if (state_dir.empty()) {
+        return {};
+    }
+    return state_dir.back() == '/' ? state_dir : state_dir + "/";
+}
+
+// 新记录独立命名空间：<state_dir>/pins/。文件名用「长度前缀 + 百分号编码」对 host
+// 做无歧义编码（不会把 '/' 折叠成 '_'）；编码后过长时退回 SHA-256 形式。两种形式
+// 都只作文件名，文件内的 host= 才是权威绑定，读取/遗忘都会逐字节核对。
+std::string pins_directory(const std::string& state_dir) {
+    return join_state_dir(state_dir, "pins");
+}
+
+std::string pin_primary_record_path(const std::string& state_dir, const std::string& host) {
+    return join_state_dir(pins_directory(state_dir), "h-" + std::to_string(host.size()) + "-" +
+                                                         percent_encode(host) + ".pin");
+}
+
+// host 的文件名编码（pin 记录与主机专属身份文件共用）：
+// h-<字节长度>-<百分号编码>；编码后超过 max_encoded 时退回
+// x-<字节长度>-<sha256(host)>（不会出现路径分隔符折叠）。
+std::string host_filename_tag(const std::string& host, size_t max_encoded) {
+    const std::string encoded = percent_encode(host);
+    if (encoded.size() <= max_encoded) {
+        return "h-" + std::to_string(host.size()) + "-" + encoded;
+    }
+    return "x-" + std::to_string(host.size()) + "-" +
+           to_hex_lower(digest_sha256(bytes_of(host)));
+}
+
+std::string pin_record_path(const std::string& state_dir, const std::string& host) {
+    // h-<长度>-<百分号编码>.pin；长度 ≤ 244 字节（NAME_MAX 255）。
+    return join_state_dir(pins_directory(state_dir), host_filename_tag(host, 244) + ".pin");
+}
+
+// 专用身份文件名比 pin 多 "identity-" 前缀与 ".crt"/".key" 后缀，编码阈值相应收紧。
+std::string host_identity_path(const std::string& state_dir, const std::string& host,
+                               const char* suffix) {
+    return join_state_dir(state_dir, "identity-" + host_filename_tag(host, 232) + suffix);
+}
+
+
+// 旧命名 server-<host>-<port>.pem/.sha256 的归属只有在这个 host 的字节全部落在
+// 旧 sanitize 的“不变集合”（字母数字 . -）时才可解析：任何会被折叠成 '_' 的字符
+// （IPv6 冒号、下划线等）都可能与另一个 host 撞名，此时一律不读、不迁、不删。
+bool legacy_host_resolvable(const std::string& host) {
+    if (host.empty() || host.find('_') != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : host) {
+        if (!(std::isalnum(c) || c == '.' || c == '-')) {
+            return false;
+        }
+    }
+    return sanitize_path_component(host) == host;
+}
+
+struct LegacyPinGroup {
+    std::string base;
+    std::string cert_path;    // 空 = 缺 .pem（残件）
+    std::string sha256_path;  // 空 = 缺 .sha256（残件）
+    uint16_t port = 0;
+    bool complete() const { return !cert_path.empty() && !sha256_path.empty(); }
+};
+
+// 旧命名解析规则（写死）：
+//   server-<host>-<port>.pem + 同名 .sha256 才是旧记录；
+//   <port> 取文件名 stem 末尾的连续数字组（1..5 位、1..65535），其前的 '-' 之前
+//   全部是 host。只把成对存在的两个文件当作旧记录；缺一半的是残件（不使用；
+//   删除时可清理但计为“部分清理”）。
+//   中间版本曾写过的 host-only 命名 server-<host>.pem 从未发布，不识别：按上面的
+//   规则，server-a-47984.* 归 host "a" 端口 47984；server-a.* 因末尾不是数字组
+//   而被忽略。
+// 返回 false 只表示目录枚举本身失败（I/O 错误），不表示“没有旧记录”。
+bool list_legacy_pin_groups(const std::string& state_dir, const std::string& host,
+                            std::vector<LegacyPinGroup>* groups) {
+    groups->clear();
+    if (!legacy_host_resolvable(host)) {
+        return true;
+    }
+    const std::string open_dir = state_dir.empty() ? std::string(".") : state_dir;
+    DIR* directory = ::opendir(open_dir.c_str());
+    if (directory == nullptr) {
+        return errno == ENOENT;
+    }
+    const std::string dir_prefix = directory_prefix(state_dir);
+    const std::string prefix = "server-";
+    std::map<std::string, LegacyPinGroup> found;
+    bool read_failed = false;
+    for (;;) {
+        errno = 0;
+        struct dirent* entry = ::readdir(directory);
+        if (entry == nullptr) {
+            // 只有 errno 非零才是真正的读目录错误；EOF 是正常结束，继续做后处理。
+            read_failed = errno != 0;
+            break;
+        }
+        const std::string name = entry->d_name;
+        std::string stem = name;
+        if (ends_with(name, ".pem")) {
+            stem = name.substr(0, name.size() - 4);
+        } else if (ends_with(name, ".sha256")) {
+            stem = name.substr(0, name.size() - 7);
+        } else {
+            continue;  // 包括 .tmp-* 残件：不参与旧记录识别，也不会被删除逻辑误删
+        }
+        if (stem.size() <= prefix.size() || stem.compare(0, prefix.size(), prefix) != 0) {
+            continue;
+        }
+        const size_t dash = stem.rfind('-');
+        // host 至少 1 字节，端口至少 1 位。
+        if (dash == std::string::npos || dash <= prefix.size()) {
+            continue;
+        }
+        const std::string port_text = stem.substr(dash + 1);
+        if (port_text.size() < 1 || port_text.size() > 5 || !all_digits(port_text)) {
+            continue;  // 末尾不是数字组：不是旧命名（例如未发布的 server-<host>.pem）
+        }
+        const long port = std::strtol(port_text.c_str(), nullptr, 10);
+        if (!valid_https_port(port)) {
+            continue;
+        }
+        const std::string file_host = stem.substr(prefix.size(), dash - prefix.size());
+        if (file_host != host) {
+            continue;
+        }
+        LegacyPinGroup& group = found[stem];
+        group.base = stem;
+        group.port = static_cast<uint16_t>(port);
+        if (ends_with(name, ".pem")) {
+            group.cert_path = dir_prefix + name;
+        } else {
+            group.sha256_path = dir_prefix + name;
+        }
+    }
+    ::closedir(directory);
+    if (read_failed) {
+        return false;
+    }
+    for (const auto& entry : found) {
+        groups->push_back(entry.second);
+    }
+    return true;
+}
+
+// ---- 原子写入 ----
+// 新 pin 是单个记录文件：写临时文件并 fsync，随后一次 rename 发布，再 fsync
+// pins 目录与状态目录。读者要么看到旧记录，要么看到完整的新记录。
+struct TempFile {
+    std::string path;
+    int fd = -1;
+};
+
+void remove_temp_file(TempFile& file) {
+    if (file.fd >= 0) {
+        ::close(file.fd);
+        file.fd = -1;
+    }
+    if (!file.path.empty()) {
+        ::unlink(file.path.c_str());
+        file.path.clear();
+    }
+}
+
+// 目标文件所在目录（目标总是「目录/文件名」或裸文件名；裸名按当前目录处理）。
+std::string directory_of(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) {
+        return ".";
+    }
+    if (slash == 0) {
+        return "/";
+    }
+    return path.substr(0, slash);
+}
+
+TempFile create_temp_file(const std::string& target, mode_t mode = 0644) {
+    TempFile file;
+    // 固定短临时名（与目标同目录，保证 rename 仍在同一文件系统内原子发布）：
+    // 目标文件名本身可接近 NAME_MAX（pin 记录 ≤254 字节、主机身份 ≤251 字节），
+    // 再追加 ".tmp.XXXXXX" 会超过 NAME_MAX，使提交/轮换必然失败。
+    const std::string pattern = directory_of(target) + "/.tmp-XXXXXX";
+    std::vector<char> buffer(pattern.begin(), pattern.end());
+    buffer.push_back('\0');
+    const int fd = ::mkstemp(buffer.data());
+    if (fd < 0) {
+        fail("无法创建 " + target + " 的临时文件: " + std::strerror(errno));
+    }
+    file.fd = fd;
+    file.path.assign(buffer.data());
+    if (::fchmod(fd, mode) != 0) {
+        const int saved = errno;
+        remove_temp_file(file);
+        fail("设置 " + target + " 的临时文件权限失败: " + std::strerror(saved));
+    }
+    return file;
+}
+
+void write_temp_file(TempFile& file, const std::string& data) {
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t count = ::write(file.fd, data.data() + written, data.size() - written);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int saved = errno;
+            remove_temp_file(file);
+            fail("写入 " + file.path + " 失败: " + std::strerror(saved));
+        }
+        written += static_cast<size_t>(count);
+    }
+    if (::fsync(file.fd) != 0) {
+        const int saved = errno;
+        remove_temp_file(file);
+        fail("同步 " + file.path + " 失败: " + std::strerror(saved));
+    }
+    ::close(file.fd);
+    file.fd = -1;
+}
+
+void ensure_directory(const std::string& path) {
+    if (::mkdir(path.c_str(), 0755) == 0) {
+        return;
+    }
+    if (errno == EEXIST) {
+        struct stat info {};
+        if (::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) {
+            return;
+        }
+        fail(path + " 已存在但不是目录");
+    }
+    fail("创建目录 " + path + " 失败: " + std::strerror(errno));
+}
+
+void fsync_directory(const std::string& path) {
+    const std::string target = path.empty() ? std::string(".") : path;
+    const int fd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        fail("无法打开目录 " + target + ": " + std::strerror(errno));
+    }
+    if (::fsync(fd) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        fail("同步目录 " + target + " 失败: " + std::strerror(saved));
+    }
+    ::close(fd);
+}
+
+// 单文件记录：前三行是元数据，随后是服务端证书 PEM。host= 是权威归属绑定。
+std::string serialize_pin_record(const std::string& host, uint16_t port,
+                                 const std::string& sha256, const std::string& cert_pem) {
+    if (host.find('\n') != std::string::npos || host.find('\r') != std::string::npos) {
+        fail("拒绝写入含换行的 host");
+    }
+    std::string text = "host=" + host + "\n";
+    text += "port=" + std::to_string(port) + "\n";
+    text += "sha256=" + sha256 + "\n";
+    text += cert_pem;
+    if (text.empty() || text.back() != '\n') {
+        text += "\n";
+    }
+    return text;
+}
+
+// 只把“整行以 -----BEGIN CERTIFICATE----- 开头”的行视为 PEM 起点（行首锚定；
+// 行尾允许 CR/LF）。元数据值中间出现该子串不算，避免把后面的真正 host= 行
+// 当成 PEM 内容而漏扫。没有 PEM 时返回 text.size()。
+const char kPinPemBegin[] = "-----BEGIN CERTIFICATE-----";
+
+size_t find_pin_pem_offset(const std::string& text) {
+    const size_t marker_length = std::strlen(kPinPemBegin);
+    size_t line_begin = 0;
+    for (;;) {
+        size_t line_end = text.find('\n', line_begin);
+        if (line_end == std::string::npos) {
+            line_end = text.size();
+        }
+        size_t content_end = line_end;
+        if (content_end > line_begin && text[content_end - 1] == '\r') {
+            --content_end;
+        }
+        if (content_end - line_begin >= marker_length &&
+            text.compare(line_begin, marker_length, kPinPemBegin) == 0) {
+            return line_begin;
+        }
+        if (line_end == text.size()) {
+            break;
+        }
+        line_begin = line_end + 1;
+    }
+    return text.size();
+}
+
+// 只扫描元数据里的 host=（行首锚定的 PEM 起点之前；没有 PEM 时看整个文本），
+// 不要求 port/sha/PEM 合法。返回出现次数：0 / 1 / 多次。
+// 出现多于一个 host= 行（无论值是否相同）一律视为归属冲突：不使用、不覆盖、
+// 不删除。单条但值为空则视为“读不出 host=”。
+enum PinHostScanResult {
+    PinHostScanMissing = 0,
+    PinHostScanSingle = 1,
+    PinHostScanMultiple = 2
+};
+
+PinHostScanResult scan_pin_record_host(const std::string& text, std::string* host) {
+    host->clear();
+    const size_t pem_begin = find_pin_pem_offset(text);
+    const std::string meta = text.substr(0, pem_begin);
+    int count = 0;
+    size_t begin = 0;
+    while (begin < meta.size()) {
+        size_t end = meta.find('\n', begin);
+        if (end == std::string::npos) {
+            end = meta.size();
+        }
+        std::string line = meta.substr(begin, end - begin);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.compare(0, 5, "host=") == 0) {
+            ++count;
+            if (count == 1) {
+                *host = line.substr(5);
+            }
+        }
+        begin = end + 1;
+    }
+    if (count == 0) {
+        return PinHostScanMissing;
+    }
+    return count == 1 ? PinHostScanSingle : PinHostScanMultiple;
+}
+
+bool parse_pin_record(const std::string& text, std::string* host, uint16_t* port,
+                      std::string* sha256, std::string* cert_pem) {
+    const size_t pem_begin = find_pin_pem_offset(text);
+    if (pem_begin == text.size()) {
+        return false;
+    }
+    *cert_pem = text.substr(pem_begin);
+    if (cert_pem->empty()) {
+        return false;
+    }
+    // host= 的取法与 load/删除完全一致：必须恰好一条且非空；多条（无论是否
+    // 相同）或空值都按损坏处理，由调用方在扫描阶段识别为归属冲突/损坏。
+    std::string scanned_host;
+    if (scan_pin_record_host(text, &scanned_host) != PinHostScanSingle ||
+        scanned_host.empty()) {
+        return false;
+    }
+    *host = scanned_host;
+    const std::string meta = text.substr(0, pem_begin);
+    bool have_port = false;
+    bool have_sha = false;
+    size_t begin = 0;
+    while (begin < meta.size()) {
+        size_t end = meta.find('\n', begin);
+        if (end == std::string::npos) {
+            end = meta.size();
+        }
+        std::string line = meta.substr(begin, end - begin);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.compare(0, 5, "port=") == 0) {
+            const long value = std::strtol(line.c_str() + 5, nullptr, 10);
+            if (valid_https_port(value)) {
+                *port = static_cast<uint16_t>(value);
+                have_port = true;
+            }
+        } else if (line.compare(0, 7, "sha256=") == 0) {
+            *sha256 = line.substr(7);
+            have_sha = normalize_fingerprint(*sha256).size() == 64;
+        }
+        begin = end + 1;
+    }
+    return have_port && have_sha;
+}
+
+// 单文件发布：写临时文件并 fsync -> 一次 rename -> fsync pins 目录与状态目录。
+void write_pin_record_atomic(const std::string& state_dir, const std::string& host,
+                             uint16_t port, const std::string& sha256,
+                             const std::string& cert_pem) {
+    const std::string directory = pins_directory(state_dir);
+    ensure_directory(directory);
+    const std::string target = pin_record_path(state_dir, host);
+    TempFile temp = create_temp_file(target);
+    try {
+        write_temp_file(temp, serialize_pin_record(host, port, sha256, cert_pem));
+    } catch (...) {
+        remove_temp_file(temp);
+        throw;
+    }
+    if (::rename(temp.path.c_str(), target.c_str()) != 0) {
+        const int saved = errno;
+        remove_temp_file(temp);
+        fail("重命名 pin 记录 " + target + " 失败: " + std::strerror(saved));
+    }
+    temp.path.clear();
+    fsync_directory(directory);
+    fsync_directory(state_dir);
+}
+
+// ---- 主机专属身份的生成 ----
+// 与 identity.cxx 的 generate_credentials 同一组参数（RSA 2048、X.509 v3、serial=0、
+// CN=NVIDIA GameStream Client、20 年、自签 SHA-256），保证轮换出的证书与全局身份
+// 在主机侧看起来是同一形态的客户端证书。生成失败抛 std::runtime_error。
+std::string pem_text_from_x509(X509* cert) {
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr) {
+        fail(openssl_error_text("BIO_new 失败"));
+    }
+    if (PEM_write_bio_X509(bio, cert) != 1) {
+        BIO_free(bio);
+        fail(openssl_error_text("证书 PEM 序列化失败"));
+    }
+    char* data = nullptr;
+    const long length = BIO_get_mem_data(bio, &data);
+    std::string pem(data, static_cast<size_t>(length));
+    BIO_free(bio);
+    return pem;
+}
+
+std::string pem_text_from_private_key(EVP_PKEY* key) {
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr) {
+        fail(openssl_error_text("BIO_new 失败"));
+    }
+    if (PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
+        BIO_free(bio);
+        fail(openssl_error_text("私钥 PEM 序列化失败"));
+    }
+    char* data = nullptr;
+    const long length = BIO_get_mem_data(bio, &data);
+    std::string pem(data, static_cast<size_t>(length));
+    BIO_free(bio);
+    return pem;
+}
+
+void generate_identity_credentials(std::string* cert_pem, std::string* key_pem) {
+    const char* kCommonName = "NVIDIA GameStream Client";
+    const long kValiditySeconds = 60L * 60L * 24L * 365L * 20L;  // 20 年
+
+    ERR_clear_error();
+    X509* cert = X509_new();
+    EVP_PKEY* key = EVP_RSA_gen(2048);
+    if (cert == nullptr || key == nullptr) {
+        X509_free(cert);
+        EVP_PKEY_free(key);
+        fail(openssl_error_text("生成 RSA 2048 密钥失败"));
+    }
+
+    bool ok = true;
+    ok = ok && X509_set_version(cert, 2) == 1;
+    ok = ok && ASN1_INTEGER_set(X509_get_serialNumber(cert), 0) == 1;
+    ok = ok && X509_gmtime_adj(X509_getm_notBefore(cert), 0) != nullptr;
+    ok = ok && X509_gmtime_adj(X509_getm_notAfter(cert), kValiditySeconds) != nullptr;
+    ok = ok && X509_set_pubkey(cert, key) == 1;
+
+    X509_NAME* name = X509_NAME_new();
+    if (name == nullptr) {
+        ok = false;
+    } else {
+        ok = ok && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                              reinterpret_cast<const unsigned char*>(kCommonName),
+                                              -1, -1, 0) == 1;
+        ok = ok && X509_set_subject_name(cert, name) == 1;
+        ok = ok && X509_set_issuer_name(cert, name) == 1;
+        X509_NAME_free(name);
+    }
+    ok = ok && X509_sign(cert, key, EVP_sha256()) > 0;
+
+    if (!ok) {
+        X509_free(cert);
+        EVP_PKEY_free(key);
+        fail(openssl_error_text("构造客户端证书失败"));
+    }
+
+    *cert_pem = pem_text_from_x509(cert);
+    *key_pem = pem_text_from_private_key(key);
+
+    X509_free(cert);
+    EVP_PKEY_free(key);
 }
 
 // 解析 /pair 响应：status_code 必须为 200 且 paired 必须为 1（moonlight-qt
@@ -425,6 +930,19 @@ PairResponse run_stage(const std::string& stage, bool tls, const std::string& qu
             progress(record);
         }
         return response;
+    } catch (const PinAuthError&) {
+        // 认证类别必须原样上抛（外层据此进入配对/指纹恢复界面），这里只补阶段记录。
+        PairStageRecord record;
+        record.name = stage;
+        record.tls = tls;
+        record.elapsed_ms = elapsed_ms();
+        record.ok = false;
+        record.detail = "认证失败（缺 pin 或指纹不符）";
+        stages.push_back(record);
+        if (progress) {
+            progress(record);
+        }
+        throw;
     } catch (const std::exception& error) {
         PairStageRecord record;
         record.name = stage;
@@ -502,42 +1020,214 @@ std::vector<uint8_t> aes128_ecb(const std::vector<uint8_t>& key,
 // 服务端证书指纹固定
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// 所有 pin 记录（读取/删除/提交/迁移）共用的一把进程级锁：同一 host 的两个会话
+// 并发配对时，提交会在锁内复核「当前记录仍与开始时读到的那份一致」。
+std::mutex g_pin_mutex;
+
+// 主机专属身份文件的生成与读取共用的一把锁：一对证书/私钥是两次 rename 发布的，
+// 读者与写者串行才不会看到瞬时错配（并发恢复/并发构造 client 时）。
+std::mutex g_host_identity_mutex;
+
+struct PinCommitStart {
+    bool has_pin = false;
+    std::string sha256;  // 规范化后的指纹（has_pin 时有效）
+};
+
+PinCommitStart begin_pin_commit(const std::string& state_dir, const std::string& host) {
+    PinCommitStart start;
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
+    // load_server_pin 在记录损坏/归属冲突/不可读时会抛异常；交给配对外层区分处理。
+    const ServerPin pin = load_server_pin(state_dir, host, 0);
+    start.has_pin = pin.exists();
+    start.sha256 = pin.exists() ? normalize_fingerprint(pin.sha256) : std::string();
+    return start;
+}
+
+bool commit_server_pin(const std::string& state_dir, const std::string& host,
+                       const PinCommitStart& start, uint16_t port,
+                       const std::string& cert_pem, const std::string& sha256,
+                       std::string* conflict) {
+    if (conflict != nullptr) {
+        conflict->clear();
+    }
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
+    // 复核“当前无 pin（或仍是开始时看到的那份）”。同一指纹经迁移换成新记录也算
+    // “同一份”，不会因为并发迁移而误判；另一个会话刚写入了不同的 pin 则放弃。
+    ServerPin current;
+    try {
+        current = load_server_pin(state_dir, host, port);
+    } catch (const std::exception& error) {
+        // 记录损坏/归属冲突：不得覆盖，作为确定性记录错误报告。
+        if (conflict != nullptr) {
+            *conflict = error.what();
+        }
+        return false;
+    }
+    if (current.exists() != start.has_pin) {
+        return false;
+    }
+    if (current.exists() && normalize_fingerprint(current.sha256) != start.sha256) {
+        return false;
+    }
+    write_pin_record_atomic(state_dir, host, port, sha256, cert_pem);
+    return true;
+}
+
+// 读一组旧命名记录并校验其证书指纹；不完整、不可读或不一致时返回 false
+// （调用方据此按“归属有歧义/不可用”处理：不迁移、不使用，要求重新配对）。
+bool read_legacy_group(const LegacyPinGroup& group, std::string* cert_pem,
+                       std::string* fingerprint) {
+    if (group.cert_path.empty() || group.sha256_path.empty()) {
+        return false;
+    }
+    std::string pem;
+    std::string stored;
+    if (!read_file_text(group.cert_path, &pem) || pem.empty()) {
+        return false;
+    }
+    if (!read_file_text(group.sha256_path, &stored)) {
+        return false;
+    }
+    const size_t line_end = stored.find('\n');
+    const std::string line =
+        trim(stored.substr(0, line_end == std::string::npos ? stored.size() : line_end));
+    if (normalize_fingerprint(line).size() != 64) {
+        return false;
+    }
+    try {
+        X509Ptr cert = parse_cert_pem(pem);
+        const std::string actual = cert_fingerprint(cert.get());
+        if (normalize_fingerprint(actual) != normalize_fingerprint(line)) {
+            return false;
+        }
+        *cert_pem = pem;
+        *fingerprint = actual;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace
+
 ServerPin load_server_pin(const std::string& state_dir, const std::string& host,
                           uint16_t https_port) {
     ServerPin pin;
     pin.host = host;
     pin.https_port = https_port;
-    const std::string base = pin_base_path(state_dir, host, https_port);
-    pin.cert_path = base + ".pem";
-    pin.sha256_path = base + ".sha256";
+    // 新记录：独立目录 + 单文件；文件内 host= 必须与请求的 host 完全一致。
+    const std::string record = pin_record_path(state_dir, host);
+    pin.cert_path = record;
+    pin.sha256_path = record;
+    const FileState record_state = file_state(record);
+    if (record_state == FileError) {
+        fail("无法检查 pin 记录 " + record + "（I/O 错误）");
+    }
+    if (record_state == FileExists) {
+        std::string text;
+        if (!read_file_text(record, &text) || text.empty()) {
+            fail("无法读取 pin 记录 " + record);
+        }
+        // BOM / 裸 CR 会让行边界不可靠：按归属不可确认处理（不使用、不覆盖、
+        // 不删除），错误交给外层进入人工处理界面。
+        if (!normalize_pin_record_text(&text)) {
+            fail("记录行格式异常（需人工处理）");
+        }
+        // 先独立识别 host=：出现多个 host= 行（无论是否相同）或读出的 host 与
+        // 文件名编码的主机不同，都必须按归属冲突处理（不读、不覆盖、不删除）。
+        std::string readable_host;
+        const PinHostScanResult host_scan = scan_pin_record_host(text, &readable_host);
+        if (host_scan == PinHostScanMultiple) {
+            throw PinOwnershipConflict("pin 记录归属冲突（需人工处理）：记录含多个 host 字段");
+        }
+        if (host_scan == PinHostScanSingle && !readable_host.empty() && readable_host != host) {
+            throw PinOwnershipConflict("pin 记录归属冲突（需人工处理）：文件 " + record +
+                                       " 内的 host=\"" + readable_host +
+                                       "\" 与请求的 host=\"" + host + "\" 不一致");
+        }
+        std::string record_host;
+        std::string record_sha;
+        std::string record_cert_pem;
+        uint16_t record_port = 0;
+        if (!parse_pin_record(text, &record_host, &record_port, &record_sha, &record_cert_pem)) {
+            fail("pin 记录损坏（" + record + "）；重新连接会自动删除它并重新配对");
+        }
+        if (record_host != host) {
+            // 扫描阶段已覆盖；保留一道防线。
+            throw PinOwnershipConflict("pin 记录归属冲突（需人工处理）：文件 " + record +
+                                       " 内的 host=\"" + record_host +
+                                       "\" 与请求的 host=\"" + host + "\" 不一致");
+        }
+        X509Ptr cert = parse_cert_pem(record_cert_pem);
+        const std::string actual = cert_fingerprint(cert.get());
+        if (normalize_fingerprint(actual) != normalize_fingerprint(record_sha)) {
+            fail("pin 记录损坏：证书指纹与 sha256= 不一致（" + record + "）");
+        }
+        pin.cert_pem = record_cert_pem;
+        pin.sha256 = actual;
+        pin.https_port = record_port;
+        pin.legacy = false;
+        return pin;
+    }
 
-    const bool cert_exists = file_exists(pin.cert_path);
-    const bool fingerprint_exists = file_exists(pin.sha256_path);
-    if (!cert_exists && !fingerprint_exists) {
-        return pin;  // 没有 pin
+    // 旧记录：只有归属可解析且 .pem/.sha256 成对的才算候选；多份不同指纹/不可读
+    // 一律不用、不迁。缺一半的残件不使用（留给删除逻辑清理）。
+    std::vector<LegacyPinGroup> groups;
+    if (!list_legacy_pin_groups(state_dir, host, &groups)) {
+        fail("无法枚举旧 pin 记录（I/O 错误）");
     }
-    if (cert_exists != fingerprint_exists) {
-        fail("pin 文件不完整（" + pin.cert_path + " 与 " + pin.sha256_path +
-             " 必须同时存在）；删除残缺文件后可重新配对");
+    std::string unique_fingerprint;
+    std::string chosen_cert_pem;
+    const LegacyPinGroup* chosen = nullptr;
+    for (const LegacyPinGroup& group : groups) {
+        if (!group.complete()) {
+            continue;  // 残件不是旧记录：不使用
+        }
+        std::string group_cert_pem;
+        std::string group_fingerprint;
+        if (!read_legacy_group(group, &group_cert_pem, &group_fingerprint)) {
+            return pin;  // 成对但损坏/不可读：按“需要重新配对”处理
+        }
+        if (unique_fingerprint.empty()) {
+            unique_fingerprint = group_fingerprint;
+        } else if (normalize_fingerprint(unique_fingerprint) !=
+                   normalize_fingerprint(group_fingerprint)) {
+            return pin;  // 多个不同指纹：归属有歧义，不迁移、不使用
+        }
+        if (chosen == nullptr || group.port == https_port) {
+            chosen = &group;
+            chosen_cert_pem = group_cert_pem;
+        }
     }
-
-    pin.cert_pem = read_text_file(pin.cert_path);
-    if (pin.cert_pem.empty()) {
-        fail("无法读取 pin 证书文件 " + pin.cert_path);
+    if (chosen == nullptr) {
+        return pin;
     }
-    const std::string stored = read_text_file(pin.sha256_path);
-    const std::string stored_normalized = normalize_fingerprint(stored);
-    if (stored_normalized.size() != 64) {
-        fail("pin 指纹文件内容不是 SHA-256（" + pin.sha256_path + "）");
-    }
-
-    X509Ptr cert = parse_cert_pem(pin.cert_pem);
-    pin.sha256 = cert_fingerprint(cert.get());
-    if (normalize_fingerprint(pin.sha256) != stored_normalized) {
-        fail("pin 文件损坏：证书 " + pin.cert_path + " 的指纹与 " + pin.sha256_path +
-             " 不一致；删除这两个文件后可重新配对");
-    }
+    pin.cert_path = chosen->cert_path;
+    pin.sha256_path = chosen->sha256_path;
+    pin.cert_pem = chosen_cert_pem;
+    pin.sha256 = unique_fingerprint;
+    pin.https_port = chosen->port;
+    pin.legacy = true;
     return pin;
+}
+
+bool has_server_pin(const std::string& state_dir, const std::string& host) {
+    const FileState record_state = file_state(pin_record_path(state_dir, host));
+    if (record_state != FileMissing) {
+        return true;  // 存在或无法确认都按“有 pin”处理（fail-closed）
+    }
+    std::vector<LegacyPinGroup> groups;
+    if (!list_legacy_pin_groups(state_dir, host, &groups)) {
+        return true;
+    }
+    for (const LegacyPinGroup& group : groups) {
+        if (group.complete()) {
+            return true;  // 只有成对文件才算旧记录；残件不是可用的 pin
+        }
+    }
+    return false;
 }
 
 std::string check_server_pin(const ServerPin& pin, const std::string& peer_sha256) {
@@ -557,16 +1247,323 @@ std::string check_server_pin(const ServerPin& pin, const std::string& peer_sha25
     return {};
 }
 
-void store_server_pin(ServerPin& pin, const std::string& cert_pem, const std::string& sha256) {
-    const std::string normalized = normalize_fingerprint(sha256);
-    if (normalized.size() != 64) {
-        fail("拒绝写入非法 SHA-256 指纹");
+std::string generate_pairing_code() {
+    // 拒绝采样保证 0000-9999 等概率（60000 是 10000 的整数倍）。
+    unsigned char bytes[2] = {0, 0};
+    unsigned value = 0;
+    do {
+        if (RAND_bytes(bytes, sizeof(bytes)) != 1) {
+            fail(openssl_error_text("生成配对码失败"));
+        }
+        value = (static_cast<unsigned>(bytes[0]) << 8) | static_cast<unsigned>(bytes[1]);
+    } while (value >= 60000);
+    char text[5];
+    std::snprintf(text, sizeof(text), "%04u", value % 10000);
+    return std::string(text);
+}
+
+bool promote_server_pin(const std::string& state_dir, const ServerPin& pin,
+                        std::string* reason) {
+    // 旧命名校验通过后按新记录迁移。提交必须与删除/其它写者串行，并复核：
+    // 当前记录仍与开始时读到的那份一致。失败只影响迁移（本次连接已通过 pin
+    // 校验），由调用方打日志。
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
+    if (!pin.legacy) {
+        return true;  // 已经是正式记录
     }
-    // 只有配对成功才会走到这里；写坏了也宁可让下次启动报错，而不是静默放行。
-    write_file_atomic(pin.cert_path, cert_pem, 0644);
-    write_file_atomic(pin.sha256_path, sha256 + "\n", 0644);
-    pin.cert_pem = cert_pem;
-    pin.sha256 = sha256;
+    ServerPin current;
+    try {
+        current = load_server_pin(state_dir, pin.host, pin.https_port);
+    } catch (const std::exception& error) {
+        if (reason != nullptr) {
+            *reason = error.what();
+        }
+        return false;
+    }
+    if (!current.exists()) {
+        if (reason != nullptr) {
+            *reason = "record disappeared";
+        }
+        return false;
+    }
+    if (normalize_fingerprint(current.sha256) != normalize_fingerprint(pin.sha256)) {
+        if (reason != nullptr) {
+            *reason = "record changed";
+        }
+        return false;
+    }
+    if (!current.legacy) {
+        return true;  // 另一个写者已经迁移过
+    }
+    write_pin_record_atomic(state_dir, pin.host, pin.https_port, pin.sha256, pin.cert_pem);
+    return true;
+}
+
+bool forget_server_pin(const std::string& state_dir, const std::string& host,
+                       size_t* removed, std::string* conflict) {
+    if (removed != nullptr) {
+        *removed = 0;
+    }
+    if (conflict != nullptr) {
+        conflict->clear();
+    }
+    size_t count = 0;
+    bool ok = true;
+    // 删除与其它 pin 写者串行：删除完成后，并发提交会在锁内看到记录已变。
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
+
+    // 新命名空间：先独立读 host= 再决定是否允许按“损坏记录”删除。
+    //   * host= 可读且与文件名编码的 host 不同（即使 port/指纹/PEM 也损坏）：
+    //     归属冲突，不删、不覆盖，报告冲突（需人工处理）。
+    //   * host= 可读且与文件名一致：允许删除（即使其余字段损坏，属可恢复损坏）。
+    //   * 根本读不出 host=：主形式 h-… 可按文件名确定归属并删除（唯一恢复入口）；
+    //     哈希回退形式归属不可确认，不碰。
+    const std::string record = pin_record_path(state_dir, host);
+    const bool unambiguous_name = record == pin_primary_record_path(state_dir, host);
+    const FileState record_state = file_state(record);
+    if (record_state == FileError) {
+        ok = false;
+    } else if (record_state == FileExists) {
+        std::string text;
+        const bool read_ok = read_file_text(record, &text);
+        bool format_ok = read_ok;
+        if (read_ok && !normalize_pin_record_text(&text)) {
+            format_ok = false;
+        }
+        if (read_ok && !format_ok) {
+            // BOM / 裸 CR 导致行边界不可靠：不删、不覆盖，按记录格式异常报告。
+            if (conflict != nullptr) {
+                *conflict = "记录行格式异常（需人工处理）";
+            }
+            ok = false;
+        } else {
+            std::string readable_host;
+            const PinHostScanResult host_scan =
+                read_ok ? scan_pin_record_host(text, &readable_host) : PinHostScanMissing;
+            if (host_scan == PinHostScanMultiple) {
+                // 多个 host= 行（无论值是否相同）：归属冲突，不删、不覆盖。
+                if (conflict != nullptr) {
+                    *conflict = "pin 记录归属冲突（需人工处理）：记录含多个 host 字段";
+                }
+                ok = false;
+            } else if (host_scan == PinHostScanSingle && !readable_host.empty() &&
+                       readable_host != host) {
+                // 归属冲突：不得删除，也不得覆盖（提交路径同样会拒绝）。
+                if (conflict != nullptr) {
+                    *conflict = "pin 记录归属冲突（需人工处理）：文件 " + record +
+                                " 内的 host=\"" + readable_host + "\" 与请求的 host=\"" +
+                                host + "\" 不一致";
+                }
+                ok = false;
+            } else {
+                const bool host_confirmed = host_scan == PinHostScanSingle &&
+                                            !readable_host.empty() && readable_host == host;
+                const bool no_readable_host =
+                    host_scan == PinHostScanMissing ||
+                    (host_scan == PinHostScanSingle && readable_host.empty());
+                const bool recoverable_corrupt = no_readable_host && unambiguous_name;
+                if (host_confirmed || recoverable_corrupt) {
+                    if (::unlink(record.c_str()) == 0) {
+                        ++count;
+                    } else if (errno != ENOENT) {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;  // 哈希回退且 host= 不可读：无法核对归属，不碰
+                }
+            }
+        }
+    }
+
+    // 旧命名空间：只删能确定归属该 host 的候选；解析不出的文件（含 .tmp-*）不碰。
+    // 缺一半的残件可以删，但整体按“部分清理”返回失败，让上层保留恢复入口。
+    std::vector<LegacyPinGroup> groups;
+    if (!list_legacy_pin_groups(state_dir, host, &groups)) {
+        ok = false;
+    } else {
+        for (const LegacyPinGroup& group : groups) {
+            if (!group.complete()) {
+                ok = false;  // 残件：删除成功也计入部分清理
+            }
+            const std::string* paths[2] = {&group.cert_path, &group.sha256_path};
+            for (const std::string* path : paths) {
+                if (path->empty()) {
+                    continue;
+                }
+                if (::unlink(path->c_str()) == 0) {
+                    ++count;
+                } else if (errno != ENOENT) {
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // 无论是否有删除失败，都把已完成的删除同步到目录（部分失败时返回值仍为 false）。
+    const std::string pins = pins_directory(state_dir);
+    const FileState pins_state = file_state(pins);
+    if (pins_state == FileError) {
+        ok = false;
+    } else if (pins_state == FileExists) {
+        try {
+            fsync_directory(pins);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+    }
+    const std::string root = state_dir.empty() ? std::string(".") : state_dir;
+    const FileState root_state = file_state(root);
+    if (root_state == FileError) {
+        ok = false;
+    } else if (root_state == FileExists) {
+        try {
+            fsync_directory(root);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+    }
+    if (removed != nullptr) {
+        *removed = count;
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// 按主机的客户端身份
+// ---------------------------------------------------------------------------
+
+std::string host_identity_cert_path(const std::string& state_dir, const std::string& host) {
+    return host_identity_path(state_dir, host, ".crt");
+}
+
+std::string host_identity_key_path(const std::string& state_dir, const std::string& host) {
+    return host_identity_path(state_dir, host, ".key");
+}
+
+bool load_host_identity(const std::string& state_dir, const std::string& host,
+                        Identity* out, std::string* error) {
+    // 与 rotate_host_identity 串行：两个文件分两次 rename，读者不能在两次 rename
+    // 之间看到“新私钥 + 旧证书”的瞬时错配（两个会话同 host 并发恢复时会发生）。
+    std::lock_guard<std::mutex> identity_lock(g_host_identity_mutex);
+    if (error != nullptr) {
+        error->clear();
+    }
+    const std::string cert_path = host_identity_cert_path(state_dir, host);
+    const std::string key_path = host_identity_key_path(state_dir, host);
+    const FileState cert_state = file_state(cert_path);
+    const FileState key_state = file_state(key_path);
+    if (cert_state == FileError || key_state == FileError) {
+        if (error != nullptr) {
+            *error = "无法检查 " + (cert_state == FileError ? cert_path : key_path) + "（I/O 错误）";
+        }
+        return false;
+    }
+    if (cert_state == FileMissing && key_state == FileMissing) {
+        return false;  // 还没有专用身份：用全局身份（升级后已配对主机的正常路径）
+    }
+    if (cert_state != FileExists || key_state != FileExists) {
+        // 只有一半（轮换中断）：不可用，交给调用方退回全局身份。
+        if (error != nullptr) {
+            *error = "专用身份文件不完整（" + cert_path + " / " + key_path + "）";
+        }
+        return false;
+    }
+
+    std::string cert_pem;
+    if (!read_file_text(cert_path, &cert_pem) || cert_pem.empty()) {
+        if (error != nullptr) {
+            *error = "无法读取 " + cert_path;
+        }
+        return false;
+    }
+    try {
+        X509Ptr cert = parse_cert_pem(cert_pem);
+        PkeyPtr key = load_private_key(key_path);
+        if (X509_check_private_key(cert.get(), key.get()) != 1) {
+            ERR_clear_error();
+            if (error != nullptr) {
+                *error = "证书与私钥不匹配（" + cert_path + " / " + key_path + "）";
+            }
+            return false;
+        }
+    } catch (const std::exception& failure) {
+        if (error != nullptr) {
+            *error = failure.what();
+        }
+        return false;
+    }
+
+    if (out != nullptr) {
+        out->state_dir = state_dir;
+        out->cert_path = cert_path;
+        out->key_path = key_path;
+        // uniqueid 仍全局一份：专用身份只替换证书/私钥，由调用方补上 uniqueid。
+        out->uniqueid_path.clear();
+        out->cert_pem = cert_pem;
+        out->uniqueid.clear();
+        out->created_now = false;
+    }
+    return true;
+}
+
+bool rotate_host_identity(const std::string& state_dir, const std::string& host,
+                          std::string* error) {
+    // 同一进程内按全局串行（轮换很少发生；RSA 生成 <200ms）：两个会话同 host
+    // 并发恢复时，不能让两次“私钥 rename + 证书 rename”交错成不匹配的一对。
+    std::lock_guard<std::mutex> identity_lock(g_host_identity_mutex);
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (state_dir.empty()) {
+        if (error != nullptr) {
+            *error = "状态目录为空";
+        }
+        return false;
+    }
+    try {
+        ensure_directory(state_dir);
+        std::string cert_pem;
+        std::string key_pem;
+        generate_identity_credentials(&cert_pem, &key_pem);
+
+        const std::string cert_path = host_identity_cert_path(state_dir, host);
+        const std::string key_path = host_identity_key_path(state_dir, host);
+        // 先生成到临时文件并 fsync，再 rename 发布：读者要么看到旧的完整文件，
+        // 要么看到新的完整文件，不会读到写了一半的内容。
+        TempFile key_temp = create_temp_file(key_path, 0600);
+        TempFile cert_temp = create_temp_file(cert_path, 0644);
+        try {
+            write_temp_file(key_temp, key_pem);
+            write_temp_file(cert_temp, cert_pem);
+        } catch (...) {
+            remove_temp_file(key_temp);
+            remove_temp_file(cert_temp);
+            throw;
+        }
+        // 两个文件无法用一次 rename 原子替换：先私钥后证书。若在两次 rename 之间
+        // 失败/掉电，留下的一对会因证书私钥不匹配而被 load_host_identity 判为不可用
+        // （调用方退回全局身份并打 W），不会把错配的证书送进 TLS。
+        if (::rename(key_temp.path.c_str(), key_path.c_str()) != 0) {
+            const int saved = errno;
+            remove_temp_file(key_temp);
+            remove_temp_file(cert_temp);
+            fail("重命名主机私钥 " + key_path + " 失败: " + std::strerror(saved));
+        }
+        key_temp.path.clear();
+        if (::rename(cert_temp.path.c_str(), cert_path.c_str()) != 0) {
+            const int saved = errno;
+            remove_temp_file(cert_temp);
+            fail("重命名主机证书 " + cert_path + " 失败: " + std::strerror(saved));
+        }
+        cert_temp.path.clear();
+        fsync_directory(state_dir);
+        return true;
+    } catch (const std::exception& failure) {
+        if (error != nullptr) {
+            *error = failure.what();
+        }
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +1582,16 @@ PairError::PairError(const std::string& stage, const std::string& message, int h
 
 PairError::~PairError() = default;
 
+PairRecordError::PairRecordError(const std::string& stage, const std::string& message)
+    : PairError(stage, message, 200, 200, "", "") {}
+
+PairRecordError::~PairRecordError() = default;
+
+PairConflictError::PairConflictError(const std::string& stage, const std::string& message)
+    : PairError(stage, message, 200, 200, "", "") {}
+
+PairConflictError::~PairConflictError() = default;
+
 PairResult run_pairing(const Identity& identity, const PairOptions& options,
                        const PairTransport& transport, const PairProgress& progress) {
     if (!transport) {
@@ -599,6 +1606,17 @@ PairResult run_pairing(const Identity& identity, const PairOptions& options,
     }
 
     PairResult result;
+    // 配对开始时快照当前 pin 状态（无 pin 或同一指纹）；提交时在同一把锁内复核，
+    // 防止另一个会话在配对期间写入不同记录后被覆盖。
+    PinCommitStart commit_start;
+    try {
+        commit_start = begin_pin_commit(identity.state_dir, options.host);
+    } catch (const PinOwnershipConflict& error) {
+        throw PairRecordError("preflight", error.what());
+    } catch (const std::exception& error) {
+        throw PairRecordError("preflight",
+                              std::string("无法读取 pin 记录状态: ") + error.what());
+    }
     X509Ptr client_cert(nullptr, X509_free);
     Bytes client_cert_signature;
     PkeyPtr client_key(nullptr, EVP_PKEY_free);
@@ -607,8 +1625,8 @@ PairResult run_pairing(const Identity& identity, const PairOptions& options,
         client_cert_signature = cert_signature(client_cert.get());
         client_key = load_private_key(identity.key_path);
     } catch (const std::exception& error) {
-        throw PairError("preflight", std::string("客户端身份不可用: ") + error.what(), 0, 0, "",
-                        "");
+        throw PairRecordError("preflight",
+                              std::string("客户端身份不可用: ") + error.what());
     }
 
     // 阶段 1 之前生成的随机量：salt 与客户端 challenge 各 16 字节
@@ -787,23 +1805,42 @@ PairResult run_pairing(const Identity& identity, const PairOptions& options,
         }
     }
 
-    // 只有五阶段全部成功才写入/覆盖 pin（配对失败不改 pin）。
+    // 只有五阶段全部成功才提交 pin（配对失败不改 pin）。提交在同一把锁内复核
+    // 当前 pin（无 pin 或仍是同一指纹）；另一个会话在配对期间写入了不同记录时
+    // 放弃提交，由上层自动换码重试。
     try {
         ServerPin pin = load_server_pin(identity.state_dir, options.host, options.https_port);
         if (pin.exists()) {
             const std::string mismatch = check_server_pin(pin, result.server_cert_sha256);
             if (!mismatch.empty()) {
-                throw PairError("pairchallenge", mismatch, 0, 0, "", "");
+                // 记录与本次握手不一致：确定性记录错误，不按网络/传输失败重试。
+                throw PairRecordError("pairchallenge", mismatch);
             }
         }
-        store_server_pin(pin, result.server_cert_pem, result.server_cert_sha256);
-        result.pin_cert_path = pin.cert_path;
-        result.pin_sha256_path = pin.sha256_path;
+        std::string conflict;
+        if (!commit_server_pin(identity.state_dir, options.host, commit_start,
+                               options.https_port, result.server_cert_pem,
+                               result.server_cert_sha256, &conflict)) {
+            if (!conflict.empty()) {
+                throw PairRecordError("pairchallenge", conflict);
+            }
+            if (options.log_warn) {
+                options.log_warn("sunshine: pin commit abandoned for host " + options.host +
+                                 " (record changed)");
+            }
+            // 记录冲突：确定性、可重试；自动换码重试会带着新状态再来。
+            throw PairConflictError("pairchallenge",
+                                    "配对提交与并发写入的 pin 记录冲突，请重新配对");
+        }
+        result.pin_cert_path = pin_record_path(identity.state_dir, options.host);
+        result.pin_sha256_path = result.pin_cert_path;
     } catch (const PairError&) {
         throw;
+    } catch (const PinOwnershipConflict& error) {
+        throw PairRecordError("pairchallenge", error.what());
     } catch (const std::exception& error) {
-        throw PairError("pairchallenge", std::string("写入 pin 失败: ") + error.what(), 0, 0, "",
-                        "");
+        // 本地写入/读取失败：确定性记录错误，不是网络错误。
+        throw PairRecordError("pairchallenge", std::string("写入 pin 失败: ") + error.what());
     }
 
     result.paired = true;

@@ -33,7 +33,8 @@ namespace tianguan {
 
 // 数值与 diagnostics.cxx 的 SessionPhase 一一对应（适配层 static_assert 校验）。
 // 这里重复定义是为了让后端不包含 VNC 侧的翻译单元。PairingRequired 是本次新增的
-// 状态：会话在等用户提交 PIN，既不算失败也不算已连接。
+// 状态：客户端已生成并展示 4 位配对码、正在等用户在主机网页输入；配对请求在飞
+// 期间保持该相位，既不算失败也不算已连接。
 enum SunshinePhase {
   SunshinePhaseConnecting = 0,
   SunshinePhaseConnected = 1,
@@ -127,9 +128,18 @@ struct SunshineHost {  void* user = nullptr;
   bool (*sleepUnlessStopped)(void* user, int milliseconds) = nullptr;
   // 一直等到用户手动重连或停止（用于不会自愈的失败）。
   void (*waitForReconnect)(void* user) = nullptr;
-  // pairing-required 阶段等 UI 提交 4 位 PIN。返回 true 并填 *pin 表示拿到；
-  // 返回 false 表示被 stop 打断或 generation 已经变化。PIN 只活到本次配对。
-  bool (*waitForPin)(void* user, int generation, std::string* pin) = nullptr;
+  // pairing-required 阶段由客户端自动生成 4 位配对码并在这里发布（空串表示清除）。
+  // 用户到主机 Sunshine 网页的 PIN 页输入同一个码；配对请求期间相位保持
+  // pairing-required，状态 JSON 的 pairing.pin 就是它。配对码不打印到日志。
+  void (*setPairingCode)(void* user, int generation, const char* pin) = nullptr;
+  // 进入配对的原因（状态 JSON pairing.reason）：
+  //   "not-paired" / "host-revoked" / "certificate-changed" / "pair-failed"。
+  // 空串表示清除（配对成功后）。
+  void (*setPairingReason)(void* user, int generation, const char* reason) = nullptr;
+  // 客户端证书 SHA-256（完整 64 hex、大写、冒号分隔）：pairing-required 的
+  // 状态 JSON pairing.clientCertSha256，以及第五阶段 401 指引中的短指纹来源。
+  void (*setClientCertFingerprint)(void* user, int generation,
+                                    const char* sha256) = nullptr;
   // /serverinfo 的 appversion，pairing-required 时随状态 JSON 的 pairing 字段展示。
   void (*setServerAppVersion)(void* user, int generation,
                               const char* appVersion) = nullptr;

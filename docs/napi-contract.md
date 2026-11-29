@@ -24,7 +24,6 @@
 | `sessionStatus(sessionId: string): string` | 返回该会话状态 JSON。 |
 | `reconnectSession(sessionId: string): string` | 立即重连，`generation` 递增。`state=trust-required` 调用时把已展示的 `fingerprint` 记为信任锚。 |
 | `forgetTrustedFingerprint(sessionId: string): string` | 清空该会话的 `expectedPin` 与 `fingerprint`，并按与 `reconnectSession` 相同的逻辑立即重连（`generation` 递增）。返回 `OK` / `INVALID_SESSION`。 |
-| `submitPin(sessionId: string, pin: string): boolean` | **Sunshine/Moonlight 专用**：把服务端网页上显示的 4 位 PIN 交给处于 `state=pairing-required` 的会话（只接受一次，后端取走即清）。`true` = 已放入该会话的 PIN 槽；`false` = 会话不存在 / 不是 Sunshine / 当前不在 `pairing-required` / 不是 4 位数字。PIN 不进日志、不进状态 JSON。 |
 | `pauseSunshineStream(sessionId: string): boolean` | **Sunshine/Moonlight 专用**：记录「应用退到后台」并暂停正在跑的串流（停媒体、**不发 `/cancel`**，主机上的应用继续运行，会话保持 `state=connected` 并出现 `streamPaused: true`）。意图对所有相位都记录（连接中/重连中不会起新流）；`true` = 这次新排入了暂停请求；`false` = 会话不存在 / 不是 Sunshine / 只记录了意图（未连接、已在暂停或续播中）。 |
 | `resumeSunshineStream(sessionId: string, windowVisible?: boolean): boolean` | **Sunshine/Moonlight 专用**：记录「应用回前台」并续播暂停的串流，走与分辨率调整相同的 `/resume` 续播路径（失败才回退 `cancel + launch`，且只在应用仍在前台时回退）。`windowVisible` 缺省 `true`；为 `false`（会话页已销毁、没有 surface）时不排续播，保持暂停，只清后台意图——否则会在没有 surface 时落入 Buffer 模式。`true` = 这次新排入了续播请求；`false` = 会话不存在 / 不是 Sunshine / 当前没有暂停（或已在续播）/ `windowVisible=false`。会话线程领取续播请求时清除 `streamPaused`；领取时应用仍在后台则丢弃该续播。 |
 
@@ -65,7 +64,7 @@
 - 停止/关窗（含 `closeSession` 打断会话线程）、`reconnectSession` 换代、对端结束或网络断开，只要本次尝试走到过 `/launch`，都会尽力向服务端发 `/cancel`；进程被杀来不及发的情况由上面的连接时处理兜底。**例外**：应用退到后台的主动暂停（`pauseSunshineStream`）不发 `/cancel`（主机上的应用继续运行）；暂停期间用户断开仍按上面的规则尽力发 `/cancel`。
 - **应用退到后台的暂停/续播**：`pauseSunshineStream` / `resumeSunshineStream`（仅 Sunshine；停流不通知主机、会话保持 `state=connected` + `streamPaused=true`，回前台走与分辨率调整相同的 `/resume` 路径）。契约、状态字段与「只对非 2in1 设备生效是 ArkTS 侧取舍」见下面「应用前后台与串流暂停（Sunshine）」。
 - **主机结束串流时的重连规则**：`connectionTerminated(0)` 是 `ML_ERROR_GRACEFUL_TERMINATION`（`Limelight.h:421`，主机主动结束）；`connectionTerminated(-1)` 是控制流被对端断开且没有 termination 消息（`ControlStream.c:1600` 的 `ENET_EVENT_TYPE_DISCONNECT`，另有 `ControlStream.c:1369` 的断开握手超时），Sunshine 的 `/cancel` 与主机端应用退出都走这条，协议层无法与真正的网络中断区分。两者都按「终止前正常画面的持续时长」（首个非黑帧到最近非黑帧的跨度）判定：**< 3000 ms（含从未有画面）** → 视为主机显示会话状态变化（控制台会话被接回、被远程桌面占用等）造成的瞬时黑屏，会话进入 `state=reconnecting`，按 2s/4s/8s 退避自动重连，每次重新走 `/serverinfo` →（必要时 `/resume`，或 `/cancel`→等空闲）→`/launch`；**最多自动重连 3 次**，仍失败则 `state=failed`、`errorCode="network"`，`error` 固定为「主机多次结束串流且始终无画面：请确认主机控制台已登录（未被远程桌面占用）后重试」，由用户手动重连。**≥ 3000 ms** → 用户已正常观看，按主机主动结束处理：不自动重连，停在 `state=disconnected`（`error`「主机结束了串流」），保留会话供用户手动重连。其它错误码（网络中断、无视频流量等）的重连策略不变（`reconnecting` + 1s/2s/4s 退避）。代价：若纯网络中断先以 -1 到达、且此前已正常观看 ≥3 秒，会停在下线状态而不是自动重连，需用户手动重连。
-- **重连快路径**（减少「终止到首帧」的等待）：主机结束类终止（0/-1）**立即**进入 `state=reconnecting`（在任何 HTTP 之前，UI 1 秒内就能显示「正在重新连接…」），并且不再向服务端发 `/cancel`（真机上这里白等过一次 10.5 s 超时）。重连期间复用首次连接学到的 HTTPS 端口与已固定的证书，**只走 HTTPS `/serverinfo` 快路径**：单次 5 s 超时，失败 1 s 退避重试，最多持续 60 s；只有拿到确定答案（成功，或 401/403 证书不再被接受而转去配对，或用户停止）才离开，超时类失败**不退回**明文+HTTPS 的长探测（首次连接路径不变，仍 10 s）。本会话首次 `/applist` 匹配到的应用 ID 会被缓存，重连不再拉 `/applist`（仅当 `/launch` 用缓存 ID 报 404 时重拉一次并重试）。RTSP 握手阶段失败（主机尚未就绪）保持 1 s 退避重试，但计入上面 60 s 的总预算，W 级日志打印「主机尚未就绪，第 n 次重试」；预算耗尽则 `failed/network` + 原有提示。每次 phase 变化都会打一条带墙钟时间的 W 级日志；`/launch` 后 5 s 还没有首帧也会打一行 W 级日志说明当前阶段（RTSP/控制流/视频）。
+- **重连快路径**（减少「终止到首帧」的等待）：主机结束类终止（0/-1）**立即**进入 `state=reconnecting`（在任何 HTTP 之前，UI 1 秒内就能显示「正在重新连接…」），并且不再向服务端发 `/cancel`（真机上这里白等过一次 10.5 s 超时）。重连期间复用首次连接学到的 HTTPS 端口与已固定的证书，**只走 HTTPS `/serverinfo` 快路径**：单次 5 s 超时，失败 1 s 退避重试，最多持续 60 s；只有拿到确定答案（成功，或 401/403 表明服务端撤销了客户端授权而转去配对——服务端证书仍通过 pin 校验时同样如此，或用户停止）才离开，超时类失败**不退回**明文+HTTPS 的长探测（首次连接路径不变，仍 10 s）。本会话首次 `/applist` 匹配到的应用 ID 会被缓存，重连不再拉 `/applist`（仅当 `/launch` 用缓存 ID 报 404 时重拉一次并重试）。RTSP 握手阶段失败（主机尚未就绪）保持 1 s 退避重试，但计入上面 60 s 的总预算，W 级日志打印「主机尚未就绪，第 n 次重试」；预算耗尽则 `failed/network` + 原有提示。每次 phase 变化都会打一条带墙钟时间的 W 级日志；`/launch` 后 5 s 还没有首帧也会打一行 W 级日志说明当前阶段（RTSP/控制流/视频）。
 - Sunshine 的生命周期与重连日志（serverinfo、配对阶段、launch/resume/cancel、终止及错误码、自动重连 n/3、放弃原因）与每 5 秒一条的媒体统计都用 **W 级**输出（hilog 默认可见）；更细的诊断仍是 D 级。
 - 音频能力位声明 `CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION`：音频实现按 `samplesPerFrame` 解码、支持任意 Opus 帧长；刻意不声明 `CAPABILITY_SLOW_OPUS_DECODER`（服务端会按「解码器很慢」降级帧长/音质，本实现是实时解码，不需要降级）。
 
@@ -83,7 +82,7 @@
   "retryInMs": 4000, "fingerprint": "84-64-…", "pixelBytes": 9216000,
   "resizeSupport": "unknown",
   "pictureBlack": false,
-  "pairing": { "host": "192.168.50.62", "appVersion": "7.1.431.-1" },
+  "pairing": { "host": "192.168.50.62", "appVersion": "7.1.431.-1", "pin": "0427", "clientCertSha256": "a1b2c3…", "reason": "certificate-changed" },
   "app": "Desktop",
   "resize": { "width": 1600, "height": 900 },
   "streamPaused": false,
@@ -91,8 +90,9 @@
 ```
 
 - `state=trust-required` 时附带 `fingerprint`，界面据此展示确认；确认写入 ArkTS 侧信任库后由界面调用 `reconnectSession`。
-- `state=pairing-required`（Sunshine 专用）时附带 `pairing: {host, appVersion}`：会话正在等界面把服务端网页上显示的 4 位 PIN 用 `submitPin()` 提交上来。它是「等用户动作」的状态（与 `trust-required` 同级），不是失败；关窗/停止/`closeSession` 都能打断它。
-- `errorCode=pair-failed`（Sunshine 专用）表示上一次配对失败：正常重试路径（PIN 错误 / 网页端超时）下会话回到 `state=pairing-required`，`error` 带服务端消息，界面重新调用 `submitPin()` 即可再试；外层 `PairError` 兜底分支也可能以 `state=reconnecting` + `pair-failed` 出现，界面不应假定两者绑定。连续两次传输层失败会转为 `state=failed` + `errorCode="network"`。
+- `state=pairing-required`（Sunshine 专用）时附带 `pairing: {host, appVersion, pin?, clientCertSha256?, reason?}`：客户端自动生成 4 位配对码，放在 `pin`（字符串，保留前导零；进入该状态的第一拍可能尚未生成，字段暂缺），界面直接显示给用户，由用户在主机 Sunshine 网页端「PIN」页输入。`clientCertSha256` 是本设备客户端证书的完整 SHA-256 指纹（仅 pairing-required 相位；主机拒绝指引的 `error` 里只显示前 16 位），用于在主机网页端定位并删除本设备的记录。`reason` 是进入配对的原因：`not-paired`（尚未配对）、`host-revoked`（主机已移除本设备，正在重新配对）、`certificate-changed`（主机证书已变化，正在重新配对）、`pair-failed`（上次配对失败，已更换新的配对码）；缺省时界面不显示原因行。它是「等用户动作」的状态（与 `trust-required` 同级），不是失败；配对进行期间相位保持 `pairing-required`，关窗/停止/`closeSession` 都能打断它。
+- `errorCode=pair-failed`（Sunshine 专用）表示上一次配对失败：配对码输错或 5 分钟内网页端未确认时，原生侧自动生成**新的配对码**，相位仍是 `state=pairing-required`，`error` 带服务端消息；界面刷新显示 `pairing.pin` 即可，**不需要**重连，也没有提交接口。外层 `PairError` 兜底分支也可能以 `state=reconnecting` + `pair-failed` 出现，界面不应假定两者绑定。连续两次传输层失败会转为 `state=failed` + `errorCode="network"`。
+- **服务端撤销客户端授权**（Sunshine）：HTTPS 请求返回 401/403 且服务端证书仍通过本地 pin 校验时，视为主机已移除本客户端的授权，不是网络故障。会话保留服务端 pin 并进入配对流程（`state=pairing-required`，客户端生成并显示新的配对码，由用户在主机网页输入）；配对第五阶段照常校验服务端证书，**不再**按 `errorCode="network"` 退避重试。
 - `app`（Sunshine 专用，可选）是 `/applist` 实际匹配并启动的应用标题；没有匹配时会回退到第一个应用，与请求的 `sunshineApp` 可能不同。
 - `remoteCursorHidden`（Sunshine 专用，布尔）：本地记录的「主机光标是否已隐藏」（本地光标模式）。Sunshine 把光标画在视频里，延迟等于视频链路；隐藏主机光标后由客户端显示本地系统光标。该状态是主机进程级、跨会话保持、**客户端无法查询**，只能由客户端记录（ArkTS 持久化到连接条目，下次 `createSession` 通过 `sunshineHostCursorHidden` 传回）；Sunshine 进程重启后会回到「显示」，此时界面应把记录重置为 `false` 后再切换。
 - `resize`（Sunshine 专用，可选）表示**正在**按 `requestDesktopSize` 的新尺寸重启串流：`{width, height}` 是目标分辨率。出现该字段时界面可显示「正在按窗口调整分辨率…」；新尺寸的串流 `connectionStarted` 后该字段消失（`resizeSupport` 变为 `"ok"`），重启失败/会话终态时也会消失。
@@ -137,20 +137,28 @@ forgetTrustedFingerprint(sessionId: string): string
 - 对处于 `failed` / `trust-required` / `connected` / `connecting` 等任何状态的会话都允许调用；清 pin 后一律按重连处理。
 - **安全含义**：它只让会话重新展示服务端当前出示的指纹，不自动信任任何指纹，也不读写 ArkTS 侧信任库文件。真正建立信任仍必须由用户在界面上确认、界面写入信任库，再由界面调用 `reconnectSession`（该调用在 `trust-required` 状态下才把当前 `fingerprint` 记为信任锚）。因此它不能把「指纹不一致」直接变成「已连接」。
 
-### Sunshine 配对（PIN）
+### Sunshine 配对（配对码）
 
-```
-submitPin(sessionId: string, pin: string): boolean
-```
+配对由客户端发起，不调用任何提交接口：连接进入 `state=pairing-required` 后，原生侧自动生成 4 位配对码并放在 `pairing.pin`（字符串，保留前导零）；界面直接显示，用户在主机 Sunshine 网页端「PIN」页输入。
 
-- **同步**返回。会话必须是 `protocol="sunshine"` 且当前 `state=pairing-required`；PIN 必须是 4 位 ASCII 数字。满足条件时把 PIN 放进该会话的 PIN 槽、唤醒等待中的会话线程并返回 `true`；否则静默返回 `false`（不抛错，不改变状态）。
-- PIN 只被后端取走**一次**，取走后立即清空；它不进日志、不进状态 JSON、不落盘。离开 `pairing-required`（配对成功、失败重试、停止、重连）都会丢弃槽里的 PIN。
-- 典型流程：`sessionStatus` 看到 `state=pairing-required` → 界面提示用户打开服务端网页（Sunshine 首页）读取 4 位 PIN → 用户输入 → `submitPin(sessionId, pin)`。PIN 正确后会话自动进入 `/applist` → `/launch` → `connected`，不需要 `reconnectSession`。
-- PIN 错误或网页端在 5 分钟内没提交：会话回到 `state=pairing-required`，带 `errorCode="pair-failed"` 与服务端消息（如「PIN 错误」/「网页端未在 300 秒内提交 PIN」），界面可以让用户重新输入，**不需要**重连。
-- 服务端证书与配对时固定的指纹不一致（`PinMismatchError`）：`state=failed` + `errorCode="fingerprint-mismatch"`，`error` 说明需要重新配对；会话不会自动重试，由用户处理（当前版本没有通过 NAPI 清除 Sunshine pin 文件的入口）。
+- 典型流程：连接 → `sessionStatus` 出现 `state=pairing-required` → 面板显示 `pairing.pin`（第一拍可能先显示「正在生成配对码…」）→ 用户打开主机网页端「PIN」页（通常 `https://<host>:47990/pin`）输入该码 → 主机确认后会话自动进入 `/applist` → `/launch` → `connected`，不需要 `reconnectSession`。
+- 配对码 **5 分钟有效**；输错或超时，原生侧自动生成**新的配对码**，相位保持 `pairing-required`，并带 `errorCode="pair-failed"` 与服务端消息；界面刷新显示新码即可，**不需要**重连。
+- **主机拒绝本设备证书（重复记录或被禁用）**（Sunshine 2026.9xx 已知问题）：配对第五阶段返回 `Certificate verification failed` / `Client certificate identity is not enabled` 时，`error` 为固定指引：含本设备证书指纹前 16 位，并要求「删掉本设备的全部记录，然后只重试一次」；完整指纹见 `pairing.clientCertSha256`。界面仍以关键字「重复配对记录」识别该分支。这种情况换新配对码没有用：界面应原样显示该 `error`，**不叠加「已更换新的配对码」、不自动重试**；并提示「这是 Sunshine 2026.9xx 的已知问题：请在主机网页端「PIN」页删除本设备的全部记录后只重试一次，每重试一次主机都会新增一条记录」。
+- 配对进行期间相位保持 `pairing-required`；离开该状态即表示配对结束（成功、停止或失败）。
+- 配对码会出现在状态 JSON 的 `pairing.pin` 中供界面显示；它**不进日志**。
+- 本版本配对码完全由客户端生成，界面只负责显示，不需要也没有任何提交接口；旧版「主机网页显示 PIN、客户端输入」的流程已废弃。
+- 服务端证书与配对时固定的指纹不一致（Sunshine 的 `PinMismatchError`）：**不再是终态**。原生在进入配对前自动删除本机该主机的旧 pin、换一份本机证书并生成新的配对码；会话进入 `state=pairing-required`，界面展示配对码，用户在主机网页输入即可。若旧包仍返回 `state=failed` + `errorCode="fingerprint-mismatch"`，界面只显示「主机证书已变化，正在准备重新配对…」，不提供任何按钮。证书不匹配仍会拒绝连接，直到自动恢复完成。
 - 配对成功后服务端证书与指纹由 native 侧落盘在 `sunshineStateDir`，不经过 ArkTS 信任库；`expectedFingerprint`/`forgetTrustedFingerprint` 只作用于 VNC/RDP 的信任锚，对 Sunshine 无效。
 - 连接建立后断线：会话进入 `state=reconnecting` + `errorCode="network"` 并按 1s/2s/4s 退避自动重连（每次重连重新走 `/serverinfo` → `/launch`）；`connected` 期间收到 `generation` 变化（`reconnectSession`）会立即拆流重连。
 - 视频用 OHOS AVCodec 硬解：原生渲染器 attach 时走零拷贝 Surface 模式（见「画面」里的说明），否则回退 NV12→BGRA 的 Buffer 模式；音频用 libopus 多流解码 + `OH_AudioRenderer` 播放；`width`/`height` 按协商到的流分辨率出现在状态里。
+
+### 自动重新配对（无需用户操作，只需在主机页输入配对码）
+
+- Sunshine 不提供手动「忘记配对」接口或入口，也不需要在客户端清 pin 或手动重连。
+- 进入配对前，原生侧自动删除本机为该主机保存的旧 pin 记录（按主机键，`pins/` 目录下每主机一个单文件：`h-<长度>-<编码主机>.pin`，超长回退 `x-<长度>-<sha256>.pin`），换一份新的本机证书，并生成新的 4 位配对码放进 `pairing.pin`；界面只负责显示，用户在主机 Sunshine 网页端「PIN」页输入。
+- 触发自动重新配对的 `pairing.reason`：`not-paired`（尚未配对）、`host-revoked`（主机已移除本设备）、`certificate-changed`（主机证书已变化）、`pair-failed`（上次配对失败，已更换新的配对码）。
+- 主机页若因重复记录或本设备被禁用而拒绝本设备证书，自动流程不能清除主机侧记录：按 `error` 指引在主机 PIN 页删掉本设备的全部记录后**只重试一次**；每重试一次主机都会新增一条记录。
+- 自动流程只清本机记录，不删除主机侧记录；`fingerprint-mismatch` 不再作为终态，旧包偶发该状态时界面只提示「主机证书已变化，正在准备重新配对…」。
 
 ## 画面
 

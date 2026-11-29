@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Moonlight / Sunshine 的 nvhttp 端点：serverinfo / applist / launch / resume /
-// cancel / unpair 与 /pair 五阶段配对（TLS 客户端证书 + 服务端指纹固定）。
+// cancel 与 /pair 五阶段配对（TLS 客户端证书 + 服务端指纹固定）。
 #include "nv_http.h"
 #include "xml_util.h"
 
@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -526,14 +527,28 @@ uint64_t parse_uint64(const std::string& text, bool& present) {
     return std::strtoull(text.c_str(), nullptr, 10);
 }
 
-int parse_nv_status_code(const std::string& text) {
-    // GFE 3.20.3 偶尔返回 0xFFFFFFFF，用 unsigned 解析再转 int（moonlight-qt 同样处理）。
-    char* end = nullptr;
-    long long value = std::strtoll(text.c_str(), &end, 10);
-    if (end == nullptr || *end != '\0') {
-        return -1;
+// HttpsPort 严格解析：完整十进制、无正负号/尾部垃圾、无溢出，范围 1..65535。
+// 畸形值绝不参与端口选择（不先窄化再检查）。
+bool parse_https_port(const std::string& text, uint16_t* out) {
+    const std::string value = trim(text);
+    if (value.empty() || value.size() > 5) {
+        return false;
     }
-    return static_cast<int>(value);
+    long result = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        result = result * 10 + (c - '0');
+        if (result > 65535) {
+            return false;
+        }
+    }
+    if (result < 1) {
+        return false;
+    }
+    *out = static_cast<uint16_t>(result);
+    return true;
 }
 
 }  // namespace
@@ -556,11 +571,19 @@ PinMismatchError::PinMismatchError(const std::string& message, const std::string
 
 PinMismatchError::~PinMismatchError() = default;
 
+NotPairedError::NotPairedError(const std::string& message, const std::string& host)
+    : NvError(message, 0, 0, "", ""), host_(host) {}
+
+NotPairedError::~NotPairedError() = default;
+
 struct NvHttpClient::Impl {
     Options options;
     Identity identity;
     SSL_CTX* ssl_ctx = nullptr;
     uint16_t discovered_https_port = 0;
+    // 配对成功后的一次性目标端口（供紧随其后的 HTTPS /serverinfo 重读使用）。
+    // 它不是缓存：只有这次重读成功才会转成 discovered_https_port。
+    uint16_t pair_probe_port = 0;
 
     ~Impl() {
         if (ssl_ctx != nullptr) {
@@ -568,22 +591,62 @@ struct NvHttpClient::Impl {
         }
     }
 
-    // 存在已固定 pin 的主机：TLS 握手后、发出任何请求字节之前比对服务端证书指纹。
-    void enforce_server_pin(uint16_t port, const std::string& peer_fingerprint) {
-        ServerPin pin = load_server_pin(options.state_dir, options.host, port);
+    // 该 host 只要存在 pin（按 host 建键，不分端口），TLS 握手后、发出任何请求字节
+    // 之前必须匹配；不存在 pin 时只有配对流程的第五阶段（TOFU 写 pin 的时刻）允许
+    // 通过，其余请求一律抛 NotPairedError 交给上层走配对。
+    void enforce_server_pin(uint16_t port, const std::string& peer_fingerprint,
+                            bool allow_unpinned) {
+        ServerPin pin;
+        try {
+            pin = load_server_pin(options.state_dir, options.host, port);
+        } catch (const PinOwnershipConflict& error) {
+            // 文件名编码的 host 与文件内 host= 不一致：磁盘冲突。该记录不读取、
+            // 不覆盖、也不由删除逻辑删除，按确定性认证失败报告（人工处理）。
+            throw PinMismatchError(std::string("pin 记录归属冲突（需人工处理）：") +
+                                       error.what(),
+                                   "", peer_fingerprint);
+        } catch (const std::runtime_error& error) {
+            // 记录损坏/不可读：按认证失败处理（外层显示指纹恢复界面），不要降级成
+            // 网络错误无限重试；本地记录可由自动配对恢复流程删除后重新配对。
+            throw PinMismatchError(std::string("pin 记录不可用：") + error.what(), "",
+                                   peer_fingerprint);
+        }
         if (!pin.exists()) {
-            return;  // 未配对本来就会被服务端 401 拒绝，不做校验
+            if (allow_unpinned) {
+                return;
+            }
+            throw NotPairedError("该主机没有已固定的服务端证书（" + options.host +
+                                     "），需要先完成配对",
+                                 options.host);
         }
         const std::string mismatch = check_server_pin(pin, peer_fingerprint);
-        if (mismatch.empty()) {
-            return;
+        if (!mismatch.empty()) {
+            throw PinMismatchError(mismatch, pin.sha256, peer_fingerprint);
         }
-        throw PinMismatchError(mismatch, pin.sha256, peer_fingerprint);
+        if (pin.legacy && !allow_unpinned) {
+            // 旧命名校验通过后迁移为新记录；与删除/其它写者串行，冲突时只放弃迁移。
+            // 配对第五阶段（allow_unpinned）不迁移：配对成功会直接提交新记录。
+            std::string reason;
+            if (promote_server_pin(options.state_dir, pin, &reason)) {
+                warn("sunshine: pin record migrated for host " + options.host + " (port " +
+                     std::to_string(pin.https_port) + ")");
+            } else {
+                warn("sunshine: pin migration abandoned for host " + options.host + " (" +
+                     reason + ")");
+            }
+        }
+    }
+
+    void warn(const std::string& line) const {
+        if (options.log_warn) {
+            options.log_warn(line);
+        }
     }
 
     RawResponse request(const char* method, bool tls, uint16_t port, const std::string& path,
                         const std::string& query, const std::string& body,
-                        const std::string& content_type, int io_timeout_ms = 0) {
+                        const std::string& content_type, int io_timeout_ms = 0,
+                        bool allow_unpinned_pin = false) {
         std::string target = path;
         if (!query.empty()) {
             target += "?";
@@ -615,7 +678,7 @@ struct NvHttpClient::Impl {
                 throw transport_error("TLS 上下文未初始化");
             }
             connection.start_tls(ssl_ctx);
-            enforce_server_pin(port, connection.peer_fingerprint());
+            enforce_server_pin(port, connection.peer_fingerprint(), allow_unpinned_pin);
         }
         connection.write(head.data(), head.size());
 
@@ -676,23 +739,111 @@ struct NvHttpClient::Impl {
 
 namespace {
 
+// HTTP 与 XML 状态分层判定（两者矛盾时以“更拒绝”的一方为准）：
+//   1) HTTP 非 2xx 一律不是成功；其中 401/403 是“未授权”（优先于其它错误）。
+//   2) HTTP 2xx 时才看 XML status_code：
+//        - 属性缺失 → 成功；
+//        - 属性存在但为空/非数字/超出 int 范围 → 错误（不得当成缺失而判成功）；
+//        - 存在且非 200 → 覆盖为错误；XML 401/403 → 未授权。
+// 抛出的 NvError 同时携带 HTTP 与 XML 状态，调用方据此区分未授权/错误。
 void check_nv_status(const RawResponse& response) {
+    const int http_status = response.http_status;
+    const bool http_ok = http_status >= 200 && http_status < 300;
     XmlDocument document = parse_xml(response.body);
+    bool have_xml_status = false;
+    bool xml_status_invalid = false;
+    int xml_status = 0;
+    std::string status_message;
+    if (document.ok) {
+        if (document.root.has_attribute("status_code")) {
+            have_xml_status = true;
+            const std::string status_code_text = document.root.attribute("status_code");
+            // 同名属性出现多次（无论值是否相同）→ 有歧义，绝不判成功。
+            if (document.root.attribute_count("status_code") > 1) {
+                xml_status_invalid = true;
+            }
+            // 合法整数：可选负号（负数也是合法状态码）+ 至少一位数字 + 无其它字符。
+            size_t index = 0;
+            if (!xml_status_invalid && index < status_code_text.size() &&
+                status_code_text[index] == '-') {
+                ++index;
+            }
+            if (!xml_status_invalid && index >= status_code_text.size()) {
+                xml_status_invalid = true;
+            }
+            for (; !xml_status_invalid && index < status_code_text.size(); ++index) {
+                if (status_code_text[index] < '0' || status_code_text[index] > '9') {
+                    xml_status_invalid = true;
+                }
+            }
+            if (!xml_status_invalid) {
+                errno = 0;
+                char* end = nullptr;
+                const long long parsed = std::strtoll(status_code_text.c_str(), &end, 10);
+                // 先检查溢出与 int 范围，再收窄：4294967496（2^32+200）之类不能被
+                // 截成 200 而误判成功，4294967296+401 也不能被截成 401 而转配对。
+                if (end == nullptr || *end != '\0' || errno == ERANGE ||
+                    parsed < static_cast<long long>(INT_MIN) ||
+                    parsed > static_cast<long long>(INT_MAX)) {
+                    xml_status_invalid = true;
+                } else {
+                    xml_status = static_cast<int>(parsed);
+                }
+            }
+        }
+        status_message = document.root.attribute("status_message");
+    }
+    const bool http_unauthorized = http_status == 401 || http_status == 403;
+    // XML 401/403 只有在 HTTP 2xx 时才表示“未授权/需配对”。HTTP 500 + XML 403
+    // 是服务端错误（携带 XML 状态），不能因此进入配对。
+    const bool xml_unauthorized = http_ok && have_xml_status && !xml_status_invalid &&
+                                  (xml_status == 401 || xml_status == 403);
+    const int nv_status = (have_xml_status && !xml_status_invalid) ? xml_status : -1;
+    if (http_unauthorized || xml_unauthorized) {
+        std::string message = "服务端未授权";
+        if (http_unauthorized) {
+            message += "（HTTP " + std::to_string(http_status) + "）";
+        }
+        if (have_xml_status && !xml_status_invalid) {
+            message += "（XML status_code=" + std::to_string(xml_status) + "）";
+        } else if (have_xml_status) {
+            message += "（XML status_code 无效）";
+        }
+        if (!status_message.empty()) {
+            message += ": " + status_message;
+        }
+        throw NvError(message, http_status, nv_status, status_message, response.body);
+    }
+    if (!http_ok) {
+        // 其它非 2xx：即使 XML 写 200 也按 HTTP 错误处理；保留 XML 状态。
+        std::string message = "服务端 HTTP 状态 " + std::to_string(http_status);
+        if (have_xml_status) {
+            message += xml_status_invalid ? "，XML status_code 无效"
+                                          : "，XML status_code=" + std::to_string(xml_status);
+        }
+        if (!status_message.empty()) {
+            message += ": " + status_message;
+        }
+        throw NvError(message, http_status, nv_status, status_message, response.body);
+    }
     if (!document.ok) {
-        throw NvError("响应不是合法 XML: " + document.error, response.http_status, -1, "",
+        throw NvError("响应不是合法 XML: " + document.error, http_status, -1, "",
                       response.body);
     }
-    std::string status_code_text = document.root.attribute("status_code", "200");
-    int status_code = parse_nv_status_code(status_code_text);
-    if (status_code == 200) {
+    if (!have_xml_status) {
+        return;  // HTTP 2xx 且 XML 没有 status_code 属性
+    }
+    if (xml_status_invalid) {
+        throw NvError("invalid status_code", http_status, -1, status_message, response.body);
+    }
+    if (xml_status == 200) {
         return;
     }
-    std::string status_message = document.root.attribute("status_message");
-    std::string message = "服务端返回 status_code=" + std::to_string(status_code);
+    std::string message = "服务端返回 status_code=" + std::to_string(xml_status);
     if (!status_message.empty()) {
         message += ": " + status_message;
     }
-    throw NvError(message, response.http_status, status_code, status_message, response.body);
+    throw NvError(message, http_status, xml_status, status_message, response.body);
 }
 
 ServerInfo parse_server_info(const std::string& xml) {
@@ -710,7 +861,10 @@ ServerInfo parse_server_info(const std::string& xml) {
     info.mac = root.child_text("mac");
     info.local_ip = root.child_text("LocalIP");
     info.external_ip = root.child_text("ExternalIP");
-    info.https_port = parse_int(root.child_text("HttpsPort"));
+    uint16_t https_port = 0;
+    info.https_port = parse_https_port(root.child_text("HttpsPort"), &https_port)
+                          ? static_cast<int>(https_port)
+                          : 0;
     info.external_port = parse_int(root.child_text("ExternalPort"));
     info.pair_status = parse_int(root.child_text("PairStatus"));
     info.state = root.child_text("state");
@@ -771,6 +925,22 @@ NvHttpClient::NvHttpClient(Options options) : impl_(new Impl()) {
     impl_->options = std::move(options);
     impl_->identity = load_or_create_identity(impl_->options.state_dir);
 
+    // 自动配对恢复会为该 host 轮换出一对专用身份：存在就用它；升级后已配对主机
+    // 没有专用文件，继续用全局身份（行为不变）。专用文件存在但不可用（只写了一半 /
+    // 损坏 / 证书私钥不匹配）时退回全局身份并打 W；下一次自动恢复会重新轮换。
+    Identity host_identity;
+    std::string host_identity_error;
+    if (load_host_identity(impl_->options.state_dir, impl_->options.host, &host_identity,
+                           &host_identity_error)) {
+        // uniqueid 仍全局一份：专用身份只替换证书/私钥。
+        host_identity.uniqueid = impl_->identity.uniqueid;
+        host_identity.uniqueid_path = impl_->identity.uniqueid_path;
+        impl_->identity = std::move(host_identity);
+    } else if (!host_identity_error.empty()) {
+        impl_->warn("sunshine: host client identity unusable for host " + impl_->options.host +
+                    ", falling back to the global identity: " + host_identity_error);
+    }
+
     ERR_clear_error();
     impl_->ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (impl_->ssl_ctx == nullptr) {
@@ -802,33 +972,28 @@ void NvHttpClient::ensure_https_port() {
     if (impl_->options.https_port != 0 || impl_->discovered_https_port != 0) {
         return;
     }
-    ServerInfoProbe probe = get_server_info();
-    impl_->discovered_https_port = probe.https_port_used != 0 ? probe.https_port_used : 47984;
+    const ServerInfoProbe probe = get_server_info();
+    // 只缓存实际通过 pin 校验的 HTTPS 探测端口；未认证时保持 0，后续请求用
+    // options/47984 回退，pin 闸门仍会在发请求前拦截。
+    if (probe.https_ok && probe.https_port_used != 0) {
+        impl_->discovered_https_port = probe.https_port_used;
+    }
 }
 
 uint16_t NvHttpClient::https_port() const {
-    if (impl_->options.https_port != 0) {
-        return impl_->options.https_port;
-    }
-    return impl_->discovered_https_port != 0 ? impl_->discovered_https_port : 47984;
-}
-
-uint16_t NvHttpClient::ensure_https_port_plaintext() {
-    if (impl_->options.https_port != 0) {
-        return impl_->options.https_port;
-    }
+    // 探测里从明文 /serverinfo 学到的 HttpsPort 优先于构造时的猜测（端口-5）。
     if (impl_->discovered_https_port != 0) {
         return impl_->discovered_https_port;
     }
-    // 只走明文 /serverinfo：配对前客户端证书一定未授权，走 TLS 只会拿到 401。
-    RawResponse response =
-        impl_->request("GET", false, impl_->options.http_port, "/serverinfo", impl_->common_query(),
-                       "", "");
-    check_nv_status(response);
-    ServerInfo info = parse_server_info(response.body);
-    impl_->discovered_https_port =
-        info.https_port != 0 ? static_cast<uint16_t>(info.https_port) : 47984;
-    return impl_->discovered_https_port;
+    if (impl_->options.https_port != 0) {
+        return impl_->options.https_port;
+    }
+    return 47984;
+}
+
+uint16_t NvHttpClient::current_https_port() const {
+    return impl_->discovered_https_port != 0 ? impl_->discovered_https_port
+                                             : impl_->options.https_port;
 }
 
 ServerInfoProbe NvHttpClient::get_server_info() {
@@ -848,10 +1013,15 @@ ServerInfoProbe NvHttpClient::get_server_info() {
     }
 
     // 2) HTTPS + 客户端证书：Sunshine 只在证书通过校验时给出真实的 PairStatus/mac。
-    uint16_t port = impl_->options.https_port;
-    if (port == 0) {
-        port = probe.http_ok && probe.http.https_port != 0 ? static_cast<uint16_t>(probe.http.https_port)
-                                                          : 47984;
+    //    端口优先用刚才明文应答里公布的 HttpsPort（不可信，所以下面必须配合 pin
+    //    校验或转配对流程）；明文失败时才回退到构造时的猜测（一般是端口-5）。
+    uint16_t port = 0;
+    if (probe.http_ok && probe.http.https_port > 0 && probe.http.https_port <= 65535) {
+        port = static_cast<uint16_t>(probe.http.https_port);
+    } else if (impl_->options.https_port != 0) {
+        port = impl_->options.https_port;
+    } else {
+        port = 47984;
     }
     probe.https_port_used = port;
     try {
@@ -866,10 +1036,28 @@ ServerInfoProbe NvHttpClient::get_server_info() {
             probe.https_ok = true;
         } catch (const NvError& error) {
             probe.https_error = error.what();
+            // 走到这里说明 TLS 已经过 pin 校验（否则 enforce_server_pin 会在发请求前
+            // 抛出）。未授权的判定：
+            //   * HTTP 401/403：无论 XML 写什么都算未授权；
+            //   * HTTP 2xx + XML 401/403：算未授权/需配对；
+            //   * HTTP 500 + XML 403 等其它 HTTP 错误：只是服务端错误，不进配对。
+            const int http = error.http_status();
+            const bool http_unauthorized = http == 401 || http == 403;
+            const bool xml_unauthorized =
+                http >= 200 && http < 300 &&
+                (error.nv_status_code() == 401 || error.nv_status_code() == 403);
+            if (http_unauthorized || xml_unauthorized) {
+                probe.https_unpaired = true;
+            }
         }
     } catch (const PinMismatchError&) {
         // 指纹不一致必须让上层命令失败（退出码非 0），不能降级成“HTTPS 不可用”。
         throw;
+    } catch (const NotPairedError& error) {
+        // 该 host 没有本地 pin：TLS 无法认证。保留明文探测到的信息（HttpsPort /
+        // appversion 等），由上层进入配对流程；绝不把这次连接当成已配对。
+        probe.https_unpaired = true;
+        probe.https_error = error.what();
     } catch (const NvError& error) {
         probe.https_error = error.what();
     }
@@ -877,22 +1065,31 @@ ServerInfoProbe NvHttpClient::get_server_info() {
     if (probe.https_ok) {
         impl_->discovered_https_port = port;
     }
-    probe.server = probe.https_ok ? probe.https : probe.http;
+    // 注意：不提供“否则用明文 HTTP 结果”的回退。明文应答不可信，只能用于发现
+    // 端口与配对提示；调用方必须依据 https_ok / https_unpaired 决定配对或停止。
     return probe;
 }
 
 ServerInfo NvHttpClient::get_server_info_https() {
     // 重连只做一次 HTTPS 请求：客户端证书与端口在首次连接时已经确定，再走一遍
     // 明文探测只会多一次 TCP 往返（真机上重连时这一段耗时 10 s 以上）。
-    if (impl_->options.https_port == 0) {
-        throw NvError("HTTPS 端口未知（需要先做一次完整 /serverinfo 探测）", 0, -1, "", "");
+    uint16_t port = 0;
+    if (impl_->pair_probe_port != 0) {
+        // 配对刚成功：先用这次配对用的端口做一次已认证重读；成功后才写入缓存。
+        port = impl_->pair_probe_port;
+    } else {
+        if (impl_->options.https_port == 0 && impl_->discovered_https_port == 0) {
+            throw NvError("HTTPS 端口未知（需要先做一次完整 /serverinfo 探测）", 0, -1, "",
+                          "");
+        }
+        port = https_port();
     }
     RawResponse response =
-        impl_->request("GET", true, impl_->options.https_port, "/serverinfo",
-                       impl_->common_query(), "", "");
+        impl_->request("GET", true, port, "/serverinfo", impl_->common_query(), "", "");
     check_nv_status(response);
     ServerInfo info = parse_server_info(response.body);
-    impl_->discovered_https_port = impl_->options.https_port;
+    impl_->discovered_https_port = port;
+    impl_->pair_probe_port = 0;
     return info;
 }
 
@@ -967,13 +1164,6 @@ void NvHttpClient::cancel() {
     check_nv_status(response);
 }
 
-void NvHttpClient::unpair() {
-    // moonlight-qt 在明文 HTTP 上调用 /unpair（nvpairingmanager.cpp:279-397）。
-    RawResponse response = impl_->request("GET", false, impl_->options.http_port, "/unpair",
-                                         impl_->common_query(), "", "");
-    check_nv_status(response);
-}
-
 RawResponse NvHttpClient::get(const std::string& path, const std::string& extra_query) {
     ensure_https_port();
     std::string query = impl_->common_query();
@@ -1004,16 +1194,17 @@ PairResult NvHttpClient::pair(const std::string& pin, const std::string& device_
         throw std::runtime_error("PIN 必须是 4 位数字（Sunshine 服务端要求）");
     }
 
-    // 配对前只走明文 /serverinfo：HttpsPort 用于最后阶段，appversion 主版本决定哈希算法。
+    // 配对前只走明文 /serverinfo：appversion 主版本决定哈希算法；HttpsPort 是
+    // 第五阶段（pairchallenge）要用的端口。明文应答不可信，但第五阶段会先过 pin
+    // 校验（没有 pin 时按 TOFU 允许），并用 plaincert 与握手证书一致性做交叉验证。
     RawResponse info_response = impl_->request("GET", false, impl_->options.http_port,
                                                "/serverinfo", impl_->common_query(), "", "");
     check_nv_status(info_response);
     const ServerInfo info = parse_server_info(info_response.body);
     const uint16_t port =
-        impl_->options.https_port != 0
-            ? impl_->options.https_port
-            : (info.https_port != 0 ? static_cast<uint16_t>(info.https_port) : 47984);
-    impl_->discovered_https_port = port;
+        info.https_port > 0 && info.https_port <= 65535
+            ? static_cast<uint16_t>(info.https_port)
+            : (impl_->options.https_port != 0 ? impl_->options.https_port : 47984);
 
     PairOptions options;
     options.pin = pin;
@@ -1022,15 +1213,18 @@ PairResult NvHttpClient::pair(const std::string& pin, const std::string& device_
     options.https_port = port;
     options.server_generation = parse_int(info.appversion);
     options.pin_wait_ms = impl_->options.pin_wait_ms;
+    options.log_warn = impl_->options.log_warn;
 
-    // 前四阶段走明文 HTTP，最后阶段走 HTTPS；TLS 请求统一经过 Impl::request 的 pin 校验。
+    // 前四阶段走明文 HTTP，最后阶段走 HTTPS；TLS 请求统一经过 Impl::request 的 pin
+    // 校验。pairchallenge 是 TOFU 写 pin 的时刻：该 host 还没有 pin 时允许通过，
+    // 已存在 pin 时仍必须匹配（主机证书变了由后端自动删除旧记录并重新配对）。
     PairTransport transport = [this, port](const PairRequest& request) {
         std::string query = impl_->common_query();
         query += "&";
         query += request.query;
         RawResponse raw =
             impl_->request("GET", request.tls, request.tls ? port : impl_->options.http_port,
-                           "/pair", query, "", "", request.timeout_ms);
+                           "/pair", query, "", "", request.timeout_ms, request.tls);
         PairResponse response;
         response.http_status = raw.http_status;
         response.body = std::move(raw.body);
@@ -1038,7 +1232,13 @@ PairResult NvHttpClient::pair(const std::string& pin, const std::string& device_
         return response;
     };
 
-    return run_pairing(impl_->identity, options, transport, progress);
+    PairResult result = run_pairing(impl_->identity, options, transport, progress);
+    // 配对成功后只记“下一次重读的目标端口”，不写端口缓存：只有紧随其后的已认证
+    // HTTPS /serverinfo 重读成功，get_server_info_https() 才把它转成缓存。
+    if (result.paired) {
+        impl_->pair_probe_port = port;
+    }
+    return result;
 }
 
 }  // namespace sunshine

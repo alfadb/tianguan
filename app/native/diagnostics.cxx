@@ -1183,7 +1183,8 @@ enum ResizeSupport {
 // frame taking and input never wait for the network.
 struct SessionState {
   SessionState()
-    : port(0), protocol("vnc"), stop(false), forceReconnect(false), running(false),
+    : port(0), protocol("vnc"), stop(false),
+      forceReconnect(false), running(false),
       generation(1), phase(PhaseConnecting), releaseEpoch(0),
       needFullRequest(false), retryInMs(0), connected(false), errorCode("none"),
       desktopWidth(0), desktopHeight(0), desktopPending(false),
@@ -1244,13 +1245,8 @@ struct SessionState {
   std::mutex input;  // queued input + release epoch + pending lock sync
   std::mutex pix;    // framebuffer mirror, region, cursor, versions
   std::mutex clip;   // clipboard text
-  // Sunshine PIN slot: submitPin() stores one 4-digit PIN here and wakes the
-  // backend thread blocked in waitForPin(); the backend takes it exactly once
-  // and wipes it. It is never logged and never part of the status JSON.
-  std::mutex pin;  // pendingPin + hasPendingPin
-  std::condition_variable pinCv;
-  std::string pendingPin;      // pin
-  bool hasPendingPin = false;  // pin
+  // No client-side PIN slot: the backend generates the pairing code itself and
+  // publishes it through pairingPin (meta) only while state=pairing-required.
   // Client-initiated desktop resize. The NAPI thread only records the size; the
   // session thread is the only one that writes the request (VNC
   // CMsgWriter::writeSetDesktopSize / RDP SendMonitorLayout). At most one
@@ -1301,9 +1297,14 @@ struct SessionState {
                             //       protocol|session-taken-over (RDP only)|
                             //       pair-failed (Sunshine only)
   std::string fingerprint;  // meta
-  // Sunshine: /serverinfo appversion reported with state=pairing-required, and
-  // the /applist title that was actually launched (additive status fields).
+  // Sunshine: /serverinfo appversion and the client-generated 4-digit pairing
+  // code. Both are published only while state=pairing-required; the code is
+  // cleared when the phase leaves pairing. meta.
   std::string pairingAppVersion;  // meta
+  std::string pairingPin;         // meta: "0000".."9999", never logged
+  std::string pairingReason;      // meta: not-paired|host-revoked|
+                                  //       certificate-changed|pair-failed
+  std::string clientCertSha256;   // meta: full "AA:BB:..." client cert digest
   std::string appTitle;           // meta
 
   // Sunshine 主机光标（本地光标模式）。Sunshine 的 display_cursor 是主机进程级、
@@ -1463,13 +1464,12 @@ void setPhase(SessionState& state, int phase, const std::string& error,
   state.retryInMs = retryInMs;
   state.connected = (phase == PhaseConnected);
   state.running = (phase == PhaseConnected);
-  // A PIN only ever belongs to a pairing-required phase: leaving that phase
-  // drops the slot, so a late submitPin() can never be reused by a later
-  // attempt. Lock order is meta -> pin (waitForPin()/submitPin() take only pin).
+  // The pairing code/client fingerprint/reason are only shown in
+  // pairing-required; leaving that phase clears them.
   if (phase != PhasePairingRequired) {
-    std::lock_guard<std::mutex> pinLock(state.pin);
-    wipeString(state.pendingPin);
-    state.hasPendingPin = false;
+    state.pairingPin.clear();
+    state.pairingReason.clear();
+    state.clientCertSha256.clear();
   }
 }
 
@@ -2939,8 +2939,8 @@ void runRdpSession(const std::shared_ptr<SessionState>& state) {
 //   * resizeFrame / commitFrame mirror rdpResizeFrame / rdpCommitFrame (same
 //     BGRA mirror, same delivery union, same generation guard). They are
 //     duplicated rather than factored out so the RDP/VNC code stays untouched;
-//   * waitForPin is the only new interaction: it waits on the session's PIN
-//     slot until submitPin() fills it, the generation changes or stop is set.
+//   * setPairingCode publishes the client-generated 4-digit pairing code while
+//     the phase is pairing-required; there is no client-side PIN entry path.
 // Every one of these functions only takes one short-lived session lock, so they
 // are safe from the backend's own input thread and from common-c's callback
 // threads (the backend never calls them from a thread that holds another lock).
@@ -2972,7 +2972,8 @@ static_assert(static_cast<int>(PhasePairingRequired) ==
               "Sunshine phase mapping changed");
 
 bool sunshineHostStopRequested(void* user) {
-  return static_cast<SessionState*>(user)->stop.load();
+  SessionState& state = *static_cast<SessionState*>(user);
+  return state.stop.load();
 }
 
 int sunshineHostGeneration(void* user) {
@@ -2980,15 +2981,10 @@ int sunshineHostGeneration(void* user) {
 }
 
 // A manual reconnect must act exactly like it does on the RDP path: reconnect
-// now, and drop a PIN that belonged to the previous generation.
+// now. A fresh attempt has not launched a host session yet.
 int sunshineHostBeginAttempt(void* user, int* lastApplied) {
   SessionState& state = *static_cast<SessionState*>(user);
   state.forceReconnect = false;
-  {
-    std::lock_guard<std::mutex> lock(state.pin);
-    wipeString(state.pendingPin);
-    state.hasPendingPin = false;
-  }
   return beginAttempt(state, *lastApplied);
 }
 
@@ -3162,22 +3158,29 @@ void sunshineHostWaitForReconnect(void* user) {
   waitForReconnect(*static_cast<SessionState*>(user));
 }
 
-// pairing-required: block until submitPin() hands over a 4-digit PIN. The wait
-// is stop- and generation-aware (100 ms poll plus a condition-variable wake), so
-// closing the window or reconnecting never leaves this stuck.
-bool sunshineHostWaitForPin(void* user, int generation, std::string* pin) {
-  if (pin == nullptr) return false;
+// pairing-required: the backend publishes the 4-digit code it generated here
+// (empty clears it). The code is only displayed while the phase is
+// pairing-required; it is never logged.
+void sunshineHostSetPairingCode(void* user, int generation, const char* pin) {
   SessionState& state = *static_cast<SessionState*>(user);
-  std::unique_lock<std::mutex> lock(state.pin);
-  while (!state.stop.load() && state.generation.load() == generation) {
-    if (state.hasPendingPin) {
-      pin->swap(state.pendingPin);
-      state.hasPendingPin = false;
-      return true;
-    }
-    state.pinCv.wait_for(lock, std::chrono::milliseconds(100));
-  }
-  return false;
+  std::lock_guard<std::mutex> lock(state.meta);
+  if (state.stop || state.generation.load() != generation) return;
+  state.pairingPin = pin != nullptr ? pin : "";
+}
+
+void sunshineHostSetClientCertFingerprint(void* user, int generation,
+                                          const char* sha256) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.meta);
+  if (state.stop || state.generation.load() != generation) return;
+  state.clientCertSha256 = sha256 != nullptr ? sha256 : "";
+}
+
+void sunshineHostSetPairingReason(void* user, int generation, const char* reason) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  std::lock_guard<std::mutex> lock(state.meta);
+  if (state.stop || state.generation.load() != generation) return;
+  state.pairingReason = reason != nullptr ? reason : "";
 }
 
 void sunshineHostSetAppVersion(void* user, int generation,
@@ -3446,7 +3449,9 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
   bridge.setPhase = sunshineHostSetPhase;
   bridge.sleepUnlessStopped = sunshineHostSleepUnlessStopped;
   bridge.waitForReconnect = sunshineHostWaitForReconnect;
-  bridge.waitForPin = sunshineHostWaitForPin;
+  bridge.setPairingCode = sunshineHostSetPairingCode;
+  bridge.setPairingReason = sunshineHostSetPairingReason;
+  bridge.setClientCertFingerprint = sunshineHostSetClientCertFingerprint;
   bridge.setServerAppVersion = sunshineHostSetAppVersion;
   bridge.setAppTitle = sunshineHostSetAppTitle;
   bridge.resizeFrame = sunshineResizeFrame;
@@ -3468,12 +3473,6 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
 
   tianguan::runSunshineSession(bridge, options);
 
-  // A PIN typed while the session was closing must not survive it.
-  {
-    std::lock_guard<std::mutex> lock(state->pin);
-    wipeString(state->pendingPin);
-    state->hasPendingPin = false;
-  }
   {
     // No in-flight resize or pause can survive the session thread.
     std::lock_guard<std::mutex> lock(state->desk);
@@ -3490,6 +3489,9 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
     state->connected = false;
     state->running = false;
     state->retryInMs = 0;
+    // The pairing code/reason die with the session thread.
+    state->pairingPin.clear();
+    state->pairingReason.clear();
     if (state->phase != PhaseFailed && state->phase != PhaseTrustRequired)
       state->phase = PhaseDisconnected;
   }
@@ -3986,7 +3988,7 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   int phase = PhaseFailed;
   int retryInMs = 0;
   std::string error, errorCode, fingerprint;
-  std::string pairingAppVersion, appTitle;
+  std::string pairingAppVersion, pairingPin, pairingReason, clientCertSha256, appTitle;
   {
     std::lock_guard<std::mutex> lock(state->meta);
     phase = state->phase.load();
@@ -3995,6 +3997,9 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
     errorCode = state->errorCode;
     fingerprint = state->fingerprint;
     pairingAppVersion = state->pairingAppVersion;
+    pairingPin = state->pairingPin;
+    pairingReason = state->pairingReason;
+    clientCertSha256 = state->clientCertSha256;
     appTitle = state->appTitle;
   }
   int width = 0, height = 0, version = 0;
@@ -4120,12 +4125,18 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   out += ",\"resizeSupport\":\"";
   out += resizeSupportName(resizeSupport);
   out += "\"";
-  // Additive, Sunshine only: the user action a pairing-required session waits
-  // for. host is the endpoint already shown for the session; appVersion is the
-  // server's /serverinfo appversion (empty until the probe succeeded).
+  // Additive, Sunshine only: the client-generated pairing code the user must
+  // enter on the host's Sunshine PIN page, the full client certificate SHA-256
+  // (uppercase colon-separated) shown by the host, and why pairing was entered.
+  // host is the endpoint already shown for the session; appVersion is the
+  // server's /serverinfo appversion (empty until the probe succeeded); pin keeps
+  // leading zeros.
   if (phase == PhasePairingRequired) {
     out += ",\"pairing\":{\"host\":\"" + jsonEscape(state->host) +
-           "\",\"appVersion\":\"" + jsonEscape(pairingAppVersion) + "\"}";
+           "\",\"appVersion\":\"" + jsonEscape(pairingAppVersion) +
+           "\",\"pin\":\"" + jsonEscape(pairingPin) +
+           "\",\"clientCertSha256\":\"" + jsonEscape(clientCertSha256) +
+           "\",\"reason\":\"" + jsonEscape(pairingReason) + "\"}";
   }
   // Additive, Sunshine only: the /applist title that was actually launched
   // (the requested title may match a different app, or none at all).
@@ -4314,14 +4325,8 @@ std::string tianguan::closeSession(const std::string& sessionId) {
   // Wake a thread blocked in read(); the connect loop checks stop between
   // short polls, and the reaper waits out anything that cannot be interrupted.
   state->sock.interrupt();
-  {
-    // A Sunshine backend may be blocked in waitForPin(): drop the slot and wake
-    // it so closing never waits for the PIN poll.
-    std::lock_guard<std::mutex> lock(state->pin);
-    wipeString(state->pendingPin);
-    state->hasPendingPin = false;
-  }
-  state->pinCv.notify_all();
+  // The backend no longer blocks on a client PIN slot; stop + the reaper below
+  // are enough. The pairing code is cleared by the session-thread wrapper.
   {
     std::lock_guard<std::mutex> lock(state->input);
     state->inputs.clear();
@@ -4431,30 +4436,6 @@ std::string tianguan::forgetTrustedFingerprint(const std::string& sessionId) {
   state->fingerprint.clear();
   triggerReconnectLocked(*state);
   return "OK";
-}
-
-// Sunshine only: the PIN the server's web page shows is handed to the session
-// thread blocked in waitForPin(). Validation happens before anything is stored:
-// exactly 4 ASCII digits, an existing Sunshine session, and a session that is
-// actually in pairing-required right now. Everything else is silently ignored
-// (the boolean is the only signal the caller needs).
-bool tianguan::submitPin(const std::string& sessionId, const std::string& pin) {
-  if (pin.size() != 4) return false;
-  for (size_t i = 0; i < pin.size(); ++i) {
-    if (pin[i] < '0' || pin[i] > '9') return false;
-  }
-  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
-  if (!state) return false;
-  if (state->protocol != "sunshine") return false;
-  if (state->phase.load() != PhasePairingRequired) return false;
-  {
-    std::lock_guard<std::mutex> lock(state->pin);
-    state->pendingPin = pin;
-    state->hasPendingPin = true;
-  }
-  // notify outside the lock so a woken waiter cannot immediately block on it.
-  state->pinCv.notify_all();
-  return true;
 }
 
 // Sunshine only: hide/show the host's cursor. Sunshine draws the cursor inside

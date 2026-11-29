@@ -4,7 +4,7 @@
  *
  *  - left: single-level group column (全部 / groups / 未分组);
  *  - right: connection cards (name, host:port, status, last-connected time,
- *    primary action + more menu 重连/新建会话/编辑/复制/移组/删除);
+ *    primary action + more menu 重连/新建会话/断开/编辑/复制/移组/删除);
  *  - top: search (name + host:port) and 新建连接;
  *  - new/edit form overlay: 名称/协议(VNC|RDP|Sunshine)/地址/端口/[RDP 用户名/域]/
  *    [Sunshine 应用名 + 画质档位/自定义宽高帧率码率编码]/分组/
@@ -369,26 +369,21 @@ struct ConnectionCard {
         .alignItems(HorizontalAlign.Start)
       }
 
-      // Fingerprint changed since it was trusted: tell the user both values and
-      // offer a re-confirmation. Resetting only makes the server show its
-      // fingerprint again; nothing is trusted until 确认并信任 is pressed.
-      // Sunshine is different: its server certificate is pinned natively during
-      // pairing, so 重新确认指纹 does not apply (and this version has no NAPI to
-      // clear that pin) — only the native reason is shown.
+      // Legacy fingerprint mismatch. Sunshine now recovers automatically, so
+      // its card shows one informational line and no action; VNC/RDP keep the
+      // interactive trust re-confirmation flow.
       if (this.view.statusKind === 'failed' &&
           this.view.statusErrorCode === 'fingerprint-mismatch') {
         Column({ space: 8 }) {
-          Text(this.view.protocol === 'sunshine'
-            ? 'Sunshine 的配对证书与已配对记录不一致，已拒绝连接'
-            : '服务端指纹与已信任值不一致，已拒绝连接')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.danger'))
           if (this.view.protocol === 'sunshine') {
-            Text('Sunshine 会在配对时固定服务端证书，本机无法在应用内重置该记录。请在主机端删除本客户端的配对后重试。')
+            Text('主机证书已变化，正在准备重新配对…')
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))
           } else {
+            Text('服务端指纹与已信任值不一致，已拒绝连接')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.danger'))
             Text('已信任：' + (this.view.mismatchTrusted.length > 0
               ? this.view.mismatchTrusted : '（未取到）'))
               .fontSize(12)
@@ -620,9 +615,9 @@ struct Index {
         };
       }
       if (state === SESSION_STATE_PAIRING_REQUIRED) {
-        // Sunshine is waiting for the PIN from the server's web page. Not a
-        // failure: the session window shows the PIN panel and connecting
-        // finishes without a reconnect.
+        // Sunshine is waiting for the user to enter the client-generated code
+        // on the server's web page. Not a failure: the session window shows the
+        // pairing-code panel and connecting finishes without a reconnect.
         return {
           kind: 'pairing', label: '需要配对', count: sessions.length,
           fingerprint: '', errorCode: ''
@@ -1552,9 +1547,9 @@ struct Index {
       this.connectingRdpKeys.add(rdpKey);
     }
     try {
-      // Sunshine never asks for a password (the PIN pairing replaces it), so it
-      // skips the whole password gate — including the key-store read: it must
-      // never touch the VNC/RDP password store.
+      // Sunshine never asks for a password (the pairing-code flow replaces it),
+      // so it skips the whole password gate — including the key-store read: it
+      // must never touch the VNC/RDP password store.
       const sunshine = entry.protocol === 'sunshine';
       let password = explicitPassword;
       if (!sunshine) {
@@ -1704,9 +1699,15 @@ struct Index {
       case SESSION_ERROR_SESSION_TAKEN_OVER:
         return '该账号的会话已被别的连接接管。在远端注销被接管的会话，或直接点「重连」即可重新连接。';
       case 'pair-failed':
-        // Sunshine only; normal retry happens inside the PIN panel without a
-        // reconnect, this text is the fallback when the session really failed.
-        return '配对失败：PIN 不正确或已过期，请重试';
+        // Sunshine only; the native side already generated a new code inside
+        // the pairing panel, this text is the fallback when the session really
+        // failed. For the host-rejection case show the native error verbatim
+        // plus the retry-once warning: a new code cannot help until all of this
+        // device's host records are removed.
+        return session.errorText.indexOf('重复配对记录') >= 0
+          ? session.errorText + ' ' +
+            '这是 Sunshine 2026.9xx 的已知问题：请在主机网页端「PIN」页删除本设备的全部记录后只重试一次，每重试一次主机都会新增一条记录'
+          : '配对失败：PIN 不正确或已过期，已更换新的配对码，请重新输入';
       default:
         return '连接失败';
     }
@@ -1775,7 +1776,10 @@ struct Index {
         this.showHint('密码错误，请重新输入密码', true);
       }
     } else {
-      const detail = session.errorText.length > 0 ? '（' + session.errorText + '）' : '';
+      // reasonOf() may already be the native error verbatim (host-lock
+      // guidance): do not append the same text twice.
+      const detail = session.errorText.length > 0 &&
+        reason.indexOf(session.errorText) < 0 ? '（' + session.errorText + '）' : '';
       const hint = reason === '连接失败' ? '连接失败' + detail : '连接失败：' + reason + detail;
       this.showHint(hint, true);
     }

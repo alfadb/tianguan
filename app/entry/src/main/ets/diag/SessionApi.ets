@@ -66,10 +66,29 @@ export interface SessionOptions {
 
 /** Sunshine pairing info attached to state="pairing-required". */
 export interface PairingInfo {
-  /** Host whose Sunshine web page shows the PIN. */
+  /** Host whose Sunshine web page accepts the generated pairing code. */
   host: string;
   /** Sunshine appversion reported by /serverinfo. */
   appVersion: string;
+  /**
+   * Client-generated 4-digit pairing code the user enters on the host's web
+   * page. It is a string so leading zeros survive; it may be absent on the
+   * first pairing-required poll while the code is still being generated.
+   */
+  pin?: string;
+  /**
+   * Full SHA-256 fingerprint of this client's certificate. Present only while
+   * state="pairing-required"; the host-rejection error text shows its first 16
+   * characters, this full value is for the host-side cleanup flow.
+   */
+  clientCertSha256?: string;
+  /**
+   * Why the backend entered pairing. 'not-paired' = first pairing;
+   * 'host-revoked' = the host removed this device; 'certificate-changed' = the
+   * host certificate no longer matches the pinned one (automatic recovery);
+   * 'pair-failed' = the previous attempt failed and a new code was generated.
+   */
+  reason?: 'not-paired' | 'host-revoked' | 'certificate-changed' | 'pair-failed';
 }
 
 /** Sunshine: the size the backend restarts the stream at (status.resize). */
@@ -123,8 +142,9 @@ export interface SessionStatus {
    */
   resize?: ResizeInfo;
   /**
-   * Sunshine only: present while the session waits for the 4-digit PIN shown by
-   * the server's web page (state="pairing-required").
+   * Sunshine only: present while the session waits for the user to enter the
+   * client-generated pairing code on the host's web page
+   * (state="pairing-required"). pairing.pin may be absent for the first poll.
    */
   pairing?: PairingInfo;
   /**
@@ -188,7 +208,7 @@ export const SESSION_STATE_DISCONNECTED: string = 'disconnected';
 export const SESSION_STATE_FAILED: string = 'failed';
 export const SESSION_STATE_TRUST_REQUIRED: string = 'trust-required';
 export const SESSION_STATE_RECONNECTING: string = 'reconnecting';
-/** Sunshine only: waiting for the web page's 4-digit PIN (submitPin). */
+/** Sunshine only: waiting for the user to enter the client-generated pairing code. */
 export const SESSION_STATE_PAIRING_REQUIRED: string = 'pairing-required';
 
 /**
@@ -199,9 +219,10 @@ export const SESSION_STATE_PAIRING_REQUIRED: string = 'pairing-required';
 export const SESSION_ERROR_SESSION_TAKEN_OVER: string = 'session-taken-over';
 
 /**
- * Sunshine only: the previous pairing attempt failed (wrong PIN or the web page
- * did not confirm in time). The state stays "pairing-required", so a new PIN
- * can be submitted without reconnecting.
+ * Sunshine only: the previous pairing attempt failed (wrong code or the web
+ * page did not confirm within 5 minutes). The state stays "pairing-required"
+ * and the native side generates a new code, so the UI only has to refresh the
+ * displayed pairing.pin; no reconnect and no submit call is needed.
  */
 export const SESSION_ERROR_PAIR_FAILED: string = 'pair-failed';
 
@@ -380,11 +401,19 @@ export function sessionStatus(sessionId: string): SessionStatus | undefined {
   }
 }
 
-export function reconnectSession(sessionId: string): void {
+/**
+ * Asks the session to reconnect immediately (the native generation counter
+ * increments). Returns true when the native call accepted the request ("OK");
+ * false for an unknown session ("INVALID_SESSION") or when the call throws.
+ * Callers that only want to fire the request may ignore the result; callers
+ * that report success to the user must check it.
+ */
+export function reconnectSession(sessionId: string): boolean {
   try {
-    diag.reconnectSession(sessionId);
+    return diag.reconnectSession(sessionId) === 'OK';
   } catch (error) {
     warn('reconnectSession', error);
+    return false;
   }
 }
 
@@ -403,22 +432,6 @@ export function forgetTrustedFingerprint(sessionId: string): string {
   } catch (error) {
     warn('forgetTrustedFingerprint', error);
     return '';
-  }
-}
-
-/**
- * Sunshine only: hands the 4-digit PIN shown by the server's web page to a
- * session whose state is "pairing-required". Synchronous boolean: true when the
- * PIN entered that session's slot (the backend takes it once and clears it),
- * false for an unknown/non-Sunshine session, a session not waiting for a PIN,
- * or a value that is not exactly 4 ASCII digits. Never logged.
- */
-export function submitPin(sessionId: string, pin: string): boolean {
-  try {
-    return diag.submitPin(sessionId, pin) === true;
-  } catch (error) {
-    warn('submitPin', error);
-    return false;
   }
 }
 

@@ -5,9 +5,12 @@
 // 一次连接尝试（每个 generation 一个，结构对齐 rdp_backend.cxx）：
 //
 //   beginAttempt -> connecting -> load_or_create_identity(state_dir)
-//     -> NvHttpClient(http_port=会话端口, https_port=端口-5)
-//     -> get_server_info()：指纹不一致 -> failed/fingerprint-mismatch；
-//        pair_status != 1 -> pairing-required ->（等 UI 提交 PIN）-> /pair
+//     -> NvHttpClient(http_port=会话端口, https_port=端口-5 仅作明文缺失时的回退)
+//     -> get_server_info()：明文 HttpsPort 优先；该 host 无 pin / 主机撤销本机 /
+//        主机证书变化 -> 自动恢复：删除本地 pin、为该 host 轮换客户端证书、
+//        生成并展示 4 位配对码 -> /pair（用户到主机网页输入同码）；每次自动换码
+//        重试都再换一张证书，主机上上次失败留下的记录属于旧证书。
+//        pair_status==1 但本地没有 pin -> 视为未配对（不信任主机的自述）
 //     -> get_app_list()：按标题匹配 -> /launch（mode=WxHxFPS，拿 rikey/rikeyid）
 //     -> LiStartConnection()（视频/音频/连接回调 + 输入线程）
 //     -> 连上 -> 等终止/停止/换代 -> LiStopConnection -> 退避重连
@@ -987,6 +990,23 @@ bool containsIgnoreCase(const std::string& haystack, const std::string& needle) 
   return false;
 }
 
+// 主机网页/诊断用短指纹：取完整 SHA-256 的前 16 个十六进制字符，按字节冒号分隔、
+// 大写。完整指纹本身已是 "AA:BB:..." 形式。
+std::string shortCertFingerprint(const std::string& full) {
+  std::string hex;
+  for (size_t i = 0; i < full.size(); ++i) {
+    if (full[i] != ':') hex.push_back(full[i]);
+  }
+  if (hex.size() < 16) return std::string();
+  std::string out;
+  out.reserve(23);
+  for (size_t i = 0; i < 16; ++i) {
+    if (i != 0 && (i % 2) == 0) out.push_back(':');
+    out.push_back(hex[i]);
+  }
+  return out;
+}
+
 // 按标题不区分大小写「包含」匹配；没有匹配时用第一个应用。
 const tg::sunshine::AppInfo* pickApp(
     const std::vector<tg::sunshine::AppInfo>& apps, const std::string& wanted) {
@@ -1035,6 +1055,8 @@ tg::sunshine::NvHttpClient::Options makeClientOptions(
   clientOptions.io_timeout_ms = timeoutMs;
   // getservercert 阶段服务端会挂起到网页端提交 PIN，单独给 5 分钟（不随重连缩短）。
   clientOptions.pin_wait_ms = 300000;
+  // pin 迁移/提交与并发写者冲突时的 W 级日志出口（nvhttp 内部没有自己的日志设施）。
+  clientOptions.log_warn = [](const std::string& line) { logWarn(line); };
   return clientOptions;
 }
 
@@ -1070,8 +1092,9 @@ bool launchAlreadyRunning(const tg::sunshine::NvError& error) {
          containsIgnoreCase(error.what(), "already running");
 }
 
-// /cancel 尽力而为：服务端可能已经自行清理，失败只记日志，不让会话失败。
-void cancelServerSession(tg::sunshine::NvHttpClient& client) {
+// 尽力清理（停止/收尾路径）：服务端可能已经自行清理，任何失败只记日志，绝不让
+// 异常逃出会话线程。
+void cancelServerSessionBestEffort(tg::sunshine::NvHttpClient& client) {
   try {
     client.cancel();
     logWarn("sunshine: host session cancelled");
@@ -1081,11 +1104,46 @@ void cancelServerSession(tg::sunshine::NvHttpClient& client) {
   }
 }
 
-// 轮询 /serverinfo 直到服务端空闲：间隔 500ms、按 deadline 最多 10 秒（用时间而
-// 不是次数截止，单次探测自己也可能因为网络慢而耗时）。
-// 返回 false 表示被 stop 或换代打断，调用方应立即结束本次尝试；返回 true 表示
-// 轮询结束——即使超时也继续 /launch（state 标记可能滞后，真正的失败由调用方的
-// 「已经有一个在运行」兜底再处理一次）。
+// 构造一次尝试的 NvHttpClient，并把实际使用的客户端证书指纹发布给状态 JSON。
+// 按主机身份（identity-<host 编码>.crt/.key）在构造函数里自动选用；自动配对
+// 每次轮换身份后都必须重建 client，TLS 客户端证书与 clientcert 参数才会同源。
+std::unique_ptr<tg::sunshine::NvHttpClient> createSunshineClient(
+    const SunshineHost& host, const SunshineOptions& options, int generation,
+    uint16_t httpsPort, int timeoutMs) {
+  std::unique_ptr<tg::sunshine::NvHttpClient> client(
+      new tg::sunshine::NvHttpClient(makeClientOptions(options, httpsPort, timeoutMs)));
+  if (host.setClientCertFingerprint != nullptr) {
+    std::string fingerprint;
+    try {
+      fingerprint =
+          tg::sunshine::summarize_identity(client->identity()).sha256_fingerprint;
+    } catch (...) {
+      fingerprint.clear();
+    }
+    host.setClientCertFingerprint(host.user, generation, fingerprint.c_str());
+  }
+  return client;
+}
+
+// 主动取消（cancelAndStartApp、暂停/resize 的失败回退）：认证类别必须原样上抛；
+// 其它失败返回 false，调用方必须停止后续 resume/launch，不得进入重启分支。
+bool cancelServerSessionActive(tg::sunshine::NvHttpClient& client) {
+  try {
+    client.cancel();
+    logWarn("sunshine: host session cancelled");
+    return true;
+  } catch (const tg::sunshine::PinAuthError&) {
+    throw;  // 缺 pin / 指纹不符：保留类别，外层进入配对/指纹恢复界面
+  } catch (const std::exception& error) {
+    logWarn(std::string("sunshine cancel failed: ") + error.what());
+    return false;
+  }
+}
+
+// 轮询已认证的 HTTPS /serverinfo 直到服务端空闲：间隔 500ms、按 deadline 最多
+// 10 秒（用时间而不是次数截止，单次探测自己也可能因为网络慢而耗时）。
+// 返回 false 表示被 stop/换代打断、HTTPS 刷新失败，或 10 秒后仍 BUSY（未确认
+// 空闲）。这些都要求停止本次控制操作，绝不拿明文或陈旧状态去 cancel/launch。
 bool waitServerFree(tg::sunshine::NvHttpClient& client, const SunshineHost& host,
                     int generation, tg::sunshine::ServerInfo* info) {
   const std::chrono::steady_clock::time_point deadline =
@@ -1095,17 +1153,25 @@ bool waitServerFree(tg::sunshine::NvHttpClient& client, const SunshineHost& host
     if (host.generation != nullptr && host.generation(host.user) != generation)
       return false;
     try {
-      *info = client.get_server_info().server;
+      *info = client.get_server_info_https();
     } catch (const tg::sunshine::PinMismatchError&) {
       // 指纹不一致必须让整次连接失败，不能在这里被当成瞬时错误吞掉。
       throw;
+    } catch (const tg::sunshine::NotPairedError&) {
+      // 缺 pin 同属认证失败：保留类别，由外层进入配对界面。
+      throw;
     } catch (const std::exception& error) {
-      logDebug(std::string("sunshine serverinfo poll failed (ignored): ") + error.what());
+      logWarn(std::string("sunshine: authenticated serverinfo refresh failed; "
+                          "stopping this control operation: ") +
+              error.what());
+      return false;
     }
     if (!serverBusy(*info)) return true;
     if (!host.sleepUnlessStopped(host.user, 500)) return false;
   }
-  return true;
+  logWarn("sunshine: host still busy after 10 s; not confirmed idle, stopping this "
+          "control operation");
+  return false;
 }
 
 // 分辨率跟随的续播（/resume）重试：停流后主机要先拆掉旧会话才会处理 /resume，
@@ -1176,6 +1242,8 @@ ResumeRetryOutcome resumeWithRetry(const SunshineHost& host, int generation,
       return ResumeRetryOk;
     } catch (const tg::sunshine::PinMismatchError&) {
       throw;  // 指纹不一致由调用边界处理（绝不降级为 cancel + launch）
+    } catch (const tg::sunshine::NotPairedError&) {
+      throw;  // 缺 pin 同属认证失败：保留类别，外层进入配对界面
     } catch (const std::exception& error) {
       // 终审第 3 项：请求在飞的时候 stop/换代发生，这次异常不属于本代，
       // 直接丢弃（调用方按 stop/换代处理），不进入重试或 cancel+launch。
@@ -1239,7 +1307,9 @@ ResumeStreamOutcome resumeStoppedStream(
     const uint16_t httpsPort =
         savedHttpsPort != 0
             ? savedHttpsPort
-            : (current.port > 5 ? static_cast<uint16_t>(current.port - 5) : 0);
+            : (current.port > 5 && current.port - 5 <= 65535
+                   ? static_cast<uint16_t>(current.port - 5)
+                   : 0);
     std::unique_ptr<tg::sunshine::NvHttpClient> resumeClient(
         new tg::sunshine::NvHttpClient(
             makeClientOptions(current, httpsPort, 15000)));
@@ -1279,6 +1349,8 @@ ResumeStreamOutcome resumeStoppedStream(
     return ResumeStreamOk;
   } catch (const tg::sunshine::PinMismatchError&) {
     throw;
+  } catch (const tg::sunshine::NotPairedError&) {
+    throw;  // 缺 pin 同属认证失败：保留类别，外层进入配对界面
   } catch (const std::exception& error) {
     // 异常出口先复核归属与意图，再决定是否记「失败并回退」。
     if (host.stopRequested(host.user)) return ResumeStreamStopped;
@@ -1309,7 +1381,11 @@ bool cancelAndStartApp(tg::sunshine::NvHttpClient& client, const SunshineHost& h
     logWarn("sunshine: application is in the background; not cancelling or launching");
     return false;
   }
-  cancelServerSession(client);
+  if (!cancelServerSessionActive(client)) {
+    // 主动 cancel 失败：主机可能仍持有旧会话，停止后续 resume/launch。
+    logWarn("sunshine: cancel failed; not continuing with resume/launch");
+    return false;
+  }
   if (!waitServerFree(client, host, generation, &info)) return false;
   if (host.appInBackground != nullptr && host.appInBackground(host.user)) {
     logWarn("sunshine: application went to the background while waiting; not launching");
@@ -1357,15 +1433,20 @@ PickLaunchOutcome pickAndLaunchApp(
   int busyRetry = 0;
   int appRefresh = 0;
   for (;;) {
-    // 配对前那次 /serverinfo 可能已过期：忙时重新读一次再决定 resume/cancel。
+    // 配对前那次 /serverinfo 可能已过期：忙时只用已认证 HTTPS 重新读一次再决定
+    // resume/cancel。刷新失败则停止本次控制操作（尤其不能用明文状态去 cancel）。
     if (serverBusy(*info)) {
       try {
-        *info = client.get_server_info().server;
+        *info = client.get_server_info_https();
       } catch (const tg::sunshine::PinMismatchError&) {
         throw;
+      } catch (const tg::sunshine::NotPairedError&) {
+        throw;  // 缺 pin：保留类别，外层进入配对界面
       } catch (const std::exception& error) {
-        logWarn(std::string("sunshine serverinfo refresh failed (ignored): ") +
+        logWarn(std::string("sunshine: authenticated serverinfo refresh failed; "
+                            "stopping this control operation: ") +
                 error.what());
+        return PickLaunchAborted;
       }
     }
     *resumed = serverBusy(*info) && info->current_game == *cachedAppId;
@@ -2175,6 +2256,9 @@ ProbeOutcome probeHttpsWithRetry(const SunshineHost& host, int generation,
   const std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(60);
   int tries = 0;
+  // 缓存端口连续失败时给一次有界的重新发现机会：明文探测重新拿 HttpsPort，并用
+  // pin 校验的 HTTPS 确认。只做一次，避免长期停在 network 重试。
+  bool rediscovered = false;
   for (;;) {
     if (host.stopRequested(host.user)) return ProbeStopped;
     if (host.generation != nullptr && host.generation(host.user) != generation)
@@ -2186,10 +2270,20 @@ ProbeOutcome probeHttpsWithRetry(const SunshineHost& host, int generation,
         logWarn(formatText("sunshine: HTTPS serverinfo succeeded after %d retries", tries));
       return ProbeOk;
     } catch (const tg::sunshine::PinMismatchError&) {
-      throw;  // 指纹不一致：确定性失败，外层按 failed/fingerprint-mismatch 处理
+      throw;  // 指纹不一致：交给外层统一自动恢复（删记录 -> 换证书 -> 重新配对）
+    } catch (const tg::sunshine::NotPairedError&) {
+      // 该 host 在本机没有 pin：快路径无法认证，补一次完整探测（明文拿 HttpsPort 与
+      // appversion）后进入配对流程。
+      return ProbeNeedPair;
     } catch (const tg::sunshine::NvError& error) {
-      if (error.http_status() == 401 || error.http_status() == 403)
-        return ProbeNeedPair;
+      // 未授权：HTTP 401/403，或 HTTP 2xx + XML status_code 401/403。
+      // HTTP 500 + XML 403 只是服务端错误，不转配对。
+      const int http = error.http_status();
+      const bool http_unauthorized = http == 401 || http == 403;
+      const bool xml_unauthorized =
+          http >= 200 && http < 300 &&
+          (error.nv_status_code() == 401 || error.nv_status_code() == 403);
+      if (http_unauthorized || xml_unauthorized) return ProbeNeedPair;
       errorText = error.what();
     } catch (const std::exception& error) {
       errorText = error.what();
@@ -2201,6 +2295,29 @@ ProbeOutcome probeHttpsWithRetry(const SunshineHost& host, int generation,
       throw tg::sunshine::NvError(
           "60 秒内无法连接 Sunshine 服务端（" + errorText + "）", 0, -1, "", "");
     }
+    if (!rediscovered && tries >= 3) {
+      rediscovered = true;
+      logWarn("sunshine: cached HTTPS port keeps failing; rediscovering the server");
+      try {
+        const tg::sunshine::ServerInfoProbe full = client.get_server_info();
+        if (full.https_ok) {
+          *info = full.https;
+          logWarn(formatText("sunshine: rediscovered HTTPS serverinfo on port %u",
+                             static_cast<unsigned>(client.current_https_port())));
+          return ProbeOk;
+        }
+        if (full.https_unpaired) return ProbeNeedPair;
+        errorText = full.http_ok ? std::string("HTTPS serverinfo unavailable")
+                                 : (!full.http_error.empty() ? full.http_error
+                                                             : full.https_error);
+      } catch (const tg::sunshine::PinMismatchError&) {
+        throw;
+      } catch (const tg::sunshine::NotPairedError&) {
+        return ProbeNeedPair;
+      } catch (const std::exception& error) {
+        errorText = error.what();
+      }
+    }
     logWarn(formatText(
         "sunshine: serverinfo probe failed (try %d): %s; retry in 1000 ms", tries,
         errorText.c_str()));
@@ -2209,6 +2326,10 @@ ProbeOutcome probeHttpsWithRetry(const SunshineHost& host, int generation,
 }
 
 void runSunshineSession(const SunshineHost& host, const SunshineOptions& options) {
+  // 最后防线：runSunshineSession 从会话线程入口直接调用，任何异常逃出都会让
+  // std::thread std::terminate。循环体内的正常路径由循环末尾的 catch 链按认证/
+  // 网络类别映射；这里只兜住循环之外（例如主机回调自身抛锁异常）的残余路径。
+  try {
   // 缺少状态目录属于配置错误：会话进入 failed/protocol 并等用户重连，绝不落到 VNC
   // 循环上（端口和握手完全不同）。
   if (options.stateDir.empty()) {
@@ -2228,13 +2349,20 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   const int baseBitrate = options.bitrate;
   int lastApplied = 0;
   int backoffMs = 1000;
-  int transportPairFailures = 0;
   // 「主机结束串流且本次会话从未有画面」的连续自动重连次数（最多 3 次）。
   int autoReconnects = 0;
   // 首次连接与重连分开对待：首次走完整 /serverinfo（明文探测 HttpsPort + HTTPS，
   // 10 s 超时）；之后直接用学到/缓存的值走 HTTPS 快路径（4 s 超时）。
   bool firstAttempt = true;
   uint16_t savedHttpsPort = 0;
+  // 自动恢复的配对原因：PinMismatchError 的 catch 在删除旧记录后把它置为
+  // "certificate-changed"，下一次尝试进入配对时覆盖“从当前状态推断”的原因。
+  std::string pendingPairReason;
+  // 本次恢复前本地是否真的有过该 host 的 pin（PinMismatch 路径在 catch 里已经
+  // 删掉了记录，has_server_pin 看不到，只能在这里记住）。
+  bool pendingHadLocalPin = false;
+  // 连续「服务端证书与本地记录不一致」的自动恢复次数（有界，防病态主机死循环）。
+  int certificateChangedRecoveries = 0;
   // 本会话缓存的目标应用（首次 /applist 匹配结果）。重连不再拉 /applist，
   // 除非 /launch 用缓存 ID 报 404（应用列表变了）才重拉一次。
   int cachedAppId = 0;
@@ -2276,6 +2404,11 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   // 客户端跨迭代保留：续播路径不重建它（后续的 cancel/launch 还要用）。
   std::unique_ptr<tg::sunshine::NvHttpClient> client;
   while (!host.stopRequested(host.user)) {
+    // 整个循环体（含后台闸门、暂停等待/续播、凭据校验与各次控制面）都在同一个
+    // try 内：active cancel / resumeStoppedStream / 主机回调抛出的任何异常都由
+    // 循环末尾的 catch 链统一映射，绝不让异常逃出会话线程（std::thread 会
+    // std::terminate）。
+    try {
     // 终审第 1 项：应用在后台时不发起任何新的控制面/串流尝试（更不允许在
     // 后台 cancel+launch）。回前台后再继续；已有串流的暂停由 runMediaStream
     // 的等待循环处理，暂停中的续播由下面的 pausedWaiting 处理。
@@ -2284,7 +2417,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           "sunshine: application is in the background; deferring the stream "
           "attempt");
       if (!host.waitForForeground(host.user)) {
-        if (launched && client != nullptr) cancelServerSession(*client);
+        if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
         break;
       }
       logWarn(
@@ -2308,7 +2441,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           logWarn(
               "sunshine: session closed while the stream was paused; cancelling "
               "the host session");
-          if (launched && client != nullptr) cancelServerSession(*client);
+          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          launched = false;
           break;
         }
         logWarn(
@@ -2340,13 +2474,14 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             host, generation, current, savedHttpsPort, pauseResumeOptions,
             "paused stream", "正在恢复串流…", &pausedResumeLaunch);
       } catch (const tg::sunshine::PinMismatchError& error) {
-        // 与主循环相同的指纹终态：先裁决 stop/换代，有效代才进入
-        // failed/fingerprint-mismatch；绝不降级为 cancel + launch。
+        // 主机证书变了：不再停在指纹终态，直接走自动恢复（删除本地旧记录，
+        // 下一轮会换一张新的客户端证书并重新配对）。暂停中的主机会话先尽力 cancel。
         if (host.stopRequested(host.user)) {
           logWarn(
               "sunshine: session closed during a paused resume with a certificate "
               "mismatch; cancelling the host session");
-          if (launched && client != nullptr) cancelServerSession(*client);
+          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          launched = false;
           break;
         }
         if (resumeGenerationExpired(host, generation)) {
@@ -2357,24 +2492,68 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           continue;
         }
         pausedWaiting = false;
-        // 本次尝试已经 /launch 过（暂停续播必然如此）：进入 failed 前按既有
-        // 「走到过 /launch 就尽力 cancel」规则通知主机结束会话。证书已换时
-        // 这次 cancel 多半也会失败；cancelServerSession 内部吞掉并打日志。
         if (launched && client != nullptr) {
           logWarn(
               "sunshine: certificate mismatch during a paused resume; cancelling "
               "the host session (best effort)");
-          cancelServerSession(*client);
+          cancelServerSessionBestEffort(*client);
         }
-        setHostPhase(host, SunshinePhaseFailed,
-                     std::string("服务端证书指纹与已配对记录不一致，需要重新配对（") +
-                         error.what() + "）",
-                     "fingerprint-mismatch", 0);
-        host.waitForReconnect(host.user);
+        launched = false;
+        size_t removed = 0;
+        std::string conflict;
+        try {
+          tg::sunshine::forget_server_pin(current.stateDir, current.host, &removed,
+                                          &conflict);
+        } catch (const std::exception& dropError) {
+          conflict = dropError.what();
+        }
+        if (!conflict.empty()) {
+          setHostPhase(host, SunshinePhaseFailed,
+                       std::string("无法清理本地配对记录（需人工处理）：") + conflict,
+                       "protocol", 0);
+          host.waitForReconnect(host.user);
+          continue;
+        }
+        if (++certificateChangedRecoveries > 3) {
+          // 有界：主机证书在四次自动恢复内仍与刚固定的记录不一致。旧记录已删，
+          // 用户重新连接会重新配对（不是 manual forget，也不是终态等待）。
+          setHostPhase(host, SunshinePhaseFailed,
+                       std::string("主机证书反复变化，无法自动恢复（") + error.what() +
+                           "）；请检查主机后重新连接",
+                       "protocol", 0);
+          host.waitForReconnect(host.user);
+          continue;
+        }
+        pendingPairReason = "certificate-changed";
+        pendingHadLocalPin = true;
+        logWarn(formatText(
+            "sunshine: server certificate changed for host %s; automatic re-pairing",
+            current.host.c_str()));
+        setHostPhase(host, SunshinePhasePairingRequired,
+                     "主机证书已变化，正在自动重新配对", "none", 0);
+        continue;
+      } catch (const tg::sunshine::NotPairedError&) {
+        // 缺 pin（例如同一 host 的另一个会话刚完成恢复）：停止暂停续播，进入配对；
+        // 尽力 cancel 只记日志，绝不回退 cancel + launch。
         if (host.stopRequested(host.user)) {
-          if (launched && client != nullptr) cancelServerSession(*client);
+          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          launched = false;
           break;
         }
+        if (resumeGenerationExpired(host, generation)) {
+          logWarn(
+              "sunshine: not-paired error on an old generation while resuming a "
+              "paused stream; discarding");
+          pausedWaiting = false;
+          continue;
+        }
+        pausedWaiting = false;
+        if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+        launched = false;
+        pendingPairReason = "not-paired";
+        setHostPhase(host, SunshinePhasePairingRequired,
+                     "该主机尚未配对（本机没有可信证书），将自动生成配对码",
+                     "none", 0);
         continue;
       } catch (const std::exception& error) {
         // 兜底：暂停分支的其它异常也绝不能逃出会话线程入口。
@@ -2382,7 +2561,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             formatText("Sunshine 会话错误：%s", error.what());
         logWarn(message);
         if (host.stopRequested(host.user)) {
-          if (launched && client != nullptr) cancelServerSession(*client);
+          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
           break;
         }
         pausedWaiting = false;
@@ -2390,7 +2569,7 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
                      backoffMs);
         if (!host.sleepUnlessStopped(host.user, backoffMs)) {
           if (host.stopRequested(host.user)) {
-            if (launched && client != nullptr) cancelServerSession(*client);
+            if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
             break;
           }
         }
@@ -2429,7 +2608,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         logWarn(
             "sunshine: session closed while resuming the paused stream; "
             "cancelling the host session");
-        if (launched && client != nullptr) cancelServerSession(*client);
+        if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+        launched = false;
         break;
       }
       if (pauseResume == ResumeStreamRestarted) {
@@ -2447,8 +2627,23 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
         continue;
       }
-      if (launched && client != nullptr) cancelServerSession(*client);
+      // 先退出暂停等待状态：即使下面的主动 cancel 抛出认证异常，外层 catch 的
+      // continue 也会进入新的探测/配对 attempt，而不是再次回到“已暂停”等待。
       pausedWaiting = false;
+      if (launched && client != nullptr && !cancelServerSessionActive(*client)) {
+        // 主动 cancel 失败：不得进入暂停续播的重启分支，停止本次操作。
+        logWarn(
+            "sunshine: cancel failed after the paused resume; stopping this control "
+            "operation");
+        setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接", "network",
+                     backoffMs);
+        if (!host.sleepUnlessStopped(host.user, backoffMs)) {
+          if (host.stopRequested(host.user)) break;
+        }
+        backoffMs = std::min(backoffMs * 2, 4000);
+        continue;
+      }
+      launched = false;
       resizeContinuation = true;
       continuationTag = "pause";
       continue;
@@ -2480,7 +2675,6 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
     if (autoReconnects == 0 && !continuation)
       setHostPhase(host, SunshinePhaseConnecting, "", "none", 0);
 
-    try {
       // 本次尝试要用的服务端信息与 launch 结果。分辨率调整的续播（/resume 已在
       // 上一次迭代末尾拿到新的 sessionUrl0/rikey）直接复用，跳过整段控制面。
       tg::sunshine::ServerInfo info;
@@ -2509,26 +2703,33 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       logDebug(formatText("sunshine identity ready (created_now=%d)",
                           identity.created_now ? 1 : 0));
 
-      // 2. nvhttp 客户端：http_port = 会话端口；首次连接按「端口-5」猜 HTTPS 端口，
-      //    重连直接复用上次成功探测到的端口。
+      // 2. nvhttp 客户端：http_port = 会话端口；首连的 HTTPS 端口先按「端口-5」
+      //    猜一个只作回退，真正的端口由本次明文 /serverinfo 的 HttpsPort 优先决定
+      //    （get_server_info 内部），重连则复用上次成功探测到的端口。
+      //    构造时自动选用按主机身份（identity-<host 编码>.crt/.key，存在时）或
+      //    全局身份；自动配对轮换身份后会重建 client。
       const int probeTimeoutMs = firstAttempt ? 10000 : 5000;
       uint16_t httpsPort = savedHttpsPort != 0
                                ? savedHttpsPort
-                               : (options.port > 5
+                               : (options.port > 5 && options.port - 5 <= 65535
                                       ? static_cast<uint16_t>(options.port - 5)
                                       : 0);
-      client.reset(new tg::sunshine::NvHttpClient(
-          makeClientOptions(current, httpsPort, probeTimeoutMs)));
+      // 客户端证书 SHA-256（完整大写冒号分隔）由 createSunshineClient 在构造后
+      // 立即发布：pairing-required 状态 JSON 与第五阶段 401 指引文案共用实际身份。
+      client = createSunshineClient(host, current, generation, httpsPort,
+                                    probeTimeoutMs);
 
-      // 3. /serverinfo。首次连接：完整探测（明文拿 HttpsPort + HTTPS），10 s 超时。
-      //    重连：只走 HTTPS 快路径 + 1 s 退避重试（见 probeHttpsWithRetry），超时
-      //    类失败不再退回明文长探测；只有 401/403（证书不再被接受）才补一次完整
-      //  探测去走配对流程。
+      // 3. /serverinfo。明文只用于发现 HttpsPort 与配对提示；决定 resume/cancel/
+      //    launch 的 state/current_game 必须来自通过 pin 校验的 HTTPS 应答。
+      //    首连：完整探测（明文 + HTTPS），10 s 超时；重连：HTTPS 快路径 + 1 s
+      //    退避重试（见 probeHttpsWithRetry），失败不把明文状态当依据。
       tg::sunshine::ServerInfoProbe probe;
+      bool httpsInfo = false;      // info 是否来自已认证 HTTPS
+      bool pairingNeeded = false;  // HTTPS 因本机没有该 host 的 pin 被拒
       bool needFullProbe = firstAttempt;
       if (!firstAttempt) {
         if (savedHttpsPort == 0) {
-          // 还没学到 HTTPS 端口（理论上不会发生）：做一次完整探测。
+          // 还没学到可用的 HTTPS 端口：做一次完整探测。
           needFullProbe = true;
         } else {
           const ProbeOutcome probeOutcome =
@@ -2538,12 +2739,12 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
             continue;  // 手动换代
           }
           if (probeOutcome == ProbeOk) {
-            probe.server = info;
             probe.https_ok = true;
-            probe.https_port_used = savedHttpsPort;
+            probe.https_port_used = client->current_https_port();
+            httpsInfo = true;
           } else {
-            // 401/403：服务端不再信任客户端证书。补一次完整探测拿 appversion 等，
-            // 再交给下面的配对流程（这是确定答案，不是超时兜底）。
+            // 401/403：服务端不再信任客户端证书。补一次完整探测拿 HttpsPort 与
+            // appversion，再交给下面的配对流程（确定答案，不是超时兜底）。
             logWarn("sunshine: server rejected the client certificate; full probe for pairing");
             needFullProbe = true;
           }
@@ -2551,8 +2752,14 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       }
       if (needFullProbe) {
         probe = client->get_server_info();
-        info = probe.server;
-        if (!probe.http_ok && !probe.https_ok) {
+        if (probe.https_ok) {
+          info = probe.https;
+          httpsInfo = true;
+        } else if (probe.https_unpaired) {
+          // 明文只提供发现信息/配对提示；其 state/current_game 不参与控制决策。
+          info = probe.http;
+          pairingNeeded = true;
+        } else if (!probe.http_ok) {
           const std::string detail =
               !probe.http_error.empty() ? probe.http_error : probe.https_error;
           setHostPhase(host, SunshinePhaseReconnecting,
@@ -2562,24 +2769,415 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           }
           backoffMs = std::min(backoffMs * 2, 4000);
           continue;
-        }
-        if (firstAttempt && info.https_port != 0 &&
-            static_cast<uint16_t>(info.https_port) != httpsPort &&
-            !probe.https_ok) {
-          // 服务端在别的 HTTPS 端口上：按它公布的值重建客户端并重新探测。
-          httpsPort = static_cast<uint16_t>(info.https_port);
-          client.reset(new tg::sunshine::NvHttpClient(
-              makeClientOptions(current, httpsPort, probeTimeoutMs)));
-          probe = client->get_server_info();
-          info = probe.server;
+        } else {
+          // 明文成功但 HTTPS 不可认证（已有 pin 时通常是网络/TLS 问题）：不得拿
+          // 明文的 state/current_game 做任何控制决定，停止本次控制操作。
+          logWarn(
+              "sunshine: HTTPS serverinfo unavailable; plaintext state is not used for "
+              "control decisions");
+          setHostPhase(host, SunshinePhaseReconnecting,
+                       "无法通过认证读取主机状态；本次不执行启动/取消操作", "network",
+                       backoffMs);
+          if (!host.sleepUnlessStopped(host.user, backoffMs)) {
+            if (host.stopRequested(host.user)) break;
+          }
+          backoffMs = std::min(backoffMs * 2, 4000);
+          continue;
         }
       }
-      // 记住这次用到的 HTTPS 端口，后续重连走快路径；首次连接到此结束。
-      if (probe.https_ok && probe.https_port_used != 0)
-        savedHttpsPort = probe.https_port_used;
-      else if (info.https_port != 0)
-        savedHttpsPort = static_cast<uint16_t>(info.https_port);
+      // 只缓存实际成功请求过的 HTTPS 端口（明文公布/猜测的端口不算）。
+      if (httpsInfo) {
+        const uint16_t usedPort = client->current_https_port();
+        if (usedPort != 0) savedHttpsPort = usedPort;
+      }
       firstAttempt = false;
+      if (!info.appversion.empty() && host.setServerAppVersion != nullptr)
+        host.setServerAppVersion(host.user, generation, info.appversion.c_str());
+      if (httpsInfo) {
+        // 生命周期日志统一用 W 级：真机默认只显示 W 及以上，D 级的诊断在手机上
+        // 看不到。只打印状态/版本，不含 PIN、rikey、证书或剪贴板内容。
+        logWarn(formatText("sunshine serverinfo: state=%s, pairStatus=%d, appversion=%s",
+                           info.state.empty() ? "(unset)" : info.state.c_str(),
+                           info.pair_status, info.appversion.c_str()));
+      }
+
+      // 4. 配对判定不能信服务端的 pair_status 自述：服务端只认客户端证书，不看
+      //    本机按 host 建的 pin 记录；同一主机换 host 字符串/端口时服务端会认为
+      //    「已配对」（pair_status=1），但本机对这个 host 没有 pin，TLS 只认证了
+      //    客户端、没有认证服务端。因此 pair_status==1 但本地没有该 host 的 pin 时
+      //    同样进入配对流程。
+      const bool locallyPinned =
+          tg::sunshine::has_server_pin(current.stateDir, current.host);
+      const bool mustPair =
+          pairingNeeded || (httpsInfo && (info.pair_status != 1 || !locallyPinned));
+      if (mustPair) {
+        // pairing.reason：本地没有该 host 的记录 = not-paired；pin 存在但仍被主机
+        // 拒绝（401/403）或主机自述未配对 = host-revoked；服务端证书与本地记录
+        // 不一致由 PinMismatchError 的 catch 预置为 certificate-changed。
+        std::string pairReason = pendingPairReason;
+        pendingPairReason.clear();
+        if (pairReason.empty()) pairReason = locallyPinned ? "host-revoked" : "not-paired";
+        if (pairReason == "host-revoked" && !locallyPinned) pairReason = "not-paired";
+        // 恢复前本地是否有记录：决定「身份轮换失败时能否继续用当前证书配对」。
+        // host-revoked 时 pin 还在磁盘上；certificate-changed 的 catch 已删掉记录，
+        // 由 pendingHadLocalPin 带过来。
+        const bool hadLocalPin =
+            pendingHadLocalPin || tg::sunshine::has_server_pin(current.stateDir, current.host);
+        pendingHadLocalPin = false;
+        if (host.setPairingReason != nullptr)
+          host.setPairingReason(host.user, generation, pairReason.c_str());
+        if (pairingNeeded && locallyPinned) {
+          // 服务端证书已通过 pin 校验，但明确返回 401/403：服务端撤销了本客户端
+          // 的授权（主机删了本机）。删除本地记录、换新证书后自动重新配对。
+          logWarn(formatText(
+              "sunshine: server revoked this client's authorization for host %s; "
+              "automatic recovery",
+              current.host.c_str()));
+        } else if (pairingNeeded || !locallyPinned) {
+          logWarn(formatText(
+              "sunshine: no trusted certificate for host %s; pairing required",
+              current.host.c_str()));
+        } else {
+          logWarn(formatText(
+              "sunshine: host %s no longer reports this client as paired; automatic "
+              "recovery",
+              current.host.c_str()));
+        }
+        bool paired = false;
+        bool terminal = false;
+        bool phaseEntered = false;
+        bool waitForManualReconnect = false;
+        int autoRecodeCount = 0;        // 本轮配对已自动换码次数（上限 3）
+        int transportPairFailures = 0;  // 连续传输失败只在本轮配对内累计
+        bool firstPairAttempt = true;
+        // 当前这张客户端证书是否已经用在过一次 pair 请求里（主机可能已登记它）。
+        bool identityUsedInPairing = false;
+        // Enter pairing-required only after the first code is generated and
+        // published, so the UI never sees state=pairing-required with an empty
+        // pin. The client generates the code below; the phase stays
+        // pairing-required for the whole in-flight pair request (getservercert
+        // hangs until the user submits the same code on the host's PIN page).
+        // Only success moves to connecting.
+        while (!paired) {
+          if (host.stopRequested(host.user)) {
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            break;
+          }
+          if (host.generation != nullptr && host.generation(host.user) != generation) {
+            // 手动换代：丢弃本次配对结果，交给外层新 attempt。
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            break;
+          }
+          if (firstPairAttempt) {
+            // ① 删除该 host 的本地旧记录：主机删了本机、本机记录丢失、主机证书
+            //    变化三种原因都从这里统一自动恢复，不需要任何手动「忘记配对」。
+            size_t removed = 0;
+            std::string conflict;
+            bool deleted = false;
+            try {
+              deleted = tg::sunshine::forget_server_pin(current.stateDir, current.host,
+                                                        &removed, &conflict);
+            } catch (const std::exception& error) {
+              conflict = error.what();
+            }
+            if (!conflict.empty()) {
+              // 归属冲突：记录不属于这个 host，继续配对也会被记录检查拒绝。
+              logWarn("sunshine: cannot drop the local pin record for host " +
+                      current.host + ": " + conflict);
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              setHostPhase(host, SunshinePhaseFailed,
+                           std::string("无法清理本地配对记录（需人工处理）：") + conflict,
+                           "protocol", 0);
+              host.waitForReconnect(host.user);
+              terminal = true;
+              break;
+            }
+            if (!deleted) {
+              logWarn(formatText(
+                  "sunshine: local pin cleanup for host %s was incomplete (residue or "
+                  "failed deletions); pairing continues",
+                  current.host.c_str()));
+            } else if (removed > 0) {
+              logWarn(formatText("sunshine: dropped %zu local pin file(s) for host %s",
+                                 removed, current.host.c_str()));
+            }
+            firstPairAttempt = false;
+          }
+          // ② 每次尝试（含自动换码）都换一张新证书：上一次半途失败留在主机上的
+          //    记录属于旧证书，不会把下一轮锁死（Sunshine issue #5696）。
+          std::string rotateError;
+          const bool rotated = tg::sunshine::rotate_host_identity(
+              current.stateDir, current.host, &rotateError);
+          if (rotated) {
+            logWarn("sunshine: client identity rotated for host " + current.host);
+            // ③ 重建 client：TLS 客户端证书与 clientcert 参数必须用新身份。
+            try {
+              client = createSunshineClient(host, current, generation, httpsPort,
+                                            probeTimeoutMs);
+            } catch (const std::exception& error) {
+              logWarn(std::string("sunshine: cannot load the rotated client identity: ") +
+                      error.what());
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              setHostPhase(host, SunshinePhaseFailed,
+                           std::string("无法加载新的客户端身份：") + error.what(),
+                           "protocol", 0);
+              host.waitForReconnect(host.user);
+              terminal = true;
+              break;
+            }
+            identityUsedInPairing = false;
+          } else {
+            // 旧证书不能安全复用：本次恢复前本地有过该 host 的 pin（刚删掉记录）
+            // 或这张证书已经用在过一次失败的 pair 里时，主机上很可能已有它的
+            // 记录；再配一次会重现 Sunshine #5696（同证书重复记录 → 401 锁死）。
+            // 只有「本次 episode 第一次尝试且恢复前本地没有记录」（首次配对）才
+            // 允许用当前证书继续。
+            const bool reuseUnsafe = hadLocalPin || identityUsedInPairing;
+            logWarn("sunshine: rotating client identity for host " + current.host +
+                    " failed: " + rotateError +
+                    (reuseUnsafe
+                         ? " (aborting: the current certificate may already be recorded "
+                           "on the host)"
+                         : " (pairing continues with the current identity)"));
+            if (reuseUnsafe) {
+              logWarn("sunshine: cannot rotate the client identity for host " +
+                      current.host +
+                      "; aborting this pairing attempt instead of reusing the old "
+                      "certificate");
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              setHostPhase(host, SunshinePhaseFailed,
+                           "无法为本机生成新的客户端证书，请稍后重试", "protocol", 0);
+              host.waitForReconnect(host.user);
+              terminal = true;
+              break;
+            }
+          }
+          std::string pin;
+          try {
+            // 生成 4 位配对码后立即发起配对，不再等待用户在客户端输入。
+            pin = tg::sunshine::generate_pairing_code();
+          } catch (const std::exception& error) {
+            logWarn(std::string("sunshine: cannot generate a pairing code: ") + error.what());
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            setHostPhase(host, SunshinePhaseFailed, "无法生成配对码（随机源不可用）",
+                         "protocol", 0);
+            host.waitForReconnect(host.user);
+            terminal = true;
+            break;
+          }
+          if (host.setPairingCode != nullptr)
+            host.setPairingCode(host.user, generation, pin.c_str());
+          if (!phaseEntered) {
+            // 先发布配对码再进入 pairing-required：状态 JSON 第一次出现 pairing
+            // 对象时就带有 pin，不会出现“相位已进入、码还没到”的空窗。
+            setHostPhase(host, SunshinePhasePairingRequired, "", "none", 0);
+            phaseEntered = true;
+          }
+          logWarn(formatText("sunshine: pairing code generated for host %s",
+                             current.host.c_str()));
+          // 相位保持 pairing-required：主机在用户到网页提交配对码之前不会响应
+          // getservercert，界面据此一直显示这个码。
+          identityUsedInPairing = true;  // 这张证书即将（或已经）被主机看到
+          try {
+            client->pair(pin, "Tianguan", pairProgress);
+            paired = true;
+            transportPairFailures = 0;
+            certificateChangedRecoveries = 0;
+            pendingPairReason.clear();
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            if (host.setPairingReason != nullptr)
+              host.setPairingReason(host.user, generation, "");
+            logWarn("sunshine pairing succeeded");
+            setHostPhase(host, SunshinePhaseConnecting, "正在连接", "none", 0);
+          } catch (const tg::sunshine::PinMismatchError&) {
+            // 配对期间主机换了服务端证书：保留类别交给外层统一自动恢复
+            // （删除记录 -> 换客户端证书 -> 重新配对）。
+            wipeString(pin);
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            throw;
+          } catch (const tg::sunshine::NotPairedError&) {
+            // 本地记录在配对期间被删除（例如同一 host 的另一个会话）：下一轮
+            // 重新走自动恢复，不算失败。
+            wipeString(pin);
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            pendingPairReason = "not-paired";
+            paired = false;
+            break;
+          } catch (const tg::sunshine::PairRecordError& error) {
+            // 本地记录损坏/归属冲突/写入失败：确定性失败，停在这里等人工处理。
+            wipeString(pin);
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            setHostPhase(host, SunshinePhaseFailed,
+                         std::string("配对记录错误：") + error.what(),
+                         "protocol", 0);
+            host.waitForReconnect(host.user);
+            terminal = true;
+          } catch (const tg::sunshine::PairConflictError& error) {
+            // 另一会话/写者并发改动了 pin 记录。旧码已失效：达到自动换码上限时
+            // 保留最后文案并等用户重连；否则换新身份 + 新码重试。
+            wipeString(pin);
+            transportPairFailures = 0;
+            const std::string message =
+                std::string("配对未生效：") + error.what();
+            if (host.setPairingReason != nullptr)
+              host.setPairingReason(host.user, generation, "pair-failed");
+            if (autoRecodeCount >= 3) {
+              setHostPhase(host, SunshinePhasePairingRequired,
+                           message + "。请检查主机后点击重新连接", "pair-failed", 0);
+              waitForManualReconnect = true;
+            } else {
+              ++autoRecodeCount;
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              logWarn("sunshine: pairing record conflict; rotating the client identity "
+                      "and generating a new code");
+              setHostPhase(host, SunshinePhasePairingRequired, message,
+                           "pair-failed", 0);
+            }
+          } catch (const tg::sunshine::PairError& error) {
+            wipeString(pin);
+            // 第五阶段 401 + 这些特征说明主机拒绝了本设备的证书：重复记录或
+            // 该证书被禁用（Sunshine issue #5696）。自动换码重试会换一张新证书，
+            // 所以这里也走自动重试；连续 3 次仍失败才停下来给指引。
+            const bool certificateRejected =
+                error.stage() == "pairchallenge" &&
+                (error.nv_status_code() == 401 || error.http_status() == 401) &&
+                (containsIgnoreCase(error.status_message(),
+                                    "Certificate verification failed") ||
+                 containsIgnoreCase(error.status_message(), "not enabled"));
+            const bool transportFailure = error.http_status() == 0;
+            if (transportFailure) {
+              ++transportPairFailures;
+            } else {
+              transportPairFailures = 0;
+            }
+            std::string message;
+            if (certificateRejected) {
+              logWarn(
+                  "sunshine: pairing rejected by host (certificate not enabled); "
+                  "rotating the client identity and generating a new code");
+              std::string shortFingerprint;
+              try {
+                shortFingerprint = shortCertFingerprint(
+                    tg::sunshine::summarize_identity(client->identity())
+                        .sha256_fingerprint);
+              } catch (...) {
+                shortFingerprint.clear();
+              }
+              message =
+                  "主机拒绝了本设备的证书：主机上留有本机证书的重复配对记录，或该"
+                  "证书被禁用（Sunshine 2026.906 起的已知问题）。请到主机 Sunshine "
+                  "网页端「PIN」页把本机证书的全部记录删除（不要只删多余的），"
+                  "然后点击重新连接重试。本机证书指纹：" +
+                  (shortFingerprint.empty() ? std::string("（无法读取）")
+                                            : shortFingerprint);
+            } else {
+              message = std::string("配对失败：") + error.what();
+            }
+            if (host.setPairingReason != nullptr)
+              host.setPairingReason(host.user, generation, "pair-failed");
+            if (transportFailure && transportPairFailures >= 2) {
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              setHostPhase(host, SunshinePhaseFailed, message, "network", 0);
+              host.waitForReconnect(host.user);
+              terminal = true;
+            } else if (autoRecodeCount >= 3) {
+              // 连续自动换码已达 3 次：保留当前码和最后的失败文案，等用户检查
+              // 主机后手动重连；不再自动发起新的 getservercert。
+              setHostPhase(host, SunshinePhasePairingRequired,
+                           message + "。请检查主机后点击重新连接",
+                           "pair-failed", 0);
+              waitForManualReconnect = true;
+            } else {
+              // 主机页输错/超时/证书被拒：回到 pairing-required，换新身份 + 新码重试。
+              ++autoRecodeCount;
+              if (host.setPairingCode != nullptr)
+                host.setPairingCode(host.user, generation, "");
+              logWarn("sunshine: pairing failed; rotating the client identity and "
+                      "generating a new code");
+              setHostPhase(host, SunshinePhasePairingRequired, message,
+                           "pair-failed", 0);
+            }
+          }
+          wipeString(pin);
+          // 配对请求在飞期间可能发生了手动换代：即使成功也丢弃旧代结果。
+          if (host.generation != nullptr && host.generation(host.user) != generation) {
+            if (host.setPairingCode != nullptr)
+              host.setPairingCode(host.user, generation, "");
+            paired = false;
+            break;
+          }
+          if (waitForManualReconnect) break;
+          if (terminal) break;
+        }
+        if (waitForManualReconnect) {
+          if (host.stopRequested(host.user)) break;
+          // 若等待期间已经手动换代，直接进入新 attempt，不再多等一次。
+          if (host.generation != nullptr && host.generation(host.user) != generation)
+            continue;
+          host.waitForReconnect(host.user);
+          continue;  // 用户手动重连后重新尝试
+        }
+        if (terminal) continue;
+        if (!paired) {
+          if (host.stopRequested(host.user)) break;
+          continue;  // 手动重连换代
+        }
+        // 配对成功后必须重新读取一次已认证 HTTPS serverinfo 再继续：此前的 info
+        // 可能来自明文（仅发现信息），不能用来决定 resume/cancel/launch。
+        try {
+          info = client->get_server_info_https();
+        } catch (const tg::sunshine::PinMismatchError&) {
+          throw;  // 保留类别：外层统一自动恢复（删记录 -> 换证书 -> 重新配对）
+        } catch (const tg::sunshine::NotPairedError&) {
+          logWarn(formatText(
+              "sunshine: no trusted certificate for host %s; pairing required",
+              current.host.c_str()));
+          pendingPairReason = "not-paired";
+          setHostPhase(host, SunshinePhasePairingRequired,
+                       "配对后仍读不到可信证书，正在重新生成配对码", "none", 0);
+          continue;
+        } catch (const std::exception& error) {
+          logWarn(std::string("sunshine: authenticated serverinfo after pairing failed: ") +
+                  error.what());
+          setHostPhase(host, SunshinePhaseReconnecting,
+                       "配对成功但无法读取主机状态，正在重试", "network", backoffMs);
+          if (!host.sleepUnlessStopped(host.user, backoffMs)) {
+            if (host.stopRequested(host.user)) break;
+          }
+          backoffMs = std::min(backoffMs * 2, 4000);
+          continue;
+        }
+        httpsInfo = true;
+        certificateChangedRecoveries = 0;
+        pendingPairReason.clear();
+        const uint16_t usedPort = client->current_https_port();
+        if (usedPort != 0) savedHttpsPort = usedPort;
+        if (host.setServerAppVersion != nullptr && !info.appversion.empty())
+          host.setServerAppVersion(host.user, generation, info.appversion.c_str());
+        logWarn(formatText("sunshine serverinfo: state=%s, pairStatus=%d, appversion=%s",
+                           info.state.empty() ? "(unset)" : info.state.c_str(),
+                           info.pair_status, info.appversion.c_str()));
+        logWarn(formatText("sunshine: certificate pinned for host %s (port %u)",
+                           current.host.c_str(),
+                           static_cast<unsigned>(usedPort)));
+      } else if (httpsInfo) {
+        logWarn(formatText("sunshine: certificate pinned for host %s (port %u)",
+                           current.host.c_str(),
+                           static_cast<unsigned>(probe.https_port_used)));
+      }
+
       if (info.appversion.empty()) {
         setHostPhase(host, SunshinePhaseFailed,
                      "服务端 /serverinfo 缺少 appversion，无法建立 Moonlight 会话",
@@ -2587,65 +3185,6 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         host.waitForReconnect(host.user);
         continue;
       }
-      // 生命周期日志统一用 W 级：真机默认只显示 W 及以上，D 级的诊断在手机上
-      // 看不到。只打印状态/版本，不含 PIN、rikey、证书或剪贴板内容。
-      logWarn(formatText("sunshine serverinfo: state=%s, pairStatus=%d, appversion=%s",
-                         info.state.empty() ? "(unset)" : info.state.c_str(),
-                         info.pair_status, info.appversion.c_str()));
-      if (host.setServerAppVersion != nullptr)
-        host.setServerAppVersion(host.user, generation, info.appversion.c_str());
-
-      // 4. 配对：未配对时进入 pairing-required 等 UI 提交 PIN。
-      if (info.pair_status != 1) {
-        bool paired = false;
-        bool terminal = false;
-        // Enter pairing-required once. A failed pair re-enters the wait with its
-        // pair-failed error text set by the catch below; the top of the loop
-        // must not overwrite that (otherwise the UI would never see it).
-        setHostPhase(host, SunshinePhasePairingRequired, "", "none", 0);
-        while (!paired) {
-          if (host.stopRequested(host.user)) break;
-          std::string pin;
-          if (!host.waitForPin(host.user, generation, &pin)) {
-            // stop 或手动换代：回到外层重新判断。
-            wipeString(pin);
-            break;
-          }
-          setHostPhase(host, SunshinePhaseConnecting, "正在配对", "none", 0);
-          try {
-            client->pair(pin, "Tianguan", pairProgress);
-            paired = true;
-            transportPairFailures = 0;
-            logWarn("sunshine pairing succeeded");
-          } catch (const tg::sunshine::PairError& error) {
-            const bool transportFailure = error.http_status() == 0;
-            if (transportFailure) {
-              ++transportPairFailures;
-            } else {
-              transportPairFailures = 0;
-            }
-            const std::string message =
-                std::string("配对失败：") + error.what();
-            if (transportFailure && transportPairFailures >= 2) {
-              setHostPhase(host, SunshinePhaseFailed, message, "network", 0);
-              host.waitForReconnect(host.user);
-              terminal = true;
-            } else {
-              // PIN 错误 / 网页端超时：回到 pairing-required，让用户重新输入。
-              setHostPhase(host, SunshinePhasePairingRequired, message,
-                         "pair-failed", 0);
-            }
-          }
-          wipeString(pin);
-          if (terminal) break;
-        }
-        if (terminal) continue;
-        if (!paired) {
-          if (host.stopRequested(host.user)) break;
-          continue;  // 手动重连换代
-        }
-      }
-
       if (info.server_codec_mode_support == 0) {
         // 没有编解码能力位时 common-c 的 LiStartConnection 会直接失败；在
         // /launch 之前就报出来，避免无意义地启动服务端应用。
@@ -2803,7 +3342,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           logWarn(
               "sunshine: session closed while resuming the resized stream; "
               "cancelling the host session");
-          if (launched && client != nullptr) cancelServerSession(*client);
+          if (launched && client != nullptr) cancelServerSessionBestEffort(*client);
+          launched = false;
           break;
         }
         if (resizeResume == ResumeStreamRestarted) {
@@ -2823,7 +3363,20 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           setHostPhase(host, SunshinePhaseConnected, "已暂停（应用在后台）", "none", 0);
           continue;
         }
-        if (launched && client != nullptr) cancelServerSession(*client);
+        if (launched && client != nullptr && !cancelServerSessionActive(*client)) {
+          // 主动 cancel 失败：不得进入 resize 的重启分支，停止本次操作。
+          logWarn(
+              "sunshine: cancel failed after the resize resume; stopping this control "
+              "operation");
+          setHostPhase(host, SunshinePhaseReconnecting, "取消失败，正在重新连接",
+                       "network", backoffMs);
+          if (!host.sleepUnlessStopped(host.user, backoffMs)) {
+            if (host.stopRequested(host.user)) break;
+          }
+          backoffMs = std::min(backoffMs * 2, 4000);
+          continue;
+        }
+        launched = false;
         resizeContinuation = true;
         continuationTag = "resize";
         continue;
@@ -2837,7 +3390,8 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
           outcome.connected &&
           (outcome.terminationCode == 0 || outcome.terminationCode == -1);
       if (client != nullptr && (outcome.stopped || !hostEndedStream))
-        cancelServerSession(*client);
+        cancelServerSessionBestEffort(*client);
+      launched = false;
       if (outcome.stopped) break;
       if (outcome.restart) {
         // 用户手动重连：重新给 3 次「无画面自动重连」机会。
@@ -2952,9 +3506,9 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
       }
       backoffMs = std::min(backoffMs * 2, 4000);
     } catch (const tg::sunshine::PinMismatchError& error) {
-      // 已固定的服务端证书与本次 TLS 握手不一致：拒绝连接，要求重新配对。
-      // 与暂停分支同一裁决：被停止直接结束，换代丢弃旧结果进入新 attempt，
-      // 有效代才进入 failed/fingerprint-mismatch（绝不降级为 cancel+launch）。
+      // 已固定的服务端证书与本次 TLS 握手不一致（主机重装/证书轮换）：不再停在
+      // failed/fingerprint-mismatch，直接走自动恢复：删除该 host 的本地旧记录，
+      // 下一轮换一张新的客户端证书并重新配对。
       if (host.stopRequested(host.user)) break;
       if (resumeGenerationExpired(host, generation)) {
         logWarn(
@@ -2962,19 +3516,67 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
         continue;
       }
       // 本次尝试走到过 /launch（或 /resume 拿到会话）时，按既有规则尽力
-      // cancel 主机会话；证书已换时多半失败，cancelServerSession 内部吞掉。
+      // cancel 主机会话；证书已换时多半失败，cancelServerSessionBestEffort 内部吞掉。
       if (launched && client != nullptr) {
         logWarn(
             "sunshine: certificate mismatch; cancelling the host session (best "
             "effort)");
-        cancelServerSession(*client);
+        cancelServerSessionBestEffort(*client);
       }
-      setHostPhase(
-          host, SunshinePhaseFailed,
-          std::string("服务端证书指纹与已配对记录不一致，需要重新配对（") +
-              error.what() + "）",
-          "fingerprint-mismatch", 0);
-      host.waitForReconnect(host.user);
+      launched = false;
+      size_t removed = 0;
+      std::string conflict;
+      try {
+        tg::sunshine::forget_server_pin(current.stateDir, current.host, &removed,
+                                        &conflict);
+      } catch (const std::exception& dropError) {
+        conflict = dropError.what();
+      }
+      if (!conflict.empty()) {
+        setHostPhase(host, SunshinePhaseFailed,
+                     std::string("无法清理本地配对记录（需人工处理）：") + conflict,
+                     "protocol", 0);
+        host.waitForReconnect(host.user);
+        continue;
+      }
+      if (++certificateChangedRecoveries > 3) {
+        // 有界：连续四次自动恢复仍对不上主机证书。旧记录已删，用户重新连接会
+        // 重新配对（不是 manual forget，也不是 fingerprint-mismatch 终态）。
+        setHostPhase(
+            host, SunshinePhaseFailed,
+            std::string("主机证书反复变化，无法自动恢复（") + error.what() +
+                "）；请检查主机后重新连接",
+            "protocol", 0);
+        host.waitForReconnect(host.user);
+        continue;
+      }
+      pendingPairReason = "certificate-changed";
+      pendingHadLocalPin = true;
+      if (host.setPairingReason != nullptr)
+        host.setPairingReason(host.user, generation, "certificate-changed");
+      logWarn(formatText(
+          "sunshine: server certificate changed for host %s; automatic re-pairing",
+          current.host.c_str()));
+      setHostPhase(host, SunshinePhasePairingRequired,
+                   "主机证书已变化，正在自动重新配对", "none", 0);
+      continue;
+    } catch (const tg::sunshine::NotPairedError& error) {
+      // 该 host 在本机没有 pin（例如同一 host 的另一个会话刚完成自动恢复，或
+      // 同一主机换了 host 字符串）：TLS 在发出请求前就被拒。下一轮探测会进入
+      // 配对流程；不发明新相位，也不把它当成网络错误无限退避。
+      if (host.stopRequested(host.user)) break;
+      if (resumeGenerationExpired(host, generation)) {
+        logWarn("sunshine: not-paired error on an old generation; discarding");
+        continue;
+      }
+      logWarn(formatText(
+          "sunshine: no trusted certificate for host %s; pairing required",
+          current.host.c_str()));
+      pendingPairReason = "not-paired";
+      setHostPhase(host, SunshinePhasePairingRequired,
+                   "该主机尚未配对（本机没有可信证书），将自动生成配对码",
+                   "none", 0);
+      continue;
     } catch (const tg::sunshine::PairError& error) {
       // 配对循环内部已归类；这里只是兜底，避免把异常漏成 unknown。
       setHostPhase(host, SunshinePhaseReconnecting,
@@ -3015,6 +3617,22 @@ void runSunshineSession(const SunshineHost& host, const SunshineOptions& options
   {
     std::lock_guard<std::mutex> lock(g_media.textMutex);
     g_media.terminationText.clear();
+  }
+  } catch (const std::exception& error) {
+    // 只兜循环之外的残余异常（走到这里说明会话线程已经无法继续正常循环）。
+    try {
+      logWarn(std::string("sunshine: session thread aborted by an unexpected exception: ") +
+              error.what());
+      setHostPhase(host, SunshinePhaseFailed,
+                   "Sunshine 会话线程异常终止，请重试", "protocol", 0);
+      host.waitForReconnect(host.user);
+    } catch (...) {
+    }
+  } catch (...) {
+    try {
+      logWarn("sunshine: session thread aborted by an unknown exception");
+    } catch (...) {
+    }
   }
 }
 

@@ -46,6 +46,11 @@ export const createSession: (optionsJson: string) => string;
 export const closeSession: (sessionId: string) => string;
 export const pendingCloses: () => number;
 export const listSessions: () => string;
+// sessionStatus() returns the status JSON. For protocol="sunshine" while
+// state="pairing-required", its `pairing` object also carries the full
+// `clientCertSha256` of this client certificate (the host-rejection error text
+// shows its first 16 characters) and a `reason`
+// (not-paired | host-revoked | certificate-changed | pair-failed).
 export function sessionStatus(): string;
 export function sessionStatus(sessionId: string): string;
 export const reconnectSession: (sessionId: string) => string;
@@ -55,14 +60,6 @@ export const reconnectSession: (sessionId: string) => string;
 // presents now; the user must confirm again and the UI then saves it and calls
 // reconnectSession(). Returns "OK" or "INVALID_SESSION". Never trusts anything.
 export const forgetTrustedFingerprint: (sessionId: string) => string;
-// Sunshine/Moonlight only: hands the 4-digit PIN shown by the server's web page
-// to a session whose sessionStatus().state is "pairing-required". Synchronous
-// boolean: true when the PIN was accepted into that session's slot (the backend
-// takes it once and then clears it), false for an unknown / non-Sunshine
-// session, a session that is not waiting for a PIN, or a value that is not
-// exactly 4 ASCII digits. The PIN is never logged and never appears in the
-// status JSON.
-export const submitPin: (sessionId: string, pin: string) => boolean;
 // Sunshine/Moonlight only: "local cursor" mode. The host draws its cursor inside
 // the video, so the client hides it (Ctrl+Alt+Shift+N shortcut) and shows the
 // local system cursor; the state is process-global on the host and recorded
