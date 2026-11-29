@@ -91,7 +91,7 @@ import {
   SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_ERROR_PAIR_FAILED,
   SESSION_ERROR_CANCELLED
 } from '../diag/SessionApi';
-import type { CursorInfo, FrameMeta, SessionStatus } from '../diag/SessionApi';
+import type { CursorInfo, FrameMeta, SessionPerfInfo, SessionStatus } from '../diag/SessionApi';
 import {
   findSession, markWindowOpen, markWindowVisible, closeSessionById,
   addSessionsListener, removeSessionsListener, vncEndpointSessionCount,
@@ -109,10 +109,10 @@ import { closeRemoteWindow, remoteReopenKeyForSession, sessionKeyForWindow } fro
 import { selectSunshineMode } from '../model/SunshineResolutions';
 import { containGeometry, pointInPicture, remotePointInPicture, hidesSystemPointer } from '../model/PictureGeometry';
 import type { PictureGeometry } from '../model/PictureGeometry';
-import { bubbleMenuAnglesFor, bubbleMenuSpanFor, cursorSubmenuEntries,
+import { bubbleMenuAnglesFor, bubbleMenuSpanFor,
   fanButtonX, fanButtonY, mainBubbleMenuEntries, menuSymbolName,
-  submenuLabelRects } from '../model/BubbleMenu';
-import type { BubbleMenuEntry, MenuRect } from '../model/BubbleMenu';
+  settingsSubmenuEntries } from '../model/BubbleMenu';
+import type { BubbleMenuEntry } from '../model/BubbleMenu';
 import { isGamepadKeyCode, isGamepadProbeKey } from '../model/GamepadKeys';
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
   sameGamepadOut } from '../model/Gamepad';
@@ -139,6 +139,9 @@ const USE_GL_RENDER: boolean = true;
 // renderer pulls frames itself), so it only watches status/cursor/clipboard;
 // the Canvas path keeps its historical 30 ms frame cadence.
 const POLL_INTERVAL_MS: number = USE_GL_RENDER ? 250 : 30;
+// Minimum baseline age (ms) for the info panel's byte-rate differencing window:
+// rates refresh on the first status poll at least this far past the baseline.
+const PERF_RATE_WINDOW_MS: number = 1000;
 // Two-finger view gestures (GL mode only). setViewTransform is a synchronous
 // NAPI call, so gesture updates are coalesced to at most one call per interval
 // instead of one per onActionUpdate.
@@ -513,22 +516,15 @@ const BUBBLE_MENU_EDGE_GAP_VP: number = 2;
 // The narrowest fan the search may fall back to (a picture only a few vp wide).
 const BUBBLE_MENU_MIN_SPAN_DEG: number = 30;
 const BUBBLE_MENU_ANIM_MS: number = 200;
-// Size of the permanent label capsule beside a sub-fan button (vp).
-const BUBBLE_MENU_SUB_LABEL_W_VP: number = 64;
-const BUBBLE_MENU_SUB_LABEL_H_VP: number = 20;
 // PC: retract the menu ~1 s after the pointer leaves the bubble and its
 // buttons. Touch has no hover, so the menu stays until it is dismissed.
 const BUBBLE_MENU_HIDE_DELAY_MS: number = 1000;
-// Touch long-press on a menu button only shows its label; a tap runs it.
+// Touch long-press on a menu button suppresses the action (a tap runs it); it
+// shows no text label any more (2026-11-29 user request: icons only).
 const BUBBLE_MENU_LONG_PRESS_MS: number = 500;
 // After a long press, an erroneous tap callback from the same release is
 // ignored; this window is comfortably longer than the hold itself.
 const BUBBLE_MENU_LONG_PRESS_GUARD_MS: number = 1500;
-// A long-press label stays on screen briefly after the finger lifts.
-const BUBBLE_MENU_HINT_LINGER_MS: number = 800;
-// The same self-drawn label is used for the PC hover hint; hide soon after the
-// pointer leaves the button.
-const BUBBLE_MENU_HINT_HIDE_MS: number = 150;
 // A menu-dismiss press swallows its whole press/move/release sequence. If the
 // matching release is lost (window relayout, a system dialog, ...), clear the
 // swallow state after this long without another event of that sequence so the
@@ -860,14 +856,38 @@ struct Remote {
   @State private bubbleHovered: boolean = false;
   @State private bubblePressed: boolean = false;
   @State private bubbleMenuVisible: boolean = false;
-  /** '' = main fan; 'cursor' = the 光标 sub-fan. Only one fan is shown at a time. */
+  /** '' = main fan; 'settings' = the 设置 sub-fan. Only one fan is shown at a time. */
   @State private bubbleMenuSubmenu: string = '';
+  // 信息面板: shown / hidden by the settings sub-fan's 信息面板 switch. Page
+  // lifetime only, never persisted.
+  @State private infoPanelVisible: boolean = false;
+  // fps from the last pollRenderStats() snapshot, for the info panel's frame
+  // rate row. Plain renderFps is diagnostic-only and not a @State. -1 = no
+  // stats yet; the renderer self-reports and may legitimately decay to 0 on a
+  // static picture, so 0 is a real value, not "unknown".
+  @State private infoPanelFps: number = -1;
+  // 码率 / 网速 (bytes per second; the display multiplies by 8) and RTT (ms)
+  // for the info panel, sampled from status.perf in applyStatus(). Byte rates
+  // need a completed ≥ PERF_RATE_WINDOW_MS differencing baseline; rateValid
+  // marks that one exists ('—' until then). videoSeen / rttSeen mirror the
+  // presence of perf.videoBytes / perf.rttMsAvg in the LATEST status: the
+  // rows render only while they are true, so VNC / RDP keeps the three
+  // original rows.
+  @State private infoPanelVideoBps: number = 0;
+  @State private infoPanelTotalBps: number = 0;
+  @State private infoPanelRateValid: boolean = false;
+  @State private infoPanelRttMs: number = 0;
+  @State private infoPanelVideoSeen: boolean = false;
+  @State private infoPanelRttSeen: boolean = false;
+  // Differencing baseline for the rates above (plain fields: writes here are
+  // invisible to the UI). perfBaseVideoBytes < 0 = no baseline yet; a byte
+  // regression (a reconnect zeroes the Sunshine counters) only re-arms it.
+  private perfBaseVideoBytes: number = -1;
+  private perfBaseAudioBytes: number = 0;
+  private perfBaseAtMs: number = 0;
   // Absolute angles (deg) of the menu buttons around the bubble centre, one per
   // button; empty while the menu is closed.
   @State private bubbleMenuAngles: number[] = [];
-  // Index of the menu button whose self-drawn text label is shown (-1 = none).
-  // Shown on a touch long press, and on PC while the pointer hovers a button.
-  @State private bubbleMenuHintIndex: number = -1;
   // While the pointer is over the bubble / menu buttons the locally drawn
   // remote cursor is unmounted: the system pointer is visible there and a stale
   // remote cursor image would be left floating over the picture.
@@ -886,7 +906,6 @@ struct Remote {
   @State private sunshineLocalCursor: boolean = false;
   @State private remoteCursorHidden: boolean = false;
   private bubbleMenuHideTimer: number = -1;
-  private bubbleMenuHintHideTimer: number = -1;
   // Which bubble / menu element currently owns the pointer. Crossing the gap
   // between them delivers leave then enter, and that must not arm the timer.
   private bubbleHoverOwner: string = '';
@@ -1369,7 +1388,6 @@ struct Remote {
     this.stopFrameTimer();
     this.stopIdleTimer();
     this.cancelBubbleMenuHide();
-    this.cancelBubbleMenuHintHide();
     this.clearBubbleMenuDismissSwallow('teardown');
     if (this.resizeFollowTimer >= 0) {
       clearTimeout(this.resizeFollowTimer);
@@ -1919,73 +1937,9 @@ struct Remote {
     }
   }
 
-  private showBubbleMenuHint(index: number): void {
-    if (!this.bubbleMenuVisible) {
-      return;
-    }
-    this.cancelBubbleMenuHintHide();
-    this.bubbleMenuHintIndex = index;
-  }
-
-  private scheduleBubbleMenuHintHide(delayMs: number): void {
-    this.cancelBubbleMenuHintHide();
-    if (this.bubbleMenuHintIndex < 0) {
-      return;
-    }
-    this.bubbleMenuHintHideTimer = setTimeout((): void => {
-      this.bubbleMenuHintHideTimer = -1;
-      this.bubbleMenuHintIndex = -1;
-    }, delayMs);
-  }
-
-  private cancelBubbleMenuHintHide(): void {
-    if (this.bubbleMenuHintHideTimer >= 0) {
-      clearTimeout(this.bubbleMenuHintHideTimer);
-      this.bubbleMenuHintHideTimer = -1;
-    }
-  }
-
-  private resetBubbleMenuHint(): void {
-    this.cancelBubbleMenuHintHide();
-    this.bubbleMenuHintIndex = -1;
-  }
-
-  private bubbleMenuHintX(): number {
-    const index = this.bubbleMenuHintIndex;
-    if (index < 0 || index >= this.bubbleMenuAngles.length) {
-      return this.bubbleCenterX();
-    }
-    return this.clampBubble(this.bubbleMenuButtonX(index), 44,
-      this.bubbleAreaW - 44);
-  }
-
-  private bubbleMenuHintAbove(): boolean {
-    const index = this.bubbleMenuHintIndex;
-    if (index < 0 || index >= this.bubbleMenuAngles.length) {
-      return true;
-    }
-    return this.bubbleMenuButtonY(index) > 64;
-  }
-
-  private bubbleMenuHintY(): number {
-    const index = this.bubbleMenuHintIndex;
-    if (index < 0 || index >= this.bubbleMenuAngles.length) {
-      return 0;
-    }
-    const gap = this.bubbleMenuButtonRadius() + 10;
-    return this.bubbleMenuHintAbove()
-      ? this.bubbleMenuButtonY(index) - gap
-      : this.bubbleMenuButtonY(index) + gap;
-  }
-
   private onBubbleMenuLongPress(index: number): void {
     this.bubbleMenuLongPressIndex = index;
     this.bubbleMenuLongPressMs = Date.now();
-    this.showBubbleMenuHint(index);
-  }
-
-  private onBubbleMenuHintRelease(): void {
-    this.scheduleBubbleMenuHintHide(BUBBLE_MENU_HINT_LINGER_MS);
   }
 
   private onBubbleMenuTap(index: number): void {
@@ -2135,7 +2089,6 @@ struct Remote {
     // next mouse press in pointerDown()).
     this.clearBubbleMenuDismissSwallow('menu-open');
     this.abortSingleFingerInput();
-    this.resetBubbleMenuHint();
     this.bubbleMenuLongPressIndex = -1;
     this.bubbleMenuEscPending = false;
     // Every open starts on the main ring.
@@ -2151,15 +2104,14 @@ struct Remote {
   }
 
   /**
-   * 光标 ▸: swap the main ring for its child fan at the SAME anchor. The bubble
+   * 设置 ▸: swap the main ring for its child fan at the SAME anchor. The bubble
    * button does not move and the main ring is hidden while the sub-fan is up.
    */
-  private openCursorSubmenu(): void {
-    if (this.bubbleMenuSubmenu === 'cursor') {
+  private openSettingsSubmenu(): void {
+    if (this.bubbleMenuSubmenu === 'settings') {
       return;
     }
-    this.bubbleMenuSubmenu = 'cursor';
-    this.resetBubbleMenuHint();
+    this.bubbleMenuSubmenu = 'settings';
     const angles = this.computeBubbleMenuAngles();
     if (angles.length === 0) {
       // No room for the sub-fan: keep the main ring instead of showing nothing.
@@ -2169,6 +2121,16 @@ struct Remote {
       return;
     }
     this.bubbleMenuAngles = angles;
+    // Swapping the ring for the sub-fan removes the old 设置 button, and the
+    // system compensates with a hover-leave for it (onBubblePointerHover(
+    // 'menu-N', false)), which would start the ~1 s hide timer and close the
+    // menu right after opening the sub-fan on a real mouse (touch injection
+    // has no hover, so it never reproduced). The old button no longer exists,
+    // so its leave event is void: cancel the timer and drop the hover owner.
+    // Hovering the sub-fan buttons / the bubble afterwards arms it as usual.
+    this.cancelBubbleMenuHide();
+    this.bubbleHoverOwner = '';
+    hilog.info(DOMAIN, TAG, 'remote bubble menu settings sub-fan opened buttons=%{public}d', angles.length);
   }
 
   private closeBubbleMenu(reason: string): void {
@@ -2178,7 +2140,6 @@ struct Remote {
     // setting its swallow flag, so A's one-press swallow still works.
     this.clearBubbleMenuDismissSwallow('menu-close');
     this.abortSingleFingerInput();
-    this.resetBubbleMenuHint();
     this.bubbleMenuLongPressIndex = -1;
     if (!this.bubbleMenuVisible) {
       return;
@@ -2186,7 +2147,7 @@ struct Remote {
     this.bubbleMenuVisible = false;
     this.bubbleMenuSubmenu = '';
     this.bubbleMenuAngles = [];
-    hilog.debug(DOMAIN, TAG, 'remote bubble menu closed reason=%{public}s', reason);
+    hilog.info(DOMAIN, TAG, 'remote bubble menu closed reason=%{public}s', reason);
   }
 
   /** PC only: ~1 s after the pointer leaves the bubble and its buttons. */
@@ -2250,16 +2211,15 @@ struct Remote {
   /**
    * The entries of the fan that is currently shown. The structure lives in
    * model/BubbleMenu.ets (pure, unit-tested):
-   *   - main fan: [主列表/最小化, 全屏?, 光标?, 断开]; the Sunshine session adds
-   *     「光标」 whose children are the two cursor switches (no extra buttons in
-   *     the main ring);
-   *   - 光标 sub-fan: [本地光标, 远端光标] (no 返回 item; tapping the bubble or
-   *     outside the menu closes the whole menu).
-   * VNC/RDP have no children and keep the historical set and geometry.
+   *   - main fan: [主列表/最小化, 全屏?, 设置 ▸, 关闭]; 设置 owns the settings
+   *     sub-fan (cursor switches, the info panel, the phone's rotate switch);
+   *   - 设置 sub-fan: settingsSubmenuEntries() — [本地光标, 远端光标]? (Sunshine),
+   *     信息面板, 横竖屏? (phone) (no 返回 item; tapping the bubble or outside
+   *     the menu closes the whole menu).
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
-    if (this.bubbleMenuSubmenu === 'cursor') {
-      return cursorSubmenuEntries();
+    if (this.bubbleMenuSubmenu === 'settings') {
+      return settingsSubmenuEntries(this.sunshineProtocol, this.phoneUi);
     }
     return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol);
   }
@@ -2273,34 +2233,13 @@ struct Remote {
     return index >= 0 && index < entries.length ? entries[index].id : '';
   }
 
-  private bubbleMenuLabel(index: number): string {
-    const action = this.bubbleMenuAction(index);
-    if (action === 'local-cursor') {
-      return '本地光标（' + (this.sunshineLocalCursor ? '开' : '关') + '）';
-    }
-    if (action === 'remote-cursor') {
-      return '远端光标（' + (this.remoteCursorHidden ? '关' : '开') + '）';
-    }
-    if (action === 'fullscreen') {
-      return this.fullscreen ? '退出全屏' : '全屏';
-    }
-    const entries = this.bubbleMenuEntries();
-    return index >= 0 && index < entries.length ? entries[index].label : '';
-  }
-
-  /** Short static label of an entry (sub-fan labels; the state is the highlight). */
-  private bubbleMenuShortLabel(index: number): string {
-    const entries = this.bubbleMenuEntries();
-    return index >= 0 && index < entries.length ? entries[index].label : '';
-  }
-
   private bubbleMenuDanger(index: number): boolean {
     return this.bubbleMenuAction(index) === 'disconnect';
   }
 
-  /** Sub-fan switch state: ON buttons are highlighted (本地/远端光标). */
+  /** Sub-fan switch state: ON buttons are highlighted (本地/远端光标/信息面板). */
   private bubbleMenuChecked(index: number): boolean {
-    if (this.bubbleMenuSubmenu !== 'cursor') {
+    if (this.bubbleMenuSubmenu !== 'settings') {
       return false;
     }
     const action = this.bubbleMenuAction(index);
@@ -2311,21 +2250,37 @@ struct Remote {
       // The host cursor is shown (switch ON) when it is not hidden.
       return !this.remoteCursorHidden;
     }
+    if (action === 'info-panel') {
+      return this.infoPanelVisible;
+    }
     return false;
   }
 
-  /** Button diameter: Sunshine's four-item fan uses the larger buttons. */
+  /**
+   * Large fan geometry whenever ANY layer of the current form (main ring or the
+   * settings sub-fan) has four items: the 2-in-1 main ring, a tablet main ring
+   * and a phone's full Sunshine sub-fan. Both layers share the same size.
+   */
+  private bubbleMenuLargeFan(): boolean {
+    const mainCount = mainBubbleMenuEntries(this.pcUi, this.phoneUi,
+      this.sunshineProtocol).length;
+    const subCount = settingsSubmenuEntries(this.sunshineProtocol,
+      this.phoneUi).length;
+    return mainCount >= 4 || subCount >= 4;
+  }
+
+  /** Button diameter: a four-item layer (either level) uses the larger buttons. */
   private bubbleMenuButtonSize(): number {
-    return this.sunshineProtocol ? BUBBLE_MENU_BUTTON_LARGE_VP : BUBBLE_MENU_BUTTON_VP;
+    return this.bubbleMenuLargeFan() ? BUBBLE_MENU_BUTTON_LARGE_VP : BUBBLE_MENU_BUTTON_VP;
   }
 
   private bubbleMenuButtonRadius(): number {
     return this.bubbleMenuButtonSize() / 2;
   }
 
-  /** Fan radius: the longer Sunshine arc keeps the 50 vp buttons apart. */
+  /** Fan radius: the longer arc keeps the larger buttons apart. */
   private bubbleMenuRadius(): number {
-    return this.sunshineProtocol ? BUBBLE_MENU_RADIUS_LARGE_VP : BUBBLE_MENU_RADIUS_VP;
+    return this.bubbleMenuLargeFan() ? BUBBLE_MENU_RADIUS_LARGE_VP : BUBBLE_MENU_RADIUS_VP;
   }
 
   /** Clearance from the picture edge for every button circle. */
@@ -2334,7 +2289,7 @@ struct Remote {
   }
 
   private bubbleMenuIconVp(): number {
-    return this.sunshineProtocol ? BUBBLE_MENU_ICON_LARGE_VP : BUBBLE_MENU_ICON_VP;
+    return this.bubbleMenuLargeFan() ? BUBBLE_MENU_ICON_LARGE_VP : BUBBLE_MENU_ICON_VP;
   }
 
   private bubbleMenuButtonX(index: number): number {
@@ -2380,12 +2335,46 @@ struct Remote {
   }
 
   /**
+   * True when every button circle of this fan is fully inside the picture and,
+   * with requireNoOverlap, no two button circles touch (centre distance at
+   * least the button diameter).
+   */
+  private bubbleMenuAnglesFit(angles: number[], width: number, height: number,
+    requireNoOverlap: boolean): boolean {
+    if (!this.bubbleMenuFits(angles, width, height)) {
+      return false;
+    }
+    if (!requireNoOverlap) {
+      return true;
+    }
+    const diameter = this.bubbleMenuButtonSize();
+    for (let i = 0; i < angles.length; i++) {
+      for (let j = i + 1; j < angles.length; j++) {
+        const radI = angles[i] * Math.PI / 180;
+        const radJ = angles[j] * Math.PI / 180;
+        const dx = this.bubbleCenterX() + this.bubbleMenuRadius() * Math.cos(radI) -
+          (this.bubbleCenterX() + this.bubbleMenuRadius() * Math.cos(radJ));
+        const dy = this.bubbleCenterY() + this.bubbleMenuRadius() * Math.sin(radI) -
+          (this.bubbleCenterY() + this.bubbleMenuRadius() * Math.sin(radJ));
+        if (Math.sqrt(dx * dx + dy * dy) < diameter) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
    * Absolute angles for the menu buttons of the CURRENT fan (main ring or the
-   * 光标 sub-fan). The fan is centred on the direction towards the picture
-   * centre and as wide as the preferred span (model/BubbleMenu.ets); when a
-   * button circle would cross an edge the search shrinks the span and rotates
-   * the fan until every circle fits. The first button is always at the -end and
-   * 断开 at the +end, so 断开 keeps the outermost / right-top position.
+   * 设置 sub-fan). Both fans follow the SAME rule: the fan is centred on the
+   * direction towards the picture centre and as wide as the preferred span
+   * (model/BubbleMenu.ets); when a button circle would cross an edge the
+   * search shrinks the span and rotates the fan. The first pass additionally
+   * requires the buttons not to overlap each other; only when no such layout
+   * exists anywhere does a second pass accept any fully-inside layout, and the
+   * per-button clamp (fanButtonX/Y) stays as the last-resort fallback. The
+   * first button is always at the -end and 断开 at the +end, so 断开 keeps the
+   * outermost / right-top position.
    */
   private computeBubbleMenuAngles(): number[] {
     const width = this.bubbleAreaW;
@@ -2404,59 +2393,70 @@ struct Remote {
     }
     const submenu = this.bubbleMenuSubmenu !== '';
     const maxSpan = bubbleMenuSpanFor(count, submenu);
-    for (let span = maxSpan;
-         span >= BUBBLE_MENU_MIN_SPAN_DEG; span -= 10) {
-      let bestCenter = 0;
-      let bestGap = 361;
-      // 1 deg steps: near an edge the set of fitting centres can be only a few
-      // degrees wide; a coarser grid would miss it and shrink the span needlessly.
-      for (let center = 0; center < 360; center += 1) {
-        const angles = bubbleMenuAnglesFor(count, center, span);
-        if (!this.bubbleMenuFits(angles, width, height)) {
-          continue;
+    // Pass 1 prefers a layout whose buttons do not overlap each other; pass 2
+    // (and the clamp fallback below) keep the historical inside-only rule.
+    for (const requireNoOverlap of [true, false]) {
+      for (let span = maxSpan;
+           span >= BUBBLE_MENU_MIN_SPAN_DEG; span -= 10) {
+        let bestCenter = 0;
+        let bestGap = 361;
+        // 1 deg steps: near an edge the set of fitting centres can be only a
+        // few degrees wide; a coarser grid would miss it and shrink the span
+        // needlessly.
+        for (let center = 0; center < 360; center += 1) {
+          const angles = bubbleMenuAnglesFor(count, center, span);
+          if (!this.bubbleMenuAnglesFit(angles, width, height, requireNoOverlap)) {
+            continue;
+          }
+          const gap = this.bubbleMenuAngleGap(center, inward);
+          if (gap < bestGap) {
+            bestGap = gap;
+            bestCenter = center;
+          }
         }
-        const gap = this.bubbleMenuAngleGap(center, inward);
-        if (gap < bestGap) {
-          bestGap = gap;
-          bestCenter = center;
+        if (bestGap <= 360) {
+          return bubbleMenuAnglesFor(count, bestCenter, span);
         }
-      }
-      if (bestGap <= 360) {
-        return bubbleMenuAnglesFor(count, bestCenter, span);
-      }
-      if (submenu) {
-        // Never shrink the sub-fan: its 90 deg keeps the two cursor switches
-        // 90 deg apart. Near an edge the shared per-button clamp keeps every
-        // circle inside the picture instead.
-        return bubbleMenuAnglesFor(count, inward, maxSpan);
       }
     }
     return bubbleMenuAnglesFor(count, inward, BUBBLE_MENU_MIN_SPAN_DEG);
   }
 
   /**
-   * Runs one menu action. 光标 ▸ swaps the fan in place; every other action
-   * (including a cursor switch) closes the menu first.
+   * Runs one menu action. 设置 ▸ swaps the fan in place; the sub-fan switches
+   * (cursor switches, the info panel) keep the menu open so the highlight
+   * refreshes; the rotate switch and the final actions close it first / after.
    */
   private runBubbleMenuAction(index: number): void {
     const action = this.bubbleMenuAction(index);
+    hilog.info(DOMAIN, TAG, 'remote bubble menu action=%{public}s', action);
     if (action.length === 0) {
       return;
     }
-    if (action === 'cursor') {
-      this.openCursorSubmenu();
+    if (action === 'settings') {
+      this.openSettingsSubmenu();
       return;
     }
-    // The cursor switches collapse the menu after the tap (the switch state is
-    // saved by the toggle; there is no 返回 item and no open sub-fan state).
+    // Cursor switches: the toggle persists its state; the menu stays open so
+    // the checked ring follows the new state. Closing happens through the
+    // existing paths (tapping the picture / the bubble, hover leave).
     if (action === 'local-cursor') {
       this.toggleSunshineLocalCursor();
-      this.closeBubbleMenu('action-local-cursor');
       return;
     }
     if (action === 'remote-cursor') {
       this.toggleSunshineRemoteCursor();
-      this.closeBubbleMenu('action-remote-cursor');
+      return;
+    }
+    if (action === 'info-panel') {
+      this.infoPanelVisible = !this.infoPanelVisible;
+      return;
+    }
+    if (action === 'rotate') {
+      this.toggleOrientation();
+      // The rotation re-lays out the picture and onAreaChange would close the
+      // menu anyway; close it deterministically here.
+      this.closeBubbleMenu('action-rotate');
       return;
     }
     this.closeBubbleMenu('action-' + action);
@@ -2519,6 +2519,34 @@ struct Remote {
     own.minimize().catch((error: Error): void => {
       hilog.warn(DOMAIN, TAG, 'remote bubble menu 最小化失败：%{public}s', String(error));
     });
+  }
+
+  /**
+   * 横竖屏 (phone only): flips the window's preferred orientation. The current
+   * direction comes from the presented picture shape; the request sticks until
+   * the next toggle (module.json5 still owns the initial auto-rotation). No
+   * third "back to auto" state this round.
+   */
+  private toggleOrientation(): void {
+    if (!this.phoneUi) {
+      return;
+    }
+    const own = this.fullscreenWindow();
+    if (own === undefined) {
+      hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换失败：拿不到本窗口实例');
+      return;
+    }
+    const landscape = this.viewWidth > this.viewHeight;
+    const target = landscape ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE;
+    try {
+      own.setPreferredOrientation(target).catch((error: Error): void => {
+        hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换失败：%{public}s', String(error));
+        this.showCursorNotice('横竖屏切换失败');
+      });
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换异常：%{public}s', String(error));
+      this.showCursorNotice('横竖屏切换失败');
+    }
   }
 
   /**
@@ -3360,6 +3388,7 @@ struct Remote {
     }
     this.renderState = stats.state;
     this.renderFps = stats.fps;
+    this.infoPanelFps = stats.fps;
     this.renderFrames = stats.frames;
     this.renderUploads = stats.uploads;
     this.renderSkips = stats.skips;
@@ -3993,6 +4022,10 @@ struct Remote {
   }
 
   private applyStatus(status: SessionStatus): void {
+    // 码率 / 网速 / 延迟 sampling for the info panel: the cumulative Sunshine
+    // media counters are differenced over a ≥1 s window here — never in
+    // build(). sampleInfoPanelPerf also toggles the row-visibility flags.
+    this.sampleInfoPanelPerf(status.perf);
     const width = status.width === undefined ? 0 : status.width;
     const height = status.height === undefined ? 0 : status.height;
     // Authoritative "remote current size" for the resolution follow (the
@@ -6333,6 +6366,164 @@ struct Remote {
   }
 
   /**
+   * Info panel (settings sub-fan's 信息面板 switch): a small dark overlay in the
+   * top-left of the picture, a sibling of remote_area like the bubble / menu.
+   * Hit-test transparent and non-focusable: pointers pass through to the
+   * picture, so local / remote cursor behaviour is untouched. Row data comes
+   * straight from existing page fields (no parsing / recomputation in build);
+   * the Sunshine-only bitrate / network / latency rows come from
+   * sampleInfoPanelPerf() below.
+   */
+  /**
+   * 码率 / 网速 / 延迟 sampling for the info panel, from one status.perf
+   * (called from applyStatus, so never inside build()). RTT is stored
+   * directly. The cumulative Sunshine media counters (videoBytes / audioBytes,
+   * zeroed by a reconnect) are differenced against a baseline at least
+   * PERF_RATE_WINDOW_MS old; until such a window completes the panel shows
+   * '—'. A byte regression (fresh stream) only re-arms the baseline.
+   */
+  private sampleInfoPanelPerf(perf: SessionPerfInfo | undefined): void {
+    this.infoPanelVideoSeen = perf !== undefined && perf.videoBytes !== undefined;
+    this.infoPanelRttSeen = perf !== undefined && perf.rttMsAvg !== undefined;
+    if (perf === undefined) {
+      return;
+    }
+    if (perf.rttMsAvg !== undefined) {
+      this.infoPanelRttMs = Math.round(perf.rttMsAvg);
+    }
+    const videoBytes = perf.videoBytes;
+    if (videoBytes === undefined) {
+      // VNC / RDP (or a status without counters): nothing to difference, so
+      // the next Sunshine sample starts a fresh baseline.
+      this.perfBaseVideoBytes = -1;
+      this.infoPanelRateValid = false;
+      return;
+    }
+    const audioBytes = perf.audioBytes === undefined ? 0 : perf.audioBytes;
+    const nowMs = Date.now();
+    if (this.perfBaseVideoBytes < 0 || videoBytes < this.perfBaseVideoBytes ||
+        audioBytes < this.perfBaseAudioBytes) {
+      // First sample, or the counters regressed (reconnect zeroed them):
+      // re-arm the baseline only; rateValid = false keeps '—' on screen until
+      // the next window completes.
+      this.perfBaseVideoBytes = videoBytes;
+      this.perfBaseAudioBytes = audioBytes;
+      this.perfBaseAtMs = nowMs;
+      this.infoPanelRateValid = false;
+      return;
+    }
+    if (nowMs - this.perfBaseAtMs < PERF_RATE_WINDOW_MS) {
+      return;
+    }
+    const elapsedSec = (nowMs - this.perfBaseAtMs) / 1000;
+    // Bytes per second over the elapsed window (absent audio counts as 0).
+    this.infoPanelVideoBps = (videoBytes - this.perfBaseVideoBytes) / elapsedSec;
+    this.infoPanelTotalBps = (videoBytes - this.perfBaseVideoBytes +
+      audioBytes - this.perfBaseAudioBytes) / elapsedSec;
+    this.perfBaseVideoBytes = videoBytes;
+    this.perfBaseAudioBytes = audioBytes;
+    this.perfBaseAtMs = nowMs;
+    this.infoPanelRateValid = true;
+  }
+
+  /** Bits per second -> '18.4 Mbps' at ≥ 1 Mbps, '760 kbps' below (decimal). */
+  private static infoPanelBitrateString(bitsPerSec: number): string {
+    if (bitsPerSec >= 1000000) {
+      return (bitsPerSec / 1000000).toFixed(1) + ' Mbps';
+    }
+    return String(Math.round(bitsPerSec / 1000)) + ' kbps';
+  }
+
+  /**
+   * Builds the whole panel body as one multi-line monospace string. The panel
+   * is a single Text(this.infoPanelText()); ArkUI refreshes that Text through
+   * its direct dependency on the underlying @State fields, which a @Builder
+   * fed with per-row object parameters did not do on this build (values froze).
+   * Label column is padded so every value starts at the same x.
+   */
+  private infoPanelText(): string {
+    const label = (text: string): string => text.padEnd(10, ' ');
+    const lines: string[] = [
+      label('本地 W×H') + this.infoPanelLocalText(),
+      label('远程 W×H') + this.infoPanelRemoteText(),
+      label('帧率') + this.infoPanelFpsText(),
+    ];
+    // Sunshine-only rows: rendered while the latest status.perf carried the
+    // source key (bitrate / network watch videoBytes, latency rttMsAvg), so
+    // VNC / RDP keeps the three rows above. '—' until the first ≥1 s
+    // differencing window completes (see sampleInfoPanelPerf).
+    if (this.infoPanelVideoSeen) {
+      lines.push(label('码率') + this.infoPanelBitrateText());
+      lines.push(label('网速') + this.infoPanelNetworkText());
+    }
+    if (this.infoPanelRttSeen) {
+      lines.push(label('延迟') + this.infoPanelRttText());
+    }
+    return lines.join('\n');
+  }
+
+  private infoPanelBitrateText(): string {
+    return this.infoPanelRateValid ?
+      Remote.infoPanelBitrateString(this.infoPanelVideoBps * 8) : '—';
+  }
+
+  private infoPanelNetworkText(): string {
+    return this.infoPanelRateValid ?
+      Remote.infoPanelBitrateString(this.infoPanelTotalBps * 8) : '—';
+  }
+
+  private infoPanelRttText(): string {
+    return String(this.infoPanelRttMs) + ' ms';
+  }
+
+  private infoPanelLocalText(): string {
+    if (this.viewWidth <= 0 || this.viewHeight <= 0) {
+      return '—';
+    }
+    // The page fields are in vp; show px so both W×H rows share one unit
+    // (same conversion as pictureAreaPx()).
+    const ui = this.getUIContext();
+    const width = Math.round(ui.vp2px(this.viewWidth));
+    const height = Math.round(ui.vp2px(this.viewHeight));
+    return width > 0 && height > 0 ? width + '×' + height : '—';
+  }
+
+  private infoPanelRemoteText(): string {
+    return this.remoteDesktopW > 0 && this.remoteDesktopH > 0 ?
+      Math.round(this.remoteDesktopW) + '×' + Math.round(this.remoteDesktopH) : '—';
+  }
+
+  private infoPanelFpsText(): string {
+    return this.infoPanelFps >= 0 ? String(Math.round(this.infoPanelFps)) : '—';
+  }
+
+  @Builder
+  private infoPanel() {
+    // The whole body is one Text so refresh goes through ArkUI's property-level
+    // dependency tracking on the @State fields read inside infoPanelText().
+    // HitTestMode.None on EVERY node (container and the Text itself): it only
+    // disables the node it is attached to, so without it on the Text the text
+    // still swallowed taps / drags meant for the remote picture.
+    Column() {
+      Text(this.infoPanelText())
+        .fontSize(11)
+        .fontColor('#F2F2F2')
+        .fontFamily('monospace')
+        .focusable(false)
+        .hitTestBehavior(HitTestMode.None)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .backgroundColor('#B3202124')
+    .borderRadius(8)
+    .border({ width: 1, color: '#33FFFFFF' })
+    .shadow({ radius: 4, color: '#66000000', offsetY: 1 })
+    .position({ x: 8, y: 8 })
+    .focusable(false)
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  /**
    * Menu button icon: the HarmonyOS system symbol font, not a hand-drawn path.
    * Every literal $r('sys.symbol.<name>') is validated by the ArkTS build; the
    * action -> name mapping lives in model/BubbleMenu.ets (MENU_SYMBOL_NAMES) and
@@ -6354,8 +6545,14 @@ struct Remote {
     } else if (this.bubbleMenuSymbol(index) === 'exit_full_screen') {
       SymbolGlyph($r('sys.symbol.exit_full_screen'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
-    } else if (this.bubbleMenuSymbol(index) === 'mouse') {
-      SymbolGlyph($r('sys.symbol.mouse'))
+    } else if (this.bubbleMenuSymbol(index) === 'gearshape') {
+      SymbolGlyph($r('sys.symbol.gearshape'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'info_circle') {
+      SymbolGlyph($r('sys.symbol.info_circle'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'rectangle_portrait_rotate') {
+      SymbolGlyph($r('sys.symbol.rectangle_portrait_rotate'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else if (this.bubbleMenuSymbol(index) === 'arrow_up_left') {
       SymbolGlyph($r('sys.symbol.arrow_up_left'))
@@ -6399,37 +6596,18 @@ struct Remote {
       y: this.bubbleMenuButtonY(index) - this.bubbleMenuButtonRadius()
     })
     .focusable(false)
-    // PC hover shows the same self-drawn label as a touch long press (bindTips
-    // never appeared for a long press on this device, so it is not used).
+    // PC hover keeps the bubble solid and the menu open (no text hint since
+    // 2026-11-29: the menu shows icons only).
     .onHover((isHover: boolean) => {
       this.onBubblePointerHover('menu-' + index, isHover);
-      if (isHover) {
-        this.showBubbleMenuHint(index);
-      } else {
-        this.scheduleBubbleMenuHintHide(BUBBLE_MENU_HINT_HIDE_MS);
-      }
     })
-    // Touch: a long press only shows the label; the release hides it shortly
-    // after. The TapGesture below is the only path that runs the action.
-    .onTouch((event: TouchEvent) => {
-      if (event.type === TouchType.Down) {
-        this.cancelBubbleMenuHintHide();
-      } else if (event.type === TouchType.Up ||
-                 event.type === TouchType.Cancel) {
-        this.onBubbleMenuHintRelease();
-      }
-    })
+    // Touch: a long press runs nothing (the guard below swallows its release);
+    // the TapGesture is the only path that runs the action.
     .gesture(
       GestureGroup(GestureMode.Exclusive,
         LongPressGesture({ fingers: 1, repeat: false, duration: BUBBLE_MENU_LONG_PRESS_MS })
           .onAction(() => {
             this.onBubbleMenuLongPress(index);
-          })
-          .onActionEnd(() => {
-            this.onBubbleMenuHintRelease();
-          })
-          .onActionCancel(() => {
-            this.onBubbleMenuHintRelease();
           }),
         TapGesture({ count: 1, fingers: 1, distanceThreshold: BUBBLE_DRAG_SLOP_VP })
           .onAction(() => {
@@ -6444,74 +6622,6 @@ struct Remote {
       .combine(TransitionEffect.scale({ x: 0.4, y: 0.4 }))
       .combine(TransitionEffect.OPACITY)
       .animation({ duration: BUBBLE_MENU_ANIM_MS, curve: Curve.EaseOut }))
-  }
-
-  /**
-   * Permanent label under a sub-fan button (本地光标 / 远端光标). The main
-   * ring has no permanent labels (its hint appears on hover / long press).
-   * Hit-test transparent so the label never steals the button tap.
-   */
-  @Builder
-  private bubbleMenuSubLabel(index: number) {
-    Row() {
-      Text(this.bubbleMenuShortLabel(index))
-        .fontSize(11)
-        .fontColor('#F2F2F2')
-        .maxLines(1)
-    }
-    .justifyContent(FlexAlign.Center)
-    .width(BUBBLE_MENU_SUB_LABEL_W_VP)
-    .height(BUBBLE_MENU_SUB_LABEL_H_VP)
-    // Semi-transparent capsule: the label keeps its contrast on dark video.
-    .backgroundColor('#E6202124')
-    .borderRadius(BUBBLE_MENU_SUB_LABEL_H_VP / 2)
-    .shadow({ radius: 4, color: '#66000000', offsetY: 1 })
-    .position({
-      x: this.bubbleMenuSubLabelRect(index).x,
-      y: this.bubbleMenuSubLabelRect(index).y
-    })
-    .focusable(false)
-    .hitTestBehavior(HitTestMode.None)
-    // Same 200 ms fade as the button fan open/close.
-    .transition(TransitionEffect.OPACITY
-      .animation({ duration: BUBBLE_MENU_ANIM_MS, curve: Curve.EaseOut }))
-  }
-
-  /** Capsule beside the button (left, right or outward); never on a button. */
-  private bubbleMenuSubLabelRect(index: number): MenuRect {
-    const rects = submenuLabelRects(this.bubbleCenterX(), this.bubbleCenterY(),
-      this.bubbleMenuRadius(), this.bubbleMenuAngles, this.bubbleMenuButtonSize(),
-      this.bubbleMenuSafe(), BUBBLE_MENU_SUB_LABEL_W_VP, BUBBLE_MENU_SUB_LABEL_H_VP,
-      this.bubbleAreaW, this.bubbleAreaH);
-    if (index >= 0 && index < rects.length) {
-      return rects[index];
-    }
-    return { x: 0, y: 0, w: 0, h: 0 };
-  }
-
-  /**
-   * The shared text label for the menu buttons: PC hover and touch long press
-   * both show exactly this node. It is hit-test transparent and is positioned
-   * above the button (or below it near the top edge), anchored bottom-centre to
-   * the button's x by translate(-50%, -100%).
-   */
-  @Builder
-  private bubbleMenuHint() {
-    Text(this.bubbleMenuLabel(this.bubbleMenuHintIndex))
-      .fontSize(12)
-      .fontColor('#F2F2F2')
-      .maxLines(1)
-      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-      .backgroundColor('#E6202124')
-      .border({ width: 1, color: '#33FFFFFF' })
-      .borderRadius(8)
-      .shadow({ radius: 6, color: '#66000000', offsetY: 2 })
-      .position({ x: this.bubbleMenuHintX(), y: this.bubbleMenuHintY() })
-      .translate(this.bubbleMenuHintAbove()
-        ? { x: '-50%', y: '-100%' }
-        : { x: '-50%' })
-      .focusable(false)
-      .hitTestBehavior(HitTestMode.None)
   }
 
   build() {
@@ -7226,6 +7336,12 @@ struct Remote {
             // through onto the remote picture underneath.
             .onClick(() => {})
           }
+          // ---- Info panel ---------------------------------------------------
+          // Also a SIBLING of remote_area (see above) and hit-test transparent:
+          // it never steals input from the picture.
+          if (this.infoPanelVisible) {
+            this.infoPanel()
+          }
           // ---- Floating bubble and radial menu ----------------------------
           // Everything below is a SIBLING of remote_area inside this Stack, so
           // its mouse/touch events are hit-tested here and never enter the
@@ -7297,8 +7413,8 @@ struct Remote {
           }
           if (this.bubbleMenuVisible && this.bubbleMenuAngles.length > 0) {
             // The fan is computed so every button circle stays fully inside the
-            // picture. 断开 (red) is the +end of the arc. Main ring (Sunshine):
-            // [最小化/主列表, 全屏, 光标 ▸, 断开]. The 光标 sub-fan is a separate
+            // picture. 关闭 (red) is the +end of the arc. Main ring: [最小化/
+            // 主列表, 全屏?, 设置 ▸, 关闭]. The 设置 sub-fan is a separate
             // if-branch (same anchor, main ring hidden), so switching fans plays
             // the same 200 ms retract/pop-out transition as open/close.
             if (this.bubbleMenuSubmenu === '') {
@@ -7313,24 +7429,18 @@ struct Remote {
                 this.bubbleMenuButton(3)
               }
             } else {
-              // Sub-fan: every item carries a permanent short label; the switch
-              // state itself is shown by the highlighted button behind it.
+              // Sub-fan: icons only, no text labels (2026-11-29 user request);
+              // the switch state itself is shown by the highlighted button.
               this.bubbleMenuButton(0)
-              this.bubbleMenuSubLabel(0)
               if (this.bubbleMenuAngles.length > 1) {
                 this.bubbleMenuButton(1)
-                this.bubbleMenuSubLabel(1)
               }
               if (this.bubbleMenuAngles.length > 2) {
                 this.bubbleMenuButton(2)
-                this.bubbleMenuSubLabel(2)
               }
-            }
-            if (this.bubbleMenuHintIndex >= 0 &&
-                this.bubbleMenuHintIndex < this.bubbleMenuAngles.length) {
-              // One shared, hit-test-transparent text label: PC hover and touch
-              // long press show the same node; rendered last so it is on top.
-              this.bubbleMenuHint()
+              if (this.bubbleMenuAngles.length > 3) {
+                this.bubbleMenuButton(3)
+              }
             }
           }
         }

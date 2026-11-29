@@ -2608,6 +2608,37 @@ bool sunshineRttStatus(unsigned int* avgMs, unsigned int* minMs) {
   return true;
 }
 
+// 本次串流的累计媒体计数（statusJson.perf 的 videoBytes/videoFrames/audio*）。
+// 返回值语义：true 表示本次连接尝试已创建媒体槽、计数有效（槽在起流前创建、
+// LiStopConnection 之后才释放，只在计数被 stop() 清零后归 0）；false 表示当前
+// 没有串流槽（未 setup / 已停止），此时全部输出置 0。视频槽或音频槽单独为空
+// （理论上不会发生，两者同点创建）时对应部分输出 0，不影响返回值。只通过各
+// sink 已有的 stats() 快照入口读取（内部短暂持锁拷贝计数），不新增锁。
+bool sunshineMediaStats(unsigned long long* videoBytes,
+                        unsigned long long* videoFrames,
+                        unsigned long long* audioBytes,
+                        unsigned long long* audioPackets,
+                        unsigned long long* audioLostPackets) {
+  if (g_media.video == nullptr && g_media.audio == nullptr) {
+    if (videoBytes != nullptr) *videoBytes = 0;
+    if (videoFrames != nullptr) *videoFrames = 0;
+    if (audioBytes != nullptr) *audioBytes = 0;
+    if (audioPackets != nullptr) *audioPackets = 0;
+    if (audioLostPackets != nullptr) *audioLostPackets = 0;
+    return false;
+  }
+  const SunshineVideoStats video =
+      g_media.video != nullptr ? g_media.video->stats() : SunshineVideoStats();
+  const SunshineAudioStats audio =
+      g_media.audio != nullptr ? g_media.audio->stats() : SunshineAudioStats();
+  if (videoBytes != nullptr) *videoBytes = video.bytes;
+  if (videoFrames != nullptr) *videoFrames = video.frames;
+  if (audioBytes != nullptr) *audioBytes = audio.bytes;
+  if (audioPackets != nullptr) *audioPackets = audio.packets;
+  if (audioLostPackets != nullptr) *audioLostPackets = audio.lostPackets;
+  return true;
+}
+
 // 视频解码回调线程每帧上报一次（见 sunshine_backend.h）。这里只写原子时间戳：
 // 不读时钟、不加锁，所以对解码线程的开销是一次 store。
 void sunshineNoteVideoLuma(unsigned long long frameTimeMs, bool black) {

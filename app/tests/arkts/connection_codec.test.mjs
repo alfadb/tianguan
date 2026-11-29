@@ -806,56 +806,68 @@ test('local-cursor mode keeps the system pointer visible even on the picture', (
 
 // ---------------------------------------------------------------------------
 
-test('4-item main fan: 118 deg, evenly spaced, narrow sub-fan', () => {
+test('4-item main fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
   const { bubbleMenuAnglesFor, bubbleMenuSpanFor } = bubbleMenu;
   assert.equal(bubbleMenuSpanFor(4, false), 118);
   const angles = bubbleMenuAnglesFor(4, 0, 118)
     .map((angle) => Math.round(angle * 1000) / 1000);
   assert.deepEqual(angles, [-59, -19.667, 19.667, 59]);
-  // The 光标 sub-fan is narrower so its labels fit under the buttons.
-  assert.equal(bubbleMenuSpanFor(3, true), 90);
+  // The 2-item sub-fan keeps the narrow 90° span (+-45°); bigger sub-fans
+  // (3 items: 信息面板 only, 4 items: Sunshine phone with 横竖屏) fall back to
+  // the main-fan spans so the extra buttons keep their spacing.
+  assert.equal(bubbleMenuSpanFor(2, true), 90);
+  assert.equal(bubbleMenuSpanFor(3, true), 110);
+  assert.equal(bubbleMenuSpanFor(4, true), 118);
   // The historical 2-item layout is unchanged (+-span/2).
   assert.deepEqual(bubbleMenuAnglesFor(2, 90, 110), [35, 145]);
 });
 
-test('cursor submenu list and the main entry that owns it', () => {
-  const { cursorSubmenuEntries, mainBubbleMenuEntries } = bubbleMenu;
-  const sub = cursorSubmenuEntries();
-  // Two switches only (no 返回): the bubble/outside tap closes the whole menu.
-  assert.deepEqual(sub.map((entry) => entry.id), ['local-cursor', 'remote-cursor']);
-  assert.deepEqual(sub.map((entry) => entry.label), ['本地光标', '远端光标']);
-  // Sunshine PC main fan: [最小化, 全屏, 光标 ▸, 断开]; 断开 stays at the +end.
+test('settings submenu list and the main entry that owns it', () => {
+  const { settingsSubmenuEntries, mainBubbleMenuEntries } = bubbleMenu;
+  // Sunshine PC: the two cursor switches + 信息面板; VNC/RDP: 信息面板 only.
+  const subPcSun = settingsSubmenuEntries(true, false);
+  assert.deepEqual(subPcSun.map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'info-panel']);
+  assert.deepEqual(subPcSun.map((entry) => entry.label),
+    ['本地光标', '远端光标', '信息面板']);
+  assert.deepEqual(settingsSubmenuEntries(false, false).map((entry) => entry.id),
+    ['info-panel']);
+  // A phone appends 横竖屏 after 信息面板.
+  assert.deepEqual(settingsSubmenuEntries(true, true).map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'info-panel', 'rotate']);
+  assert.deepEqual(settingsSubmenuEntries(false, true).map((entry) => entry.id),
+    ['info-panel', 'rotate']);
+
+  // Sunshine PC main fan: [最小化, 全屏, 设置 ▸, 关闭]; 关闭 stays at the +end.
   const pcSun = mainBubbleMenuEntries(true, false, true);
   assert.deepEqual(pcSun.map((entry) => entry.id),
-    ['minimize', 'fullscreen', 'cursor', 'disconnect']);
-  assert.ok(pcSun[2].children !== undefined);
-  assert.equal(pcSun[2].children.length, 2);
-  // VNC/RDP keep the historical sets: no cursor entry, no children.
-  assert.deepEqual(mainBubbleMenuEntries(true, false, false).map((entry) => entry.id),
-    ['minimize', 'fullscreen', 'disconnect']);
-  assert.deepEqual(mainBubbleMenuEntries(false, true, false).map((entry) => entry.id),
-    ['main-list', 'disconnect']);
-});
-
-test('submenu labels never overlap a fan button (same geometry as the page)', () => {
-  const { labelsClearOfButtons, bubbleMenuAnglesFor } = bubbleMenu;
-  const cases = [
-    // Default bottom-right bubble (24 + 22 vp inset), PC-sized picture.
-    { w: 1000, h: 666, ax: 954, ay: 620, center: 225 },
-    // Center anchor: the fan can open towards the middle.
-    { w: 1000, h: 666, ax: 500, ay: 333, center: 225 },
-    // Near the left edge: the capsule flips to the right of its button.
-    { w: 1000, h: 666, ax: 46, ay: 620, center: 315 },
-    // Phone-sized portrait picture, default corner.
-    { w: 390, h: 844, ax: 344, ay: 798, center: 225 }
-  ];
-  for (const c of cases) {
-    for (const center of [c.center - 20, c.center, c.center + 20]) {
-      const angles = bubbleMenuAnglesFor(2, center, 90);
-      assert.equal(labelsClearOfButtons(c.ax, c.ay, 112, angles, 50, 27, 64, 20, c.w, c.h),
-        true, `overlap: anchor=${c.ax},${c.ay} center=${center}`);
-    }
-  }
+    ['minimize', 'fullscreen', 'settings', 'disconnect']);
+  assert.deepEqual(pcSun.map((entry) => entry.label),
+    ['最小化', '全屏', '设置 ▸', '关闭']);
+  assert.deepEqual(pcSun[2].children.map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'info-panel']);
+  // VNC/RDP PC: same main fan, but the sub-fan holds only the info panel.
+  const pcVnc = mainBubbleMenuEntries(true, false, false);
+  assert.deepEqual(pcVnc.map((entry) => entry.id),
+    ['minimize', 'fullscreen', 'settings', 'disconnect']);
+  assert.deepEqual(pcVnc[2].children.map((entry) => entry.id), ['info-panel']);
+  // Phone (Sunshine): no 全屏, and 横竖屏 joins the sub-fan.
+  const phoneSun = mainBubbleMenuEntries(false, true, true);
+  assert.deepEqual(phoneSun.map((entry) => entry.id),
+    ['main-list', 'settings', 'disconnect']);
+  assert.deepEqual(phoneSun[1].children.map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'info-panel', 'rotate']);
+  assert.deepEqual(phoneSun[1].children.map((entry) => entry.label),
+    ['本地光标', '远端光标', '信息面板', '横竖屏']);
+  // Phone VNC/RDP: sub-fan is the info panel + 横竖屏.
+  assert.deepEqual(mainBubbleMenuEntries(false, true, false)[1].children
+    .map((entry) => entry.id), ['info-panel', 'rotate']);
+  // Tablet (neither PC nor phone UI) keeps 全屏, like the PC.
+  const tabletSun = mainBubbleMenuEntries(false, false, true);
+  assert.deepEqual(tabletSun.map((entry) => entry.id),
+    ['main-list', 'fullscreen', 'settings', 'disconnect']);
+  assert.deepEqual(tabletSun[2].children.map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'info-panel']);
 });
 
 test('menu symbols map to existing sys.symbol names', () => {
@@ -888,7 +900,9 @@ test('menu symbols map to existing sys.symbol names', () => {
   const expected = {
     'minimize': 'minus',
     'main-list': 'list_bullet',
-    'cursor': 'mouse',
+    'settings': 'gearshape',
+    'info-panel': 'info_circle',
+    'rotate': 'rectangle_portrait_rotate',
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
     'disconnect': 'xmark'

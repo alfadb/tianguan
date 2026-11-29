@@ -133,6 +133,64 @@ export interface ClipboardInfo {
   version: number;
 }
 
+/**
+ * One timing series inside SessionStatus.perf (docs/napi-contract.md §状态 JSON
+ * 的 perf). Timings are microseconds averaged over the last completed
+ * one-second window; n is the sample count. Present in every session.
+ */
+export interface SessionPerfSeries {
+  n?: number;
+  mean?: number;
+  p50?: number;
+  max?: number;
+}
+
+/**
+ * SessionStatus.perf (docs/napi-contract.md §状态 JSON 的 perf). The base keys
+ * (windowMs..takeFrame) are always present; the Sunshine pipeline / RTT /
+ * media-counter keys below are only present while a Sunshine session is
+ * connected (missing otherwise). The media counters (videoBytes..) are
+ * cumulative since stream start: ArkTS computes rates by differencing two
+ * consecutive samples. All fields optional because the JSON omits keys that
+ * are not applicable to the current session / protocol.
+ */
+export interface SessionPerfInfo {
+  // Base one-second window (always present).
+  windowMs?: number;
+  frames?: number;
+  delivered?: number;
+  decode?: SessionPerfSeries;
+  convert?: SessionPerfSeries;
+  pixWait?: SessionPerfSeries;
+  commit?: SessionPerfSeries;
+  takeFrame?: SessionPerfSeries;
+  // Sunshine pipeline snapshot (5 s window, milliseconds) + render thread.
+  inFps?: number;
+  decFps?: number;
+  outFps?: number;
+  lagMsAvg?: number;
+  lagMsP95?: number;
+  convertMsAvg?: number;
+  commitMsAvg?: number;
+  netToSubmitMsAvg?: number;
+  submitToOutputMsAvg?: number;
+  captureToSwapMsAvg?: number;
+  captureToSwapMsP95?: number;
+  receiveToSwapMsAvg?: number;
+  latencySource?: number;
+  perfWindowMs?: number;
+  // Sunshine network RTT estimate (milliseconds, sampled every 5 s).
+  rttMsAvg?: number;
+  rttMsMin?: number;
+  // Sunshine cumulative media counters since stream start (bytes / frames /
+  // packets; rates are computed by ArkTS differencing two samples).
+  videoBytes?: number;
+  videoFrames?: number;
+  audioBytes?: number;
+  audioPackets?: number;
+  audioLostPackets?: number;
+}
+
 /** sessionStatus(sessionId) JSON (docs/napi-contract.md §状态 JSON). */
 export interface SessionStatus {
   id: string;
@@ -148,6 +206,12 @@ export interface SessionStatus {
   fingerprint?: string;
   pixelBytes?: number;
   clipboardTruncated?: boolean;
+  /**
+   * Timing / throughput stats. Present in every session (base one-second
+   * window); the Sunshine pipeline, RTT and cumulative media-counter keys are
+   * added only while a Sunshine session is connected. See SessionPerfInfo.
+   */
+  perf?: SessionPerfInfo;
   /**
    * Verdict on the most recent requestDesktopSize() call. 'unknown' (nothing
    * asked yet / after reconnect / RDP server has not applied it), 'ok' (the

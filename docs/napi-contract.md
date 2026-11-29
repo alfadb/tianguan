@@ -127,8 +127,11 @@
 | `latencySource` | 上一次 5 秒窗口用的时间源：`1` = presentationTimeUs，`2` = receiveTimeUs 退化，`0` = 无样本 |
 | `rttMsAvg` / `rttMsMin` | 网络往返时延（毫秒，`common-c` 的 ENet 统计 `LiGetEstimatedRttInfo`）：`rttMsAvg` 是最近一个窗口的平均 RTT；接口只给 avg 与 variance，`rttMsMin` 取本串流观察到的最小估计 `max(0, avg − variance)`。只能在 `LiStartConnection()` 与 `LiStopConnection()` 之间采样；ENet 统计还没就绪（刚连上/对端不用 ENet）时这两个字段不出现 |
 | `perfWindowMs` | 上述 5 秒窗口的实际长度 |
+| `videoBytes` / `videoFrames` | **累计**视频计数（本次串流从起流起，不清零不滚动）：`videoBytes` 是送进解码器的 AnnexB 累计字节（含 SPS/PPS/VPS），`videoFrames` 是成功解码并提交给宿主的累计帧数。只有 Sunshine 会话且串流槽存在时出现；码率（字节/秒）由 ArkTS 侧对两次采样做差分计算，原生侧不提供速率 |
+| `audioBytes` / `audioPackets` / `audioLostPackets` | **累计**音频计数（同上语义）：Opus 包累计字节数、收到的 Opus 包数（不是解码后帧数）、common-c 用空包标记的丢包数（PLC 次数）。出现条件同上 |
 
 - 这些都是**只读快照**，读取不等待解码或渲染；窗口没有样本时为 `0`。未连接、还没攒满一个 5 秒窗口、或没有挂载原生渲染器时，对应字段为 `0`（`perfWindowMs=0` 表示解码侧尚未发布过窗口）。
+- `videoBytes`/`videoFrames`/`audioBytes`/`audioPackets`/`audioLostPackets` 是**累计值**（不是窗口摘要，也不做速率换算）：通过各媒体槽已有的 `stats()` 快照读取，键只在当前连接尝试已创建媒体槽时出现；媒体槽被释放（未 setup / 已停止）时整段省略。速率（码率 / 网速 / 丢包率）由 ArkTS 侧按两次采样的差分计算；重新起流（含自动重连）后计数从头累计。
 - 只有 Sunshine 的帧镜像会写提交时间戳（`commitTimeUs`），所以 `lagMsAvg`/`lagMsP95` 只对 Sunshine 有意义；VNC/RDP 不产生这两个字段。Surface 模式下 `convertMsAvg`/`commitMsAvg` 恒为 0（CPU 转换与镜像拷贝都不存在）。
 - 后端同时每 5 秒打一条 W 级日志：`sunshine perf: rtt=…/… inputLag=…/… in=…fps dec=…fps out=…fps netToSubmit=…/… submitToOutput=…/… convert=…/… commit=…/… lag=…/… swap=…/… surface=…/… captureToSwap=…/… receiveToSwap=…/… (avg/p95 ms, latency=pts|recv|none, window=…ms, dropped=…, sendCalls=… sendFail=…)`——`rtt` 是 `avg/min` 网络往返时延（取不到时打印 `rtt=n/a` 并在行尾注明 `rtt unavailable`），`inputLag` 是「入队 → `LiSend*` 返回」的平均/P95（原 `sunshine input:` 行已并入本行），三项放在一起便于区分鼠标传递延迟与画面延迟，其中 `swap` 是「取到帧（Surface 模式是完成 `UpdateSurfaceImage`）到 `eglSwapBuffers` 返回」，`surface` 只在 Surface 模式下非 0（帧可用到 swap 返回），`captureToSwap` 是端到端延迟（见上表，`latency` 标明用的是 PTS 还是退化到首包接收时刻）；渲染线程自己的 `TianguanRender` 统计行也带 `lag=`/`pickupSwap=`/`captureToSwap=`/`receiveToSwap=`（Surface 模式带 `src=surface`/`frameToSwap=`/`swapInterval=`）。这些数字只用于定位瓶颈，不改变任何渲染或解码行为。
 

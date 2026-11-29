@@ -26,6 +26,13 @@ namespace tianguan {
 void sunshineNoteInputQueueLag(unsigned long long lagUs);
 // 当前串流最近一次采到的网络 RTT（毫秒）与本串流最小估计；无值时返回 false。
 bool sunshineRttStatus(unsigned int* avgMs, unsigned int* minMs);
+// 本次串流的累计媒体计数（字节 / 帧数，来自各 sink 的 stats() 快照）；当前没有
+// 串流槽时返回 false 且全部输出置 0。见 sunshine_backend.cxx 的实现注释。
+bool sunshineMediaStats(unsigned long long* videoBytes,
+                        unsigned long long* videoFrames,
+                        unsigned long long* audioBytes,
+                        unsigned long long* audioPackets,
+                        unsigned long long* audioLostPackets);
 }  // namespace tianguan
 #endif
 #include <rfb/CConnection.h>
@@ -4195,13 +4202,32 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
     // 耗时放在同一个 perf 对象里，便于区分「鼠标传递延迟」与「画面延迟」。
     unsigned int rttAvg = 0;
     unsigned int rttMin = 0;
+    perfExtra = std::string(numbers);
     if (tianguan::sunshineRttStatus(&rttAvg, &rttMin)) {
       char rttNumbers[96];
       std::snprintf(rttNumbers, sizeof(rttNumbers),
                     ",\"rttMsAvg\":%u,\"rttMsMin\":%u", rttAvg, rttMin);
-      perfExtra = std::string(numbers) + rttNumbers;
-    } else {
-      perfExtra = numbers;
+      perfExtra += rttNumbers;
+    }
+    // 累计媒体计数（本会话从起流起累计，不做速率换算；速率由 ArkTS 侧差分）。
+    // 追加在 perf 对象最后，additive；getter 无效（当前没有串流槽）时整段省略，
+    // 即这些键只在计数有效时出现——这是契约文档（docs/napi-contract.md）记录的
+    // 语义。
+    unsigned long long videoBytes = 0;
+    unsigned long long videoFrames = 0;
+    unsigned long long audioBytes = 0;
+    unsigned long long audioPackets = 0;
+    unsigned long long audioLostPackets = 0;
+    if (tianguan::sunshineMediaStats(&videoBytes, &videoFrames, &audioBytes,
+                                     &audioPackets, &audioLostPackets)) {
+      char mediaNumbers[192];
+      std::snprintf(mediaNumbers, sizeof(mediaNumbers),
+                    ",\"videoBytes\":%llu,\"videoFrames\":%llu,"
+                    "\"audioBytes\":%llu,\"audioPackets\":%llu,"
+                    "\"audioLostPackets\":%llu",
+                    videoBytes, videoFrames, audioBytes, audioPackets,
+                    audioLostPackets);
+      perfExtra += mediaNumbers;
     }
   }
 #endif
