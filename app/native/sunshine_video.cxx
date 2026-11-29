@@ -93,6 +93,17 @@ void logDebug(const std::string& line) {
 #endif
 }
 
+// 输入槽位归还有明确错误（槽位可能已经拿不回来）时用 E：这会导致解码器可用
+// 输入 buffer 变少，必须可从日志定位。
+void logError(const std::string& line) {
+#if defined(__MUSL__)
+  OH_LOG_Print(LOG_APP, LOG_ERROR, 0, "TianguanDiag", "%{public}s", line.c_str());
+#else
+  std::fprintf(stderr, "E TianguanDiag %s\n", line.c_str());
+  std::fflush(stderr);
+#endif
+}
+
 std::string formatText(const char* format, ...) {
   char buffer[512];
   va_list args;
@@ -359,6 +370,12 @@ struct FreeInputBuffer {
   OH_AVBuffer* buffer;
 };
 
+// 一次 PushInputBuffer 尝试之后输入槽位的归属：
+//   Submitted        —— 已交给解码器，等它下次从 onNeedInputBuffer 交还；
+//   StillClientOwned —— 还没 Push（预检失败），槽位仍归客户端，可放回复用；
+//   OwnershipUnknown —— Push 返回失败且无法确定槽位归属，只能丢弃并打 E。
+enum class InputSlotResult { Submitted, StillClientOwned, OwnershipUnknown };
+
 // 一次输入下发的记录：输出回调拿同样的 PTS 回来配对 submitToOutput 间隔。
 // 有界（解码器同时在途的帧远少于这个数），满了丢最旧的。
 struct PendingSubmit {
@@ -597,7 +614,13 @@ class AvCodecVideoSink : public SunshineVideoSink {
       }
       stats_.bytes += static_cast<unsigned long long>(total);
     }
-    if (hasInput) pushInput(codec, input, unit);
+    if (hasInput) {
+      // 槽位从 freeInputs_ 取走后由 pushInput 内的 InputBufferGuard 保证恰好
+      // 归还一次：成功时所有权交给解码器；预检失败时放回空闲队列；Push 失败
+      // 归属不明时打 E 并丢弃。两种失败都丢了这一帧，请求同步帧恢复。
+      if (pushInput(codec, input, unit) != InputSlotResult::Submitted)
+        result = DR_NEED_IDR;
+    }
     if (dropped) {
       g_videoPerf.noteDroppedUnit();
       logWarnThrottled("sunshine video: input queue full, dropped a decode unit");
@@ -791,10 +814,50 @@ class AvCodecVideoSink : public SunshineVideoSink {
     return codec;
   }
 
+  // 输入槽位归还的统一出口：只有仍归客户端的槽位能放回空闲队列复用。返回
+  // false 表示解码器已经停止/销毁，槽位随解码器一起作废，同时打 E 留证——不应
+  // 发生的数据丢失必须能定位。
+  bool returnInputBuffer(const FreeInputBuffer& input) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (running_ && codec_ != nullptr) {
+        freeInputs_.push_back(input);
+        return true;
+      }
+    }
+    logError(formatText(
+        "sunshine video: input buffer index=%u not returned (decoder stopped)",
+        input.index));
+    return false;
+  }
+
+  // 输入槽位的 RAII 守卫：取出后无论后续成功、失败、异常提前返回还是 stop 中断，
+  // 都只在没有被显式处理时走统一的归还函数，保证恰好归还一次。
+  class InputBufferGuard {
+   public:
+    InputBufferGuard(AvCodecVideoSink* sink, const FreeInputBuffer& input)
+        : sink_(sink), input_(input) {}
+    ~InputBufferGuard() {
+      if (!settled_) sink_->returnInputBuffer(input_);
+    }
+    // Push 成功：槽位已经交给解码器，析构不再归还。
+    void submitted() { settled_ = true; }
+    // Push 失败且归属不明：不能复用（E 日志已在 pushInput 里打过）。
+    void abandoned() { settled_ = true; }
+
+   private:
+    AvCodecVideoSink* sink_;
+    FreeInputBuffer input_;
+    bool settled_ = false;
+  };
+
   // 把单元填进解码器交还的输入 buffer 并下发。调用方持有 ActiveCall，因此这里
-  // 可以放心使用 codec（stop() 会等这一轮结束）。
-  bool pushInput(OH_AVCodec* codec, const FreeInputBuffer& input,
-                 const QueuedDecodeUnit& unit) {
+  // 可以放心使用 codec（stop() 会等这一轮结束）。槽位由本函数内的
+  // InputBufferGuard 统一归还：成功=交给解码器，预检失败=放回空闲队列，Push
+  // 失败归属不明=丢弃并打 E；异常提前返回时析构兜底归还。
+  InputSlotResult pushInput(OH_AVCodec* codec, const FreeInputBuffer& input,
+                            const QueuedDecodeUnit& unit) {
+    InputBufferGuard guard(this, input);
     uint8_t* addr = OH_AVBuffer_GetAddr(input.buffer);
     const int32_t capacity = OH_AVBuffer_GetCapacity(input.buffer);
     if (addr == nullptr || capacity <= 0 ||
@@ -802,7 +865,7 @@ class AvCodecVideoSink : public SunshineVideoSink {
       logWarnThrottled(formatText(
           "sunshine video: input buffer too small (%d < %zu bytes)",
           static_cast<int>(capacity), unit.annexB.size()));
-      return false;
+      return InputSlotResult::StillClientOwned;
     }
     std::memcpy(addr, unit.annexB.data(), unit.annexB.size());
     OH_AVCodecBufferAttr attr;
@@ -816,23 +879,30 @@ class AvCodecVideoSink : public SunshineVideoSink {
                                 : AVCODEC_BUFFER_FLAGS_NONE;
     if (OH_AVBuffer_SetBufferAttr(input.buffer, &attr) != AV_ERR_OK) {
       logWarnThrottled("sunshine video: SetBufferAttr failed");
-      return false;
+      return InputSlotResult::StillClientOwned;
     }
     const uint64_t submitUs = monotonicMicros();
     std::lock_guard<std::mutex> apiLock(codecApiMutex_);
     const OH_AVErrCode result = OH_VideoDecoder_PushInputBuffer(codec, input.index);
     if (result != AV_ERR_OK) {
-      logWarnThrottled(formatText("sunshine video: PushInputBuffer failed: %d",
-                                  static_cast<int>(result)));
-      return false;
+      // 归还失败：错误码不足以判断槽位是仍在客户端还是已被解码器收走。复用有
+      // 可能造成同一索引被下发两次，因此丢弃这个槽位并要求同步帧恢复。
+      logError(formatText(
+          "sunshine video: input buffer index=%u lost: PushInputBuffer failed [%d]",
+          input.index, static_cast<int>(result)));
+      guard.abandoned();
+      return InputSlotResult::OwnershipUnknown;
     }
+    // Push 已成功：所有权立刻交给解码器。先标记再记统计，后面的入队操作即使
+    // 抛异常也不会把这枚槽位重复归还到空闲队列。
+    guard.submitted();
     // 分段耗时 2：记下「送进解码器」的时刻，输出回调用同一个 PTS 配对。
     {
       std::lock_guard<std::mutex> lock(mutex_);
       pendingSubmits_.push_back(PendingSubmit(unit.ptsUs, submitUs, unit.receiveTimeUs));
       while (pendingSubmits_.size() > kMaxPendingSubmits) pendingSubmits_.pop_front();
     }
-    return true;
+    return InputSlotResult::Submitted;
   }
 
   void handleInputBuffer(uint32_t index, OH_AVBuffer* buffer) {
@@ -861,7 +931,10 @@ class AvCodecVideoSink : public SunshineVideoSink {
         freeInputs_.push_back(FreeInputBuffer(index, buffer));
       }
     }
-    if (hasUnit) pushInput(codec, FreeInputBuffer(index, buffer), unit);
+    if (hasUnit) {
+      // 回调交还的槽位同样由 pushInput 内的守卫保证恰好归还一次。
+      (void)pushInput(codec, FreeInputBuffer(index, buffer), unit);
+    }
   }
 
   // ---- 输出路径 -------------------------------------------------------------

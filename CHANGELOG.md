@@ -31,6 +31,7 @@
 - NAPI：删除 `submitPin`；状态 JSON 的 `pairing` 增加 `pin`、`clientCertSha256` 与 `reason`，详见 `docs/napi-contract.md`。
 - 同一 Sunshine 主机只允许一个会话窗口（2026-11-29）：按「协议 sunshine + host（小写，端口不计）」跨连接条目判定，已有会话或在途连接时「连接」「保存并连接」等新建路径改为激活现有窗口（失败 / 断开 / 重连中则先重连）并提示，卡片「⋯」菜单对 Sunshine 隐藏「新建会话」；复制副本、同主机不同端口同样命中。RDP 的同账号规则不变，VNC 多会话不变。原生侧不再做本机串流互斥或排队等待。
 - NAPI：导出数 34 → 35（新增 `resolveSunshineConfirm`）；状态 JSON 的 `state` 增加 `confirm-required`、`errorCode` 增加 `cancelled`，并新增 `confirm` 对象，详见 `docs/napi-contract.md`。
+- Sunshine 渲染线程退役窗口内的释放请求改为有界等待（2026-11-29）：`renderReleaseExternalSource` 遇到线程正在退出（`retiring`）时旧实现直接返回，调用方可能在旧 `NativeImage` 销毁前就建下一代源，两代资源短暂重叠；现在仍不投递新的释放请求（teardown 会销毁这一代源），但沿用同一条 ≤2 秒的有界等待，等完成代次覆盖这一代或 `loopFinished` 置位后才放行。
 
 ### 修复
 
@@ -42,6 +43,9 @@
 - Sunshine 不再自动取消不是本会话建立的主机会话（2026-11-29）：主机 BUSY 时只有归属记录属于本会话且运行的是目标应用才 `/resume` 接管，否则进入 `confirm-required` 等用户决定；`/launch` / `/resume` 发包前先登记归属（超时不撤销，明确失败才撤销），主机变 FREE / 换应用 / 结束本机串流 / 进入人工重连 / 停止收尾即失效。停止与断开发 `/cancel` 前用已认证 `/serverinfo` 复核，只有主机明确 FREE、换了应用或记录不属本会话才跳过（日志带 `current_game` / `appId` / `owned` / `reason`）；`/serverinfo` 读不到时照常尽力 `/cancel`，不把一次抖动误判成别人的会话。
 - Sunshine 首连 `/launch` / `/resume` 超时 10 秒 → 30 秒（主机拉起 Desktop 实测 9–10 秒）：旧超时会误判成网络超时，重连看到自己的会话 BUSY 后弹确认卡，甚至连锁到 `/cancel` + RTSP 连败。
 - Sunshine 首连 RTSP 握手「主机未就绪」（`ECONNREFUSED` / `ETIMEDOUT`）改为独立预算：从第一次失败起 90 秒、退避 1→2→3 秒（封顶 3 秒），不计入配对「连续 2 次传输失败转 `failed`」的计数，也不走通用网络退避；期间不发 `/cancel` 并保留归属记录，90 秒后以 `failed` + `network` 停下并提示主机未就绪。
+- Sunshine 音频丢包走 Opus PLC（2026-11-29）：moonlight-common-c 用空包（`data=NULL` / 长度 0）表示丢包，旧实现直接跳过，每丢一个包就是一段静音或波形断裂；现在对空包调用 libopus 的丢包隐藏生成衔接音频继续播放，首个正常包解码成功前不呼叫 PLC（那时解码器没有可延续的状态）。新增丢包统计，每 5 秒与 stop 时打印 W 级 `sunshine audio: lost packets=N`。
+- Sunshine 音频渲染器不可用不再拖垮整条串流（2026-11-29）：`OH_AudioRenderer` 初始化失败时旧实现让 `init` 返回非 0、整条串流失败；现在保留解码器与环形缓冲、降级为静音并返回成功，视频与输入照常，W 日志 `sunshine audio: renderer unavailable (<原因>); streaming video only`。注册渲染器错误回调后，串流中渲染器报错同样降级为静音（写回调只补静音帧），不断流、不重连。
+- Sunshine 解码输入 buffer 恰好归还一次（2026-11-29）：所有取得 input buffer 的路径（容量/属性预检失败、`PushInputBuffer` 失败、stop 中断）由 RAII 守卫（`InputBufferGuard`）统一归还，保证每个槽位恰好归还一次；`PushInputBuffer` 失败时错误码不足以判断槽位归属，该索引不再复用并记 E 级 `sunshine video: input buffer index=N lost: PushInputBuffer failed`，同时按丢帧请求同步帧恢复，避免输入槽位越丢越少、丢几次后画面永久冻结。
 
 ### 构建
 

@@ -12,11 +12,15 @@
 //            环形缓冲取 PCM；回调先预缓冲约 80 ms 再出声，欠载时退回预缓冲
 //            并补静音，避免抖动造成周期性咔哒声；
 //   decodeAndPlaySample(): opus_multistream_decode() 解出交织 S16 后写环形缓冲，
-//            满时丢最旧的 PCM，让播放跟随实时；
+//            满时丢最旧的 PCM，让播放跟随实时；common-c 用空包（data=NULL /
+//            长度 0）表示丢包，此时用同一个解码器的 PLC（fec=0）播出一段替代
+//            音频并累计丢包数；首个正常包之前不呼叫 PLC；
 //   stop(): 停止并释放 OH_AudioRenderer、销毁解码器、清空缓冲，但不释放本对象。
+// 音频是旁路：OH_AudioRenderer 初始化失败或串流中报错时降级为静音（init 仍返回
+// 0，会话保留视频与输入），收到的包只计数并按丢弃处理；只有解码器配置本身无效
+// 才让 init 返回非 0。
 // 采样率/声道数以 init 协商值为准（可能是 48kHz 立体声，也可能随服务端变化；
-// 5.1/7.1 是否可播放取决于 OH_AudioRenderer 是否接受该声道数，失败会让 init
-// 返回非 0 而不是静默变声）。
+// 5.1/7.1 是否可播放取决于 OH_AudioRenderer 是否接受该声道数）。
 #pragma once
 
 #include <Limelight.h>
@@ -26,9 +30,15 @@ namespace tianguan {
 // 只读计数，供后端定期打日志。
 struct SunshineAudioStats {
   SunshineAudioStats()
-      : packets(0), bytes(0), sampleRate(0), channels(0), samplesPerFrame(0) {}
+      : packets(0),
+        bytes(0),
+        lostPackets(0),
+        sampleRate(0),
+        channels(0),
+        samplesPerFrame(0) {}
   unsigned long long packets;  // receive 到的 Opus 包数（不是解码后帧数）
   unsigned long long bytes;
+  unsigned long long lostPackets;  // common-c 用空包标记的丢包数（PLC 次数）
   int sampleRate;
   int channels;
   int samplesPerFrame;
@@ -42,10 +52,12 @@ class SunshineAudioSink {
 
   virtual ~SunshineAudioSink() {}
 
-  // AUDIO_RENDERER_CALLBACKS::init。返回 0 表示成功，非 0 会让 common-c 放弃启动。
+  // AUDIO_RENDERER_CALLBACKS::init。返回 0 表示接受本次音频：渲染器不可用时静音
+  // 降级仍返回 0；只有 Opus 配置/解码器本身无效才返回非 0（会让 common-c 放弃启动）。
   virtual int init(int audioConfiguration,
                    const POPUS_MULTISTREAM_CONFIGURATION opusConfig) = 0;
-  // AUDIO_RENDERER_CALLBACKS::decodeAndPlaySample。sampleLength 是字节数。
+  // AUDIO_RENDERER_CALLBACKS::decodeAndPlaySample。sampleLength 是字节数；
+  // data=NULL / 长度 0 表示 common-c 标记的丢包，用 PLC 生成替代音频。
   virtual void decodeAndPlaySample(char* sampleData, int sampleLength) = 0;
   // AUDIO_RENDERER_CALLBACKS::stop：音频线程已经停下，停止播放并清计数，不释放对象。
   virtual void stop() = 0;

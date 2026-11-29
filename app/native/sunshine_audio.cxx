@@ -5,10 +5,12 @@
 // 数据通路与 rdp_backend.cxx 的 rdpsnd 路径一致：
 //   common-c 音频线程：decodeAndPlaySample -> opus_multistream_decode -> 交织
 //                      S16 PCM -> 环形缓冲（满时丢最旧，保持实时）；
+//                      空包（data=NULL / 长度 0）表示丢包，走 Opus PLC；
 //   OHOS 音频线程：拉模式写回调从环形缓冲取 PCM 填 callbackBuffer，不足部分
 //                  补静音，返回 AUDIO_DATA_CALLBACK_RESULT_VALID；
 //   会话线程：init 建解码器与渲染器，stop 停渲染器、销毁解码器、清空缓冲。
-// 音频是旁路：解码失败只计数并按 5 秒限频打日志，绝不让音频线程崩溃或影响串流。
+// 音频是旁路：解码失败只计数并按 5 秒限频打日志；渲染器建不起来或中途报错时
+// 降级为静音（init 返回 0 让视频/输入继续），绝不让音频线程崩溃或影响串流。
 //
 // 锁与所有权：
 //   lifecycle_    串行化 init/stop 的渲染器创建与销毁（会话线程）；
@@ -112,6 +114,7 @@ class OpusAudioSink : public SunshineAudioSink {
         decodeRate_(0),
         decodeChannels_(0),
         decodeSamplesPerFrame_(0),
+        decoderPrimed_(false),
         readPos_(0),
         writePos_(0),
         used_(0),
@@ -121,12 +124,14 @@ class OpusAudioSink : public SunshineAudioSink {
         samplesPerFrame_(0),
         renderer_(nullptr),
         started_(false),
+        rendererMuted_(true),
         primed_(false),
         prebufferBytes_(0),
         playbackLogged_(false),
         bytesPlayed_(0),
         underruns_(0),
         dropped_(0),
+        lostPackets_(0),
         lastStatsMs_(0),
         lastStatsBytes_(0),
         statsLines_(0),
@@ -147,10 +152,12 @@ class OpusAudioSink : public SunshineAudioSink {
 
   // 写回调的实现：从环形缓冲取 size 字节填 out，不足补静音，返回实际 PCM 字节数。
   size_t fill(uint8_t* out, size_t size);
+  // OH_AudioRenderer 的错误回调：只把音频降级为静音，不触碰会话。
+  void handleRendererError(int error);
 
  private:
-  // 建 OH_AudioRenderer 并 Start。返回 false 时音频不可用（init 随之失败）。
-  bool startRenderer();
+  // 建 OH_AudioRenderer 并 Start。失败时把原因写进 *error（供唯一的 W 日志引用）。
+  bool startRenderer(std::string* error);
   // 停渲染器、销毁解码器、清空缓冲。调用方必须持有 lifecycle_。
   void stopLocked();
   // 把交织 S16 PCM 追加进环形缓冲，满时丢最旧。调用方持 decoder_lock_。
@@ -169,6 +176,9 @@ class OpusAudioSink : public SunshineAudioSink {
   int decodeRate_;
   int decodeChannels_;
   int decodeSamplesPerFrame_;
+  // 已经解过至少一个正常包（受 decoder_lock_ 保护）：首个正常包之前不呼叫 PLC，
+  // 那时解码器还没有可延续的状态，PLC 只会产生无意义的声音。
+  bool decoderPrimed_;
   // 保护环形缓冲与 renderer_/started_：写回调与 push/stop 互斥。
   std::mutex lock_;
   std::vector<uint8_t> ring_;
@@ -181,6 +191,8 @@ class OpusAudioSink : public SunshineAudioSink {
   int samplesPerFrame_;
   OH_AudioRenderer* renderer_;
   bool started_;
+  // 渲染器不可用（初始化失败或串流中报错）：音频旁路降级为静音，收到的包只计数。
+  std::atomic<bool> rendererMuted_;
   // 抗抖动状态（受 lock_ 保护）：primed_ 为 false 表示还在预缓冲/刚欠载，
   // 写回调只吐静音；积够 prebufferBytes_ 才转到播放态。
   bool primed_;
@@ -189,6 +201,8 @@ class OpusAudioSink : public SunshineAudioSink {
   std::atomic<uint64_t> bytesPlayed_;
   std::atomic<uint64_t> underruns_;
   std::atomic<uint64_t> dropped_;
+  // common-c 用空包标记的丢包数（PLC 次数），随周期统计打印。
+  std::atomic<uint64_t> lostPackets_;
   uint64_t lastStatsMs_;
   uint64_t lastStatsBytes_;
   int statsLines_;
@@ -210,6 +224,16 @@ OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
       static_cast<uint8_t*>(audioData), static_cast<size_t>(audioDataSize));
   // 静音也是有效数据：绝不返回 INVALID，否则框架会跳过缓冲区并自己报错。
   return AUDIO_DATA_CALLBACK_RESULT_VALID;
+}
+
+// OH_AudioRenderer 的错误回调（API 20+ 的独立回调入口）。音频是旁路：这里只能
+// 记下「渲染器不可用」并让播放降级为静音，不能断开串流，也不能重连。
+void audioRendererError(OH_AudioRenderer* renderer, void* userData,
+                        OH_AudioStream_Result error) {
+  (void)renderer;
+  if (userData == nullptr) return;
+  static_cast<OpusAudioSink*>(userData)->handleRendererError(
+      static_cast<int>(error));
 }
 
 int OpusAudioSink::init(int audioConfiguration,
@@ -267,6 +291,7 @@ int OpusAudioSink::init(int audioConfiguration,
     decodeRate_ = sampleRate;
     decodeChannels_ = channelCount;
     decodeSamplesPerFrame_ = samplesPerFrame;
+    decoderPrimed_ = false;
     pcm_.swap(pcm);
   }
   // 0.5 秒的 PCM：sampleRate * channels * 2 字节 / 2，钳制后按帧对齐。
@@ -313,30 +338,56 @@ int OpusAudioSink::init(int audioConfiguration,
       "samplesPerFrame=%d, ring=%zu bytes",
       audioConfiguration, sampleRate, channelCount, streams, coupledStreams,
       samplesPerFrame, ringBytes));
-  if (!startRenderer()) {
-    // 按约定返回非 0 让 common-c 放弃启动音频；已建的解码器/缓冲一并回收。
-    stopLocked();
-    return -1;
+  // 渲染器只是旁路：建不起来时降级为静音并返回成功，让 common-c 继续视频与输入，
+  // 而不是因为本机没有音频输出就拆掉整条串流。解码器/环形缓冲保留，收到的包按
+  // discarded 计数。
+  std::string rendererError;
+  if (!startRenderer(&rendererError)) {
+    rendererMuted_.store(true);
+    logWarn(formatText(
+        "sunshine audio: renderer unavailable (%s); streaming video only",
+        rendererError.c_str()));
+    return 0;
   }
+  rendererMuted_.store(false);
   return 0;
 }
 
 void OpusAudioSink::decodeAndPlaySample(char* sampleData, int sampleLength) {
-  if (sampleData == nullptr || sampleLength <= 0) return;
-  {
+  // common-c 用空包（长度 0 或 NULL data）表示这一帧没收到。直接 return 会绕过
+  // Opus 的丢包隐藏：每丢一个包就是一段静音或波形断裂。下面用 PLC 生成替代音频。
+  const bool lostPacket = sampleData == nullptr || sampleLength <= 0;
+  if (lostPacket) {
+    lostPackets_.fetch_add(1);
+  } else {
     std::lock_guard<std::mutex> guard(stats_mutex_);
     ++stats_.packets;
     stats_.bytes += static_cast<unsigned long long>(sampleLength);
   }
+  if (rendererMuted_.load()) {
+    // 渲染器不可用（初始化失败或串流中报错）：音频已降级为静音，解码/PLC 都没有
+    // 意义，只把 payload 计入丢弃。
+    if (!lostPacket) discarded_.fetch_add(static_cast<uint64_t>(sampleLength));
+    return;
+  }
   std::lock_guard<std::mutex> decoderGuard(decoder_lock_);
   if (decoder_ == nullptr || pcm_.empty()) {
     // init 失败或已 stop：晚到的包只计数，不解码。
-    discarded_.fetch_add(static_cast<uint64_t>(sampleLength));
+    if (!lostPacket) discarded_.fetch_add(static_cast<uint64_t>(sampleLength));
     return;
   }
+  if (lostPacket && !decoderPrimed_) {
+    // 流刚启动、还没解过任何正常包：解码器没有可延续的状态，不呼叫 PLC。
+    return;
+  }
+  // 空包走 PLC：data=NULL、len=0 是 libopus 文档里的丢包隐藏入口。fec 参数在这种
+  // 调用下被忽略（没有携带 FEC 数据的「当前包」可解），常规 PLC 传 0。
+  const unsigned char* data =
+      lostPacket ? nullptr
+                 : reinterpret_cast<const unsigned char*>(sampleData);
   const int decoded = opus_multistream_decode(
-      decoder_, reinterpret_cast<const unsigned char*>(sampleData), sampleLength,
-      pcm_.data(), decodeSamplesPerFrame_, 0);
+      decoder_, data, lostPacket ? 0 : sampleLength, pcm_.data(),
+      decodeSamplesPerFrame_, 0);
   if (decoded < 0) {
     // 单个坏包只损失这点声音：计数并限频打日志，绝不让音频线程崩溃。
     const uint64_t failures = decodeFailures_.fetch_add(1) + 1;
@@ -351,6 +402,8 @@ void OpusAudioSink::decodeAndPlaySample(char* sampleData, int sampleLength) {
     }
     return;
   }
+  // 至少解过一个正常包之后，解码器才有可延续的状态供 PLC 使用。
+  if (!lostPacket) decoderPrimed_ = true;
   // 解码器在 priming 时可能解出 0 帧，这不是失败，也没有可入队的 PCM。
   if (decoded == 0) return;
   pushPcm(reinterpret_cast<const uint8_t*>(pcm_.data()),
@@ -395,7 +448,8 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
   size_t real = 0;
   {
     std::lock_guard<std::mutex> guard(lock_);
-    if (started_) {
+    // 渲染器不可用时只吐静音：不再消费环形缓冲，也不假装在播放。
+    if (started_ && !rendererMuted_.load()) {
       // 预缓冲：积够目标（或至少一个回调的量）才出声，之前的回调只吐静音，
       // 这段静音不算欠载。
       if (!primed_ && used_ >= std::max(prebufferBytes_, size)) {
@@ -433,7 +487,7 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
   return real;
 }
 
-bool OpusAudioSink::startRenderer() {
+bool OpusAudioSink::startRenderer(std::string* error) {
   int sampleRate = 0;
   int channelCount = 0;
   {
@@ -445,8 +499,8 @@ bool OpusAudioSink::startRenderer() {
   OH_AudioStream_Result result =
       OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER);
   if (result != AUDIOSTREAM_SUCCESS || builder == nullptr) {
-    logWarn(formatText("audio: OH_AudioStreamBuilder_Create failed [%d]",
-                       static_cast<int>(result)));
+    *error = formatText("OH_AudioStreamBuilder_Create failed [%d]",
+                        static_cast<int>(result));
     return false;
   }
   // 与 rdp_backend.cxx 完全相同的构建顺序与档位：S16LE / RAW / 普通延迟 /
@@ -475,25 +529,36 @@ bool OpusAudioSink::startRenderer() {
   };
   for (const Step& step : steps) {
     if (step.result == AUDIOSTREAM_SUCCESS) continue;
-    logWarn(formatText(
-        "audio: OH_AudioStreamBuilder_%s failed [%d], %dHz %dch", step.name,
-        static_cast<int>(step.result), sampleRate, channelCount));
+    *error = formatText("OH_AudioStreamBuilder_%s failed [%d], %dHz %dch",
+                        step.name, static_cast<int>(step.result), sampleRate,
+                        channelCount);
     (void)OH_AudioStreamBuilder_Destroy(builder);
     return false;
+  }
+  // 串流中渲染器报错（服务死亡等）也要降级为静音而不是断流：注册独立的错误
+  // 回调。注册失败只意味着检测不到这类错误，不阻止音频继续工作。
+  result = OH_AudioStreamBuilder_SetRendererErrorCallback(builder,
+                                                          audioRendererError,
+                                                          this);
+  if (result != AUDIOSTREAM_SUCCESS) {
+    logWarn(formatText(
+        "audio: SetRendererErrorCallback failed [%d]; renderer errors will not be "
+        "detected",
+        static_cast<int>(result)));
   }
   OH_AudioRenderer* created = nullptr;
   result = OH_AudioStreamBuilder_GenerateRenderer(builder, &created);
   (void)OH_AudioStreamBuilder_Destroy(builder);
   if (result != AUDIOSTREAM_SUCCESS || created == nullptr) {
-    logWarn(formatText("audio: OH_AudioStreamBuilder_GenerateRenderer failed [%d]",
-                       static_cast<int>(result)));
+    *error = formatText("OH_AudioStreamBuilder_GenerateRenderer failed [%d]",
+                        static_cast<int>(result));
     if (created != nullptr) (void)OH_AudioRenderer_Release(created);
     return false;
   }
   result = OH_AudioRenderer_Start(created);
   if (result != AUDIOSTREAM_SUCCESS) {
-    logWarn(formatText("audio: OH_AudioRenderer_Start failed [%d]",
-                       static_cast<int>(result)));
+    *error = formatText("OH_AudioRenderer_Start failed [%d]",
+                        static_cast<int>(result));
     (void)OH_AudioRenderer_Release(created);
     return false;
   }
@@ -509,6 +574,23 @@ bool OpusAudioSink::startRenderer() {
   return true;
 }
 
+void OpusAudioSink::handleRendererError(int error) {
+  // 只降级为静音：错误回调运行在 OH 音频线程上，这里不 Stop/Release 渲染器
+  // （可能和回调自身互等），由 stop() 统一回收。之后写回调只补静音，解码与播放
+  // 都停下，会话的视频与输入不受影响。
+  const bool wasMuted = rendererMuted_.exchange(true);
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    primed_ = false;
+  }
+  if (!wasMuted) {
+    logWarn(formatText(
+        "sunshine audio: renderer unavailable (OH_AudioRenderer error %d); "
+        "streaming video only",
+        error));
+  }
+}
+
 void OpusAudioSink::stop() {
   std::lock_guard<std::mutex> lifecycleLock(lifecycle_);
   stopLocked();
@@ -521,6 +603,7 @@ void OpusAudioSink::stopLocked() {
     // 先摘掉 renderer 再在锁外停：写回调只拿 lock_，持锁调 Stop() 会死锁
     // （Stop 可能等待正在进行的回调返回）。
     started_ = false;
+    rendererMuted_.store(true);
     previous = renderer_;
     renderer_ = nullptr;
   }
@@ -550,6 +633,7 @@ void OpusAudioSink::stopLocked() {
     decodeRate_ = 0;
     decodeChannels_ = 0;
     decodeSamplesPerFrame_ = 0;
+    decoderPrimed_ = false;
     pcm_.clear();
   }
   {
@@ -566,19 +650,22 @@ void OpusAudioSink::stopLocked() {
   {
     std::lock_guard<std::mutex> guard(stats_mutex_);
     stats_ = SunshineAudioStats();
+    lostPackets_.store(0);
   }
 }
 
 void OpusAudioSink::logStats(bool force) {
   const uint64_t now = monotonicMillis();
   char line[280];
+  char lostLine[96];
+  uint64_t played = 0;
+  uint64_t lostPackets = 0;
   {
     std::lock_guard<std::mutex> guard(lock_);
     if (!force && statsLines_ >= kStatsMaxLines) return;
     if (!force && now < lastStatsMs_ + kStatsIntervalMs) return;
-    const uint64_t played = bytesPlayed_.load();
-    // 渲染器一个字节都没拉过：还没有值得打印的统计。
-    if (force && played == 0) return;
+    played = bytesPlayed_.load();
+    lostPackets = lostPackets_.load();
     const uint64_t delta = played - lastStatsBytes_;
     const uint64_t elapsed = now > lastStatsMs_ ? now - lastStatsMs_ : 0;
     const uint64_t ratePerSecond = elapsed > 0 ? delta * 1000u / elapsed : 0;
@@ -604,6 +691,10 @@ void OpusAudioSink::logStats(bool force) {
     lastStatsMs_ = now;
     lastStatsBytes_ = played;
     ++statsLines_;
+    // 丢包数（PLC 次数）单独一行，与上面的周期统计同一节拍打印。
+    std::snprintf(lostLine, sizeof(lostLine),
+                  "sunshine audio: lost packets=%llu",
+                  static_cast<unsigned long long>(lostPackets));
     std::snprintf(
         line, sizeof(line),
         "audio: %llu bytes played (rate=%llu B/s), underrun=%llu, dropped=%llu, "
@@ -618,12 +709,22 @@ void OpusAudioSink::logStats(bool force) {
         static_cast<unsigned long long>(failures),
         static_cast<unsigned long long>(lostDiscarded));
   }
+  // 丢包行不看 played：渲染器不可用（静音降级）或刚启动时也要如实可见；但
+  // init 开头那次 stopLocked 的强制统计（什么都没发生过）不必刷一行。
+  if (force && played == 0 && lostPackets == 0) return;
+  logWarn(lostLine);
+  // 渲染器一个字节都没拉过：没有更细的播放统计可打。
+  if (force && played == 0) return;
   logDebug(line);
 }
 
 SunshineAudioStats OpusAudioSink::stats() const {
   std::lock_guard<std::mutex> guard(stats_mutex_);
-  return stats_;
+  SunshineAudioStats snapshot = stats_;
+  // 丢包计数不在 stats_ 里（stats_ 在 stop 时整体清零），单独从原子计数取，
+  // 后端汇总行因此也能读到本连接累计的 PLC 次数。
+  snapshot.lostPackets = lostPackets_.load();
+  return snapshot;
 }
 
 }  // namespace

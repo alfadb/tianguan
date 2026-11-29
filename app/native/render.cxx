@@ -3559,13 +3559,20 @@ void renderReleaseExternalSource(const std::string& sessionId) {
   uint64_t myGen = 0;
   {
     std::lock_guard<std::mutex> lock(renderer->mutex);
-    // 线程正在退出/已经结束：不再排队（teardown 会销毁这一代源），直接返回。
-    // 注意等待条件仍只认 releaseDoneGen/loopFinished，不能把 retiring 当成完成信号。
-    if (renderer->retiring || renderer->loopFinished.load()) return;
-    renderer->releasePending = true;
-    renderer->releaseTargetGen = renderer->sourceGen;
-    myGen = renderer->releaseTargetGen;
-    renderer->wake.notify_all();
+    // 线程已经结束：teardown 销毁了这一代源，loopFinished 会让下面的等待谓词立即
+    // 成立，直接返回。
+    if (renderer->loopFinished.load()) return;
+    myGen = renderer->sourceGen;
+    // 线程正在退出（retiring）：不再投递新的释放请求（teardown 会销毁这一代
+    // 源），但也不能立刻返回——旧的 NativeImage 此时可能还没销毁，马上放行调用方
+    // 会让两代资源短暂重叠。跳过投递，仍沿用下面同一条有界等待：完成代次覆盖这一
+    // 代或 loopFinished 置位才返回。退出路径在销毁 NativeImage 之后推进
+    // releaseDoneGen 并唤醒这里。
+    if (!renderer->retiring) {
+      renderer->releasePending = true;
+      renderer->releaseTargetGen = myGen;
+      renderer->wake.notify_all();
+    }
   }
   // 最多等 2 秒：等**这一代**的源被实际销毁 / 被明确跳过、或线程结束——请求被取走
   // 不算完成（否则可能在 NativeImage 销毁前就放行下一次建源）。
