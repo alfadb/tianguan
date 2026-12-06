@@ -84,7 +84,8 @@ import {
   pauseSunshineStream, resumeSunshineStream, resolveSunshineConfirm,
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
-  syncRemoteLockState, setRemoteCursorHidden, logLine, releaseGamepad, sendGamepadState,
+  syncRemoteLockState, setRemoteCursorHidden, setAudioMuted, logLine, releaseGamepad,
+  sendGamepadState,
   SESSION_STATE_CONNECTED, SESSION_STATE_DISCONNECTED, SESSION_STATE_FAILED,
   SESSION_STATE_TRUST_REQUIRED,
   SESSION_STATE_PAIRING_REQUIRED, SESSION_STATE_CONFIRM_REQUIRED,
@@ -507,12 +508,23 @@ const BUBBLE_MENU_RADIUS_VP: number = 76;
 const BUBBLE_MENU_BUTTON_VP: number = 44;
 const BUBBLE_MENU_RADIUS_LARGE_VP: number = 112;
 const BUBBLE_MENU_BUTTON_LARGE_VP: number = 50;
+// When the preferred radius has no layout whose buttons are all inside the
+// picture without touching each other (a bubble snapped into a corner), the
+// search grows the fan radius in these steps before it accepts an inside-only
+// layout. The larger arc keeps the same buttons apart on a shorter free arc.
+const BUBBLE_MENU_RADIUS_STEP_VP: number = 8;
+const BUBBLE_MENU_RADIUS_MAX_VP: number = 160;
 // Fixed icon drawing area inside every button (vp). The icon is centred in this
 // box and the box is centred in the circular button.
 const BUBBLE_MENU_ICON_VP: number = 16;
 const BUBBLE_MENU_ICON_LARGE_VP: number = 18;
 // Clearance kept between a button circle and the picture edge.
 const BUBBLE_MENU_EDGE_GAP_VP: number = 2;
+// Extra daylight required between two button circles. A layout that only just
+// touches in vp loses sub-pixel distance once the centres are rounded to screen
+// pixels; when the preferred radius cannot keep this clearance, the radius
+// search grows the fan instead of falling back to the overlap-allowed pass.
+const BUBBLE_MENU_BUTTON_GAP_VP: number = 1;
 // The narrowest fan the search may fall back to (a picture only a few vp wide).
 const BUBBLE_MENU_MIN_SPAN_DEG: number = 30;
 const BUBBLE_MENU_ANIM_MS: number = 200;
@@ -888,6 +900,10 @@ struct Remote {
   // Absolute angles (deg) of the menu buttons around the bubble centre, one per
   // button; empty while the menu is closed.
   @State private bubbleMenuAngles: number[] = [];
+  // Radius the angle search picked for the fan currently shown; 0 = the
+  // preferred (size-class) radius. Not @State: computeBubbleMenuAngles() stores
+  // it BEFORE the bubbleMenuAngles write that triggers the render reading it.
+  private bubbleMenuFanRadiusVp: number = 0;
   // While the pointer is over the bubble / menu buttons the locally drawn
   // remote cursor is unmounted: the system pointer is visible there and a stale
   // remote cursor image would be left floating over the picture.
@@ -905,6 +921,10 @@ struct Remote {
   // reports. The system pointer is the cursor while localCursor is on.
   @State private sunshineLocalCursor: boolean = false;
   @State private remoteCursorHidden: boolean = false;
+  // Audio output switch (Sunshine / RDP), ON by default. The host side owns the
+  // state and remembers it per session across reconnects, so it is not persisted
+  // here; applyStatus() adopts the authoritative value from every status poll.
+  @State private audioMuted: boolean = false;
   private bubbleMenuHideTimer: number = -1;
   // Which bubble / menu element currently owns the pointer. Crossing the gap
   // between them delivers leave then enter, and that must not arm the timer.
@@ -2147,6 +2167,7 @@ struct Remote {
     this.bubbleMenuVisible = false;
     this.bubbleMenuSubmenu = '';
     this.bubbleMenuAngles = [];
+    this.bubbleMenuFanRadiusVp = 0;
     hilog.info(DOMAIN, TAG, 'remote bubble menu closed reason=%{public}s', reason);
   }
 
@@ -2214,14 +2235,16 @@ struct Remote {
    *   - main fan: [主列表/最小化, 全屏?, 设置 ▸, 关闭]; 设置 owns the settings
    *     sub-fan (cursor switches, the info panel, the phone's rotate switch);
    *   - 设置 sub-fan: settingsSubmenuEntries() — [本地光标, 远端光标]? (Sunshine),
-   *     信息面板, 横竖屏? (phone) (no 返回 item; tapping the bubble or outside
-   *     the menu closes the whole menu).
+   *     音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone) (no 返回 item; tapping the
+   *     bubble or outside the menu closes the whole menu).
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
     if (this.bubbleMenuSubmenu === 'settings') {
-      return settingsSubmenuEntries(this.sunshineProtocol, this.phoneUi);
+      return settingsSubmenuEntries(this.sunshineProtocol, this.sessionHasAudio(),
+        this.phoneUi);
     }
-    return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol);
+    return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol,
+      this.sessionHasAudio());
   }
 
   private bubbleMenuCount(): number {
@@ -2237,7 +2260,7 @@ struct Remote {
     return this.bubbleMenuAction(index) === 'disconnect';
   }
 
-  /** Sub-fan switch state: ON buttons are highlighted (本地/远端光标/信息面板). */
+  /** Sub-fan switch state: ON buttons are highlighted (光标/音频/信息面板). */
   private bubbleMenuChecked(index: number): boolean {
     if (this.bubbleMenuSubmenu !== 'settings') {
       return false;
@@ -2253,19 +2276,24 @@ struct Remote {
     if (action === 'info-panel') {
       return this.infoPanelVisible;
     }
+    if (action === 'audio') {
+      return !this.audioMuted;
+    }
     return false;
   }
 
   /**
    * Large fan geometry whenever ANY layer of the current form (main ring or the
-   * settings sub-fan) has four items: the 2-in-1 main ring, a tablet main ring
-   * and a phone's full Sunshine sub-fan. Both layers share the same size.
+   * settings sub-fan) has four or more items: the 2-in-1 main ring, a tablet
+   * main ring, a Sunshine (or RDP) PC sub-fan and a phone's full Sunshine
+   * sub-fan. Both layers share the same size; computeBubbleMenuAngles() may
+   * then grow the radius further when a corner leaves too little free arc.
    */
   private bubbleMenuLargeFan(): boolean {
     const mainCount = mainBubbleMenuEntries(this.pcUi, this.phoneUi,
-      this.sunshineProtocol).length;
+      this.sunshineProtocol, this.sessionHasAudio()).length;
     const subCount = settingsSubmenuEntries(this.sunshineProtocol,
-      this.phoneUi).length;
+      this.sessionHasAudio(), this.phoneUi).length;
     return mainCount >= 4 || subCount >= 4;
   }
 
@@ -2278,8 +2306,14 @@ struct Remote {
     return this.bubbleMenuButtonSize() / 2;
   }
 
-  /** Fan radius: the longer arc keeps the larger buttons apart. */
+  /** Radius of the fan currently shown: searched radius, else the preferred. */
   private bubbleMenuRadius(): number {
+    return this.bubbleMenuFanRadiusVp > 0 ? this.bubbleMenuFanRadiusVp :
+      this.bubbleMenuPreferredRadius();
+  }
+
+  /** Preferred fan radius of this size class (the search may grow it). */
+  private bubbleMenuPreferredRadius(): number {
     return this.bubbleMenuLargeFan() ? BUBBLE_MENU_RADIUS_LARGE_VP : BUBBLE_MENU_RADIUS_VP;
   }
 
@@ -2320,9 +2354,9 @@ struct Remote {
   }
 
   /** True when every button circle of this fan is fully inside the picture. */
-  private bubbleMenuFits(angles: number[], width: number, height: number): boolean {
+  private bubbleMenuFits(angles: number[], width: number, height: number,
+    radius: number): boolean {
     const safe = this.bubbleMenuSafe();
-    const radius = this.bubbleMenuRadius();
     for (let i = 0; i < angles.length; i++) {
       const rad = angles[i] * Math.PI / 180;
       const x = this.bubbleCenterX() + radius * Math.cos(rad);
@@ -2336,26 +2370,28 @@ struct Remote {
 
   /**
    * True when every button circle of this fan is fully inside the picture and,
-   * with requireNoOverlap, no two button circles touch (centre distance at
-   * least the button diameter).
+   * with requireNoOverlap, no two button circles come closer than the button
+   * diameter plus BUBBLE_MENU_BUTTON_GAP_VP. The 1 vp gap keeps a layout that
+   * only just touches in vp from ending up sub-pixel overlapping after the
+   * button centres are rounded to screen pixels.
    */
   private bubbleMenuAnglesFit(angles: number[], width: number, height: number,
-    requireNoOverlap: boolean): boolean {
-    if (!this.bubbleMenuFits(angles, width, height)) {
+    requireNoOverlap: boolean, radius: number): boolean {
+    if (!this.bubbleMenuFits(angles, width, height, radius)) {
       return false;
     }
     if (!requireNoOverlap) {
       return true;
     }
-    const diameter = this.bubbleMenuButtonSize();
+    const diameter = this.bubbleMenuButtonSize() + BUBBLE_MENU_BUTTON_GAP_VP;
     for (let i = 0; i < angles.length; i++) {
       for (let j = i + 1; j < angles.length; j++) {
         const radI = angles[i] * Math.PI / 180;
         const radJ = angles[j] * Math.PI / 180;
-        const dx = this.bubbleCenterX() + this.bubbleMenuRadius() * Math.cos(radI) -
-          (this.bubbleCenterX() + this.bubbleMenuRadius() * Math.cos(radJ));
-        const dy = this.bubbleCenterY() + this.bubbleMenuRadius() * Math.sin(radI) -
-          (this.bubbleCenterY() + this.bubbleMenuRadius() * Math.sin(radJ));
+        const dx = this.bubbleCenterX() + radius * Math.cos(radI) -
+          (this.bubbleCenterX() + radius * Math.cos(radJ));
+        const dy = this.bubbleCenterY() + radius * Math.sin(radI) -
+          (this.bubbleCenterY() + radius * Math.sin(radJ));
         if (Math.sqrt(dx * dx + dy * dy) < diameter) {
           return false;
         }
@@ -2365,21 +2401,66 @@ struct Remote {
   }
 
   /**
+   * Best layout of the current fan on one circle of the given radius: the
+   * widest span whose button circles are all inside the picture (and, with
+   * requireNoOverlap, keep the button-diameter-plus-gap clearance apart),
+   * centred as close as possible to `inward`. An empty array means no layout at
+   * any allowed span. The gap only makes the no-overlap pass stricter: when the
+   * preferred radius cannot satisfy it, computeBubbleMenuAngles() grows the
+   * radius, so a just-touching layout never falls through to the overlap-allowed
+   * second pass.
+   */
+  private bubbleMenuSearchAngles(count: number, maxSpan: number, inward: number,
+    width: number, height: number, radius: number,
+    requireNoOverlap: boolean): number[] {
+    for (let span = maxSpan; span >= BUBBLE_MENU_MIN_SPAN_DEG; span -= 10) {
+      let bestCenter = 0;
+      let bestGap = 361;
+      // 1 deg steps: near an edge the set of fitting centres can be only a few
+      // degrees wide; a coarser grid would miss it and shrink the span
+      // needlessly.
+      for (let center = 0; center < 360; center += 1) {
+        const angles = bubbleMenuAnglesFor(count, center, span);
+        if (!this.bubbleMenuAnglesFit(angles, width, height, requireNoOverlap,
+          radius)) {
+          continue;
+        }
+        const gap = this.bubbleMenuAngleGap(center, inward);
+        if (gap < bestGap) {
+          bestGap = gap;
+          bestCenter = center;
+        }
+      }
+      if (bestGap <= 360) {
+        return bubbleMenuAnglesFor(count, bestCenter, span);
+      }
+    }
+    return [];
+  }
+
+  /**
    * Absolute angles for the menu buttons of the CURRENT fan (main ring or the
    * 设置 sub-fan). Both fans follow the SAME rule: the fan is centred on the
    * direction towards the picture centre and as wide as the preferred span
    * (model/BubbleMenu.ets); when a button circle would cross an edge the
-   * search shrinks the span and rotates the fan. The first pass additionally
-   * requires the buttons not to overlap each other; only when no such layout
-   * exists anywhere does a second pass accept any fully-inside layout, and the
-   * per-button clamp (fanButtonX/Y) stays as the last-resort fallback. The
-   * first button is always at the -end and 断开 at the +end, so 断开 keeps the
-   * outermost / right-top position.
+   * search shrinks the span and rotates the fan.
+   *
+   * Search order: (1) no-overlap first — starting at the preferred radius and
+   * growing it by BUBBLE_MENU_RADIUS_STEP_VP up to BUBBLE_MENU_RADIUS_MAX_VP, a
+   * snapped-in-a-corner bubble needs a longer arc to keep the same buttons
+   * apart on the shorter free arc; (2) only when no radius has such a layout,
+   * the preferred radius accepts any fully-inside layout; (3) the narrowest
+   * fan as the last-resort fallback, with the per-button clamp (fanButtonX/Y)
+   * as the final guard. The first button is always at the -end and 断开 at the
+   * +end, so 断开 keeps the outermost / right-top position.
    */
   private computeBubbleMenuAngles(): number[] {
     const width = this.bubbleAreaW;
     const height = this.bubbleAreaH;
     const count = this.bubbleMenuCount();
+    // The renderer reads this through bubbleMenuRadius(); it must be back to
+    // the preferred radius before any return, including the empty one.
+    this.bubbleMenuFanRadiusVp = 0;
     if (width <= 0 || height <= 0 || count <= 0) {
       return [];
     }
@@ -2393,31 +2474,25 @@ struct Remote {
     }
     const submenu = this.bubbleMenuSubmenu !== '';
     const maxSpan = bubbleMenuSpanFor(count, submenu);
-    // Pass 1 prefers a layout whose buttons do not overlap each other; pass 2
-    // (and the clamp fallback below) keep the historical inside-only rule.
-    for (const requireNoOverlap of [true, false]) {
-      for (let span = maxSpan;
-           span >= BUBBLE_MENU_MIN_SPAN_DEG; span -= 10) {
-        let bestCenter = 0;
-        let bestGap = 361;
-        // 1 deg steps: near an edge the set of fitting centres can be only a
-        // few degrees wide; a coarser grid would miss it and shrink the span
-        // needlessly.
-        for (let center = 0; center < 360; center += 1) {
-          const angles = bubbleMenuAnglesFor(count, center, span);
-          if (!this.bubbleMenuAnglesFit(angles, width, height, requireNoOverlap)) {
-            continue;
-          }
-          const gap = this.bubbleMenuAngleGap(center, inward);
-          if (gap < bestGap) {
-            bestGap = gap;
-            bestCenter = center;
-          }
-        }
-        if (bestGap <= 360) {
-          return bubbleMenuAnglesFor(count, bestCenter, span);
-        }
+    // Pass 1: no overlap, growing the radius when the preferred arc is too
+    // tight. The field is set BEFORE the returned angles are assigned to
+    // bubbleMenuAngles, so the render that follows sees the same radius.
+    for (let radius = this.bubbleMenuPreferredRadius();
+         radius <= BUBBLE_MENU_RADIUS_MAX_VP;
+         radius += BUBBLE_MENU_RADIUS_STEP_VP) {
+      const angles = this.bubbleMenuSearchAngles(count, maxSpan, inward, width,
+        height, radius, true);
+      if (angles.length > 0) {
+        this.bubbleMenuFanRadiusVp = radius;
+        return angles;
       }
+    }
+    // Pass 2: no radius keeps the buttons apart; keep the preferred radius and
+    // accept any fully-inside layout (historical behaviour).
+    const insideOnly = this.bubbleMenuSearchAngles(count, maxSpan, inward, width,
+      height, this.bubbleMenuPreferredRadius(), false);
+    if (insideOnly.length > 0) {
+      return insideOnly;
     }
     return bubbleMenuAnglesFor(count, inward, BUBBLE_MENU_MIN_SPAN_DEG);
   }
@@ -2446,6 +2521,10 @@ struct Remote {
     }
     if (action === 'remote-cursor') {
       this.toggleSunshineRemoteCursor();
+      return;
+    }
+    if (action === 'audio') {
+      this.toggleAudioMuted();
       return;
     }
     if (action === 'info-panel') {
@@ -2928,6 +3007,24 @@ struct Remote {
       return;
     }
     this.applySunshineHostCursorHidden(!this.remoteCursorHidden, true);
+  }
+
+  /**
+   * 音频 radial-menu action: flips the host audio output. The host side owns the
+   * state and remembers it per session (it survives reconnects), so the page
+   * takes the new value from the status poll; a refused request leaves the
+   * switch where it was and shows one notice. The menu stays open, like the
+   * other sub-fan switches.
+   */
+  private toggleAudioMuted(): void {
+    if (this.sessionId.length === 0 || !this.sessionHasAudio()) {
+      return;
+    }
+    if (!setAudioMuted(this.sessionId, !this.audioMuted)) {
+      this.showCursorNotice('音频开关设置失败');
+      return;
+    }
+    this.audioMuted = !this.audioMuted;
   }
 
   /** (Re)starts the debounce; only a real area size change calls this. */
@@ -4133,6 +4230,13 @@ struct Remote {
         this.refreshCursorVisibility(true);
       }
       this.persistSunshineCursorState(this.sunshineLocalCursor, status.remoteCursorHidden);
+    }
+    // Audio (Sunshine / RDP): the host side is authoritative and remembers the
+    // switch across reconnects, so adopt its value whenever it differs. VNC has
+    // no audio and its status never carries the field.
+    if (this.sessionHasAudio() && typeof status.audioMuted === 'boolean' &&
+        this.audioMuted !== status.audioMuted) {
+      this.audioMuted = status.audioMuted;
     }
     // Sunshine connection boundaries. Only the window's FIRST connection skips
     // the size reports that map to its remembered target mode (the stream already
@@ -6196,6 +6300,15 @@ struct Remote {
     return entry === undefined ? '' : entry.protocol;
   }
 
+  /**
+   * True when the saved protocol carries audio (Sunshine and RDP; VNC has none).
+   * The settings sub-fan shows its 音频 switch only for these protocols.
+   */
+  private sessionHasAudio(): boolean {
+    const protocol = this.sessionProtocol();
+    return protocol === 'sunshine' || protocol === 'rdp';
+  }
+
   private clearTrustMismatch(): void {
     this.needsTrustReset = false;
     this.mismatchCurrent = '';
@@ -6560,6 +6673,12 @@ struct Remote {
     } else if (this.bubbleMenuSymbol(index) === 'mouse_fill') {
       SymbolGlyph($r('sys.symbol.mouse_fill'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'speaker_wave_2') {
+      SymbolGlyph($r('sys.symbol.speaker_wave_2'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'speaker_slash') {
+      SymbolGlyph($r('sys.symbol.speaker_slash'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else {
       SymbolGlyph($r('sys.symbol.xmark'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
@@ -6568,7 +6687,8 @@ struct Remote {
 
   /** The mapped system symbol name of this button (see MENU_SYMBOL_NAMES). */
   private bubbleMenuSymbol(index: number): string {
-    return menuSymbolName(this.bubbleMenuAction(index), this.fullscreen);
+    return menuSymbolName(this.bubbleMenuAction(index), this.fullscreen,
+      this.audioMuted);
   }
 
   @Builder
@@ -7440,6 +7560,9 @@ struct Remote {
               }
               if (this.bubbleMenuAngles.length > 3) {
                 this.bubbleMenuButton(3)
+              }
+              if (this.bubbleMenuAngles.length > 4) {
+                this.bubbleMenuButton(4)
               }
             }
           }

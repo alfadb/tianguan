@@ -59,6 +59,11 @@ class SunshineAudioSink {
   // AUDIO_RENDERER_CALLBACKS::decodeAndPlaySample。sampleLength 是字节数；
   // data=NULL / 长度 0 表示 common-c 标记的丢包，用 PLC 生成替代音频。
   virtual void decodeAndPlaySample(char* sampleData, int sampleLength) = 0;
+  // 用户静音开关（与会话的 setAudioMuted 对应）。与 rendererMuted_（渲染器不可用
+  // 的故障降级位）相互独立：静音时解码线程照常解码/PLC 入环形缓冲，只有写回调
+  // 改为丢弃环内数据并整块补静音，不累计播放/欠载统计。可在任意线程调用，只取
+  // 环形缓冲的 lock_。幂等，值未变化时不打日志。
+  virtual void setMuted(bool muted) = 0;
   // AUDIO_RENDERER_CALLBACKS::stop：音频线程已经停下，停止播放并清计数，不释放对象。
   virtual void stop() = 0;
   virtual SunshineAudioStats stats() const = 0;

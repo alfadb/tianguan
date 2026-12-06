@@ -424,6 +424,24 @@ napi_value SetRemoteCursorHidden(napi_env env, napi_callback_info info) {
   if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
   return result;
 }
+// setAudioMuted(sessionId, muted): Sunshine / RDP session-level audio switch.
+// True when the value was recorded (also while not connected); false for an
+// unknown / VNC session, where nothing is done.
+napi_value SetAudioMuted(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  std::string id;
+  bool muted = false;
+  bool accepted = false;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+      argc >= 2 && GetStringArg(env, argv[0], 256, id) &&
+      napi_get_value_bool(env, argv[1], &muted) == napi_ok) {
+    accepted = tianguan::setAudioMuted(id, muted);
+  }
+  napi_value result = nullptr;
+  if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
+  return result;
+}
 // syncRemoteLockState(sessionId, capsLock, numLock): absolute RDP lock-state
 // sync; VNC is a no-op. Returns "OK" or "INVALID_SESSION".
 napi_value SyncRemoteLockState(napi_env env, napi_callback_info info) {
@@ -653,6 +671,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"reconnectSession", nullptr, ReconnectSession, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"forgetTrustedFingerprint", nullptr, ForgetTrustedFingerprint, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"setRemoteCursorHidden", nullptr, SetRemoteCursorHidden, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"setAudioMuted", nullptr, SetAudioMuted, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"logLine", nullptr, LogLine, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendGamepadState", nullptr, SendGamepadState, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"releaseGamepad", nullptr, ReleaseGamepad, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -667,7 +686,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 35, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 36, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

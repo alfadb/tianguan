@@ -72,6 +72,10 @@ export const forgetTrustedFingerprint: (sessionId: string) => string;
 // comparison and always send one toggle (the record may be inverted). Without
 // force the chord is only sent when the record differs (automatic alignment).
 export const setRemoteCursorHidden: (sessionId: string, hidden: boolean, force?: boolean) => boolean;
+// Sunshine/RDP only: session-level audio mute switch. Synchronous boolean: false
+// only for an unknown / VNC session; a Sunshine/RDP session records the value and
+// returns true even while not connected (every later attempt uses it).
+export const setAudioMuted: (sessionId: string, muted: boolean) => boolean;
 // Sunshine/Moonlight only: record that the application moved to the background
 // and pause a running stream. Mobile devices get a background network constraint
 // and are frozen by the OS a few seconds later, which kills the stream socket.

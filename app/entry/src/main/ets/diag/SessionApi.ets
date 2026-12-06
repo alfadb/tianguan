@@ -255,6 +255,12 @@ export interface SessionStatus {
    */
   remoteCursorHidden?: boolean;
   /**
+   * Audio output state (true = muted / disabled). Sunshine and RDP sessions
+   * always carry it; VNC has no audio, so it is absent there. The host side is
+   * authoritative: the page adopts the value from every status poll.
+   */
+  audioMuted?: boolean;
+  /**
    * Sunshine only, optional and only while state="connected": a pause was
    * accepted and the session is waiting for the resume request to be claimed by
    * the session thread (not "the media is already torn down"). The backend
@@ -554,6 +560,20 @@ export function setRemoteCursorHidden(sessionId: string, hidden: boolean,
       diag.setRemoteCursorHidden(sessionId, hidden) === true;
   } catch (error) {
     warn('setRemoteCursorHidden', error);
+    return false;
+  }
+}
+
+/**
+ * Audio output switch (Sunshine / RDP; VNC has no audio). Synchronous boolean:
+ * false only for an unknown / VNC session; a Sunshine/RDP session records the
+ * value and returns true even while not connected. It survives reconnects.
+ */
+export function setAudioMuted(sessionId: string, muted: boolean): boolean {
+  try {
+    return diag.setAudioMuted(sessionId, muted) === true;
+  } catch (error) {
+    warn('setAudioMuted', error);
     return false;
   }
 }

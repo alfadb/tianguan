@@ -147,6 +147,12 @@ struct GfxBridge;
 struct RdpAttemptContext {
   rdpClientContext common;
   const RdpHost* host;
+  // The options of the attempt that owns this context. Set once in
+  // Attempt::create() before the channel threads are started; the rdpsnd
+  // device entry reads it (via freerdp_rdpsnd_get_context) to find the
+  // session's audio-muted flag. Plain pointer: this struct is allocated by
+  // client-common as raw memory, so it must stay trivial.
+  const RdpOptions* options;
   int generation;
   bool gdiReady;
   bool sawLogonErrorInfo;
@@ -607,7 +613,7 @@ OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
 // its call frame, so releasing the device can never free memory a callback is
 // still using.
 struct RdpsndPlayer {
-  RdpsndPlayer()
+  explicit RdpsndPlayer(std::shared_ptr<std::atomic<bool>> mutedFlag)
       : readPos(0),
         writePos(0),
         used(0),
@@ -630,7 +636,9 @@ struct RdpsndPlayer {
         decodedBytes(0),
         decodeFailures(0),
         discarded(0),
-        lastDspLogMs(0) {}
+        lastDspLogMs(0),
+        audioMuted(mutedFlag),
+        muteApplied(false) {}
 
   ~RdpsndPlayer() {
     stop();
@@ -694,6 +702,14 @@ struct RdpsndPlayer {
   std::atomic<uint64_t> decodeFailures;
   std::atomic<uint64_t> discarded;  // PCM dropped because no renderer is open
   uint64_t lastDspLogMs;
+  // Session-level user mute (RdpOptions::audioMuted). Null means "never muted".
+  // A shared_ptr keeps the atomic alive even if the player outlives the session
+  // state; the pointer is fixed at construction, only the atomic's value moves.
+  std::shared_ptr<std::atomic<bool>> audioMuted;
+  // Mute value the renderer has already applied. Written only by fill() on the
+  // renderer's single write-callback thread, so it only drives the transition
+  // log; it is deliberately not part of the ring statistics.
+  bool muteApplied;
 };
 
 OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
@@ -906,10 +922,25 @@ void RdpsndPlayer::pushPcm(const uint8_t* data, size_t size) {
 
 size_t RdpsndPlayer::fill(uint8_t* out, size_t size) {
   if (out == nullptr || size == 0) return 0;
+  // Session-level user mute: a null flag means "never muted". fill() runs only
+  // on the renderer's single write-callback thread, which is also the only
+  // reader/writer of muteApplied (used for the transition log).
+  const bool muted = audioMuted != nullptr && audioMuted->load();
+  const bool muteChanged = muted != muteApplied;
+  muteApplied = muted;
   size_t real = 0;
   {
     std::lock_guard<std::mutex> guard(lock);
-    if (started && used > 0) {
+    if (muted) {
+      // User mute: Play()/the decoder keep filling the ring (the decoder state
+      // stays continuous), but every callback drops the whole backlog and
+      // outputs silence. Nothing is consumed, so bytesPlayed and underruns do
+      // not move, and dropped/discarded (packet loss / no renderer) are not
+      // touched either. readPos follows writePos so unmuting resumes with
+      // freshly received PCM instead of stale buffered audio.
+      used = 0;
+      readPos = writePos;
+    } else if (started && used > 0) {
       real = std::min(size, used);
       const size_t first = std::min(real, capacity - readPos);
       std::memcpy(out, &ring[readPos], first);
@@ -920,7 +951,11 @@ size_t RdpsndPlayer::fill(uint8_t* out, size_t size) {
     }
     if (real < size) std::memset(out + real, 0, size - real);
   }
-  if (real < size) underruns.fetch_add(1);
+  if (muteChanged)
+    diagWarn(muted ? "rdp audio: muted by user"
+                   : "rdp audio: unmuted by user");
+  // Silence produced while muted is not an underrun.
+  if (!muted && real < size) underruns.fetch_add(1);
   logStats(false);
   return real;
 }
@@ -1203,12 +1238,29 @@ UINT rdpsndServerFormatAnnounce(rdpsndDevicePlugin* device,
 }
 
 // rdpsnd device subsystem entry, returned by the addin provider below. The
-// channel calls this while handling CHANNEL_EVENT_CONNECTED; from here on the
-// channel owns the device pointer and calls the callbacks above.
+// channel calls this on its own channel thread while handling
+// CHANNEL_EVENT_CONNECTED (static rdpsnd) or the dynamic channel's OnOpen
+// (AUDIO_PLAYBACK_DVC); from here on the channel owns the device pointer and
+// calls the callbacks above.
 extern "C" UINT VCAPITYPE tianguanRdpsndDeviceEntry(
     PFREERDP_RDPSND_DEVICE_ENTRY_POINTS pEntryPoints) {
   if (pEntryPoints == nullptr || pEntryPoints->pRegisterRdpsndDevice == nullptr)
     return CHANNEL_RC_INITIALIZATION_ERROR;
+  // This device belongs to exactly one session: when the channel invokes this
+  // entry, FreeRDP has already recorded that connection's rdpContext in the
+  // rdpsnd plugin (both the static plugin and the AUDIO_PLAYBACK_DVC plugin set
+  // it), and freerdp_rdpsnd_get_context() hands it back. That context is the
+  // head of this connection's RdpAttemptContext, whose options carry the
+  // session's audio-muted flag. Nothing here is process-global, so concurrent
+  // sessions each get their own marker (shared_ptr keeps the atomic alive even
+  // if the player outlives the session state; null = never muted).
+  std::shared_ptr<std::atomic<bool>> audioMuted;
+  rdpContext* context = freerdp_rdpsnd_get_context(pEntryPoints->rdpsnd);
+  if (context != nullptr) {
+    const RdpAttemptContext* attempt = attemptOf(context);
+    if (attempt != nullptr && attempt->options != nullptr)
+      audioMuted = attempt->options->audioMuted;
+  }
   RdpsndDevice* device = new (std::nothrow) RdpsndDevice();
   if (device == nullptr) return CHANNEL_RC_NO_MEMORY;
   std::memset(&device->base, 0, sizeof(device->base));
@@ -1221,7 +1273,8 @@ extern "C" UINT VCAPITYPE tianguanRdpsndDeviceEntry(
   device->base.Free = rdpsndFree;
   device->base.DefaultFormat = rdpsndDefaultFormat;
   device->base.ServerFormatAnnounce = rdpsndServerFormatAnnounce;
-  std::shared_ptr<RdpsndPlayer> player(new (std::nothrow) RdpsndPlayer());
+  std::shared_ptr<RdpsndPlayer> player(
+      new (std::nothrow) RdpsndPlayer(audioMuted));
   if (player == nullptr) {
     delete device;
     return CHANNEL_RC_NO_MEMORY;
@@ -2705,6 +2758,7 @@ struct Attempt {
     if (instance == nullptr || context->settings == nullptr) return false;
     attempt = attemptOf(context);
     attempt->host = &host;
+    attempt->options = &options;
     attempt->generation = generation;
     attempt->gdiReady = false;
     attempt->sawLogonErrorInfo = false;

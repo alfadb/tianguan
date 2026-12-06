@@ -75,6 +75,14 @@ std::string forgetTrustedFingerprint(const std::string& sessionId);
 bool setRemoteCursorHidden(const std::string& sessionId, bool hidden,
                            bool force = false);
 
+// Sunshine / RDP: session-level "audio muted" flag. Default false (audio on); it
+// survives reconnects and generation changes, is not persisted (it dies with the
+// session) and is not a createSession() option. Returns true when the session
+// exists and its protocol is sunshine or rdp -- also when not connected: the
+// value is recorded and every later connection attempt applies it. Returns false
+// for an unknown or VNC session and does nothing in that case.
+bool setAudioMuted(const std::string& sessionId, bool muted);
+
 // Writes the pending region or a full BGRA_8888 frame into dst. Returns JSON
 // metadata, "NONE" when there is nothing newer than afterVersion, or
 // "ERROR:BUFFER_TOO_SMALL" without touching dst.

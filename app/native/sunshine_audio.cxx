@@ -147,6 +147,7 @@ class OpusAudioSink : public SunshineAudioSink {
   int init(int audioConfiguration,
            const POPUS_MULTISTREAM_CONFIGURATION opusConfig) override;
   void decodeAndPlaySample(char* sampleData, int sampleLength) override;
+  void setMuted(bool muted) override;
   void stop() override;
   SunshineAudioStats stats() const override;
 
@@ -193,6 +194,9 @@ class OpusAudioSink : public SunshineAudioSink {
   bool started_;
   // 渲染器不可用（初始化失败或串流中报错）：音频旁路降级为静音，收到的包只计数。
   std::atomic<bool> rendererMuted_;
+  // 用户静音（会话的 setAudioMuted）：与 rendererMuted_ 相互独立。解码照常进行，
+  // 只有写回调丢环内数据并补静音；静音期间不计播放/欠载统计。
+  std::atomic<bool> muted_{false};
   // 抗抖动状态（受 lock_ 保护）：primed_ 为 false 表示还在预缓冲/刚欠载，
   // 写回调只吐静音；积够 prebufferBytes_ 才转到播放态。
   bool primed_;
@@ -411,6 +415,23 @@ void OpusAudioSink::decodeAndPlaySample(char* sampleData, int sampleLength) {
               2u);
 }
 
+void OpusAudioSink::setMuted(bool muted) {
+  // 只翻转用户静音位并（置 true 时）清空积压数据；解码器与解码线程不动，所以
+  // 恢复时 Opus 状态连续。只取 lock_：调用方此时不持有 lifecycle_/decoder_lock_
+  // （会话线程在起流前调用，common-c 音频回调只拿 lock_ 的这一处），锁序
+  // lifecycle_ -> decoder_lock_ -> lock_ 不被破坏。
+  const bool previous = muted_.exchange(muted);
+  if (previous == muted) return;
+  if (muted) {
+    std::lock_guard<std::mutex> guard(lock_);
+    used_ = 0;
+    readPos_ = writePos_;
+    primed_ = false;
+  }
+  logWarn(muted ? "sunshine audio: muted by user"
+                : "sunshine audio: unmuted by user");
+}
+
 void OpusAudioSink::pushPcm(const uint8_t* data, size_t size) {
   if (data == nullptr || size == 0) return;
   std::lock_guard<std::mutex> guard(lock_);
@@ -450,29 +471,39 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
     std::lock_guard<std::mutex> guard(lock_);
     // 渲染器不可用时只吐静音：不再消费环形缓冲，也不假装在播放。
     if (started_ && !rendererMuted_.load()) {
-      // 预缓冲：积够目标（或至少一个回调的量）才出声，之前的回调只吐静音，
-      // 这段静音不算欠载。
-      if (!primed_ && used_ >= std::max(prebufferBytes_, size)) {
-        primed_ = true;
-        if (!playbackLogged_) {
-          playbackLogged_ = true;
-          playbackStarted = true;
+      if (muted_.load()) {
+        // 用户静音：解码线程仍在向环里写（保持解码器状态连续），这里每个回调把
+        // 积压的数据丢掉并整块补静音——不消费、不累计 played/underrun，也**不**
+        // 算进 dropped_/discarded_（那两个是丢包与无渲染器的统计）。读指针与写
+        // 指针对齐，恢复播放时从新写入的数据开始。
+        used_ = 0;
+        readPos_ = writePos_;
+        primed_ = false;
+      } else {
+        // 预缓冲：积够目标（或至少一个回调的量）才出声，之前的回调只吐静音，
+        // 这段静音不算欠载。
+        if (!primed_ && used_ >= std::max(prebufferBytes_, size)) {
+          primed_ = true;
+          if (!playbackLogged_) {
+            playbackLogged_ = true;
+            playbackStarted = true;
+          }
         }
-      }
-      if (primed_) {
-        if (used_ >= size) {
-          real = size;
-          const size_t first = std::min(real, capacity_ - readPos_);
-          std::memcpy(out, &ring_[readPos_], first);
-          if (real > first) std::memcpy(out + first, &ring_[0], real - first);
-          readPos_ = (readPos_ + real) % capacity_;
-          used_ -= real;
-          bytesPlayed_.fetch_add(real);
-        } else {
-          // 播放中取不满一个回调：整块补静音并退回预缓冲，环里剩下的数据
-          // 留到复播，不再每个回调「半截数据 + 静音」逐次切换。
-          primed_ = false;
-          starved = true;
+        if (primed_) {
+          if (used_ >= size) {
+            real = size;
+            const size_t first = std::min(real, capacity_ - readPos_);
+            std::memcpy(out, &ring_[readPos_], first);
+            if (real > first) std::memcpy(out + first, &ring_[0], real - first);
+            readPos_ = (readPos_ + real) % capacity_;
+            used_ -= real;
+            bytesPlayed_.fetch_add(real);
+          } else {
+            // 播放中取不满一个回调：整块补静音并退回预缓冲，环里剩下的数据
+            // 留到复播，不再每个回调「半截数据 + 静音」逐次切换。
+            primed_ = false;
+            starved = true;
+          }
         }
       }
     }

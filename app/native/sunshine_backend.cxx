@@ -672,7 +672,8 @@ class InputTranslator {
 struct MediaContext {
   MediaContext()
       : host(nullptr), generation(0), video(nullptr), audio(nullptr),
-        active(false), started(false), terminated(false), terminationCode(0),
+        audioMuted(), active(false), audioMuteApplied(false), started(false),
+        terminated(false), terminationCode(0),
         failedStage(0), failedStageError(0), pictureFrameMs(0),
         pictureBlackStartMs(0), pictureFirstNonBlackMs(0),
         pictureLastNonBlackMs(0), pictureFirstFrameMs(0),
@@ -684,9 +685,15 @@ struct MediaContext {
   int generation;
   SunshineVideoSink* video;
   SunshineAudioSink* audio;
+  // 会话级用户音频静音标记的拷贝（SunshineOptions::audioMuted）；空指针 = 不静音。
+  // 只在会话线程于起流前赋值（此时没有音频回调），音频解码线程只读。
+  std::shared_ptr<std::atomic<bool>> audioMuted;
   InputTranslator input;
 
   std::atomic<bool> active;   // 串流期间为 true，LiStopConnection 之后置 false
+  // sink 已经应用的用户静音值：只在 audioDecodeCallback（common-c 音频解码线程）
+  // 上读写，用来判断标记变化后是否需要切换 sink。
+  std::atomic<bool> audioMuteApplied;
   std::atomic<bool> started;  // connectionStarted 已触发
   std::atomic<bool> terminated;
   std::atomic<int> terminationCode;
@@ -792,6 +799,15 @@ int audioInitCallback(int audioConfiguration,
 void audioDecodeCallback(char* sampleData, int sampleLength) {
   MediaContext& media = g_media;
   if (!media.active.load() || media.audio == nullptr) return;
+  // 会话级用户静音：每个音频包比较一次标记与 sink 已应用的值（Sunshine 恒定发
+  // 音频包），不同才切换，所以运行中拨开关在一个音频包间隔内生效；空指针永不静音。
+  if (media.audioMuted) {
+    const bool muted = media.audioMuted->load();
+    if (muted != media.audioMuteApplied.load()) {
+      media.audio->setMuted(muted);
+      media.audioMuteApplied.store(muted);
+    }
+  }
   media.audio->decodeAndPlaySample(sampleData, sampleLength);
 }
 
@@ -1943,6 +1959,12 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   media.generation = generation;
   media.video = video.get();
   media.audio = audio.get();
+  // 会话级用户静音：拷贝标记并使新 sink 立刻按当前值静音（空指针 = 不静音）。
+  // 运行中的切换由 audioDecodeCallback 按音频包应用。
+  media.audioMuted = options.audioMuted;
+  const bool initialMuted = options.audioMuted && options.audioMuted->load();
+  audio->setMuted(initialMuted);
+  media.audioMuteApplied.store(initialMuted);
   media.started.store(false);
   media.terminated.store(false);
   media.terminationCode.store(0);

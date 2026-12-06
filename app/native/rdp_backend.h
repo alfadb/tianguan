@@ -13,8 +13,10 @@
 // VNC headers and lets the host build exclude the backend entirely.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace tianguan {
@@ -40,6 +42,12 @@ struct RdpOptions {
   std::string username;
   std::string domain;
   std::string password;
+  // Session-level user audio mute (diagnostics.cxx's SessionState::audioMuted).
+  // Null means "never muted". The pointer is created once per session and never
+  // replaced, so the backend may copy the shared_ptr on any thread; the rdpsnd
+  // player keeps its own copy (it can outlive the SessionState) and reads the
+  // atomic's latest value from the audio callback.
+  std::shared_ptr<std::atomic<bool>> audioMuted;
 };
 
 // One rectangle of a decoded framebuffer update. `pixels` points at the first

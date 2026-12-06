@@ -1341,6 +1341,12 @@ struct SessionState {
   bool cursorPending = false;       // input
   bool cursorDesiredHidden = false;  // input
 
+  // 会话级「音频禁止」标记（Sunshine / RDP）：默认音频开启，重连/换代不重置，
+  // 不持久化（会话关闭即消失）。用 shared_ptr<atomic<bool>> 是因为音频 sink /
+  // RDP 播放器可能比 SessionState 活得久，不能让它们持有裸指针；指针创建后不再
+  // 改换，读取方可以无锁拷贝。VNC 会话也有这个对象，只是 setter 与状态 JSON 不用。
+  std::shared_ptr<std::atomic<bool>> audioMuted;
+
   std::deque<QueuedInput> inputs;  // input
   // syncRemoteLockState(): newest absolute CapsLock/NumLock state for RDP.
   // The NAPI thread overwrites these under the input lock; the RDP session
@@ -2920,6 +2926,9 @@ void runRdpSession(const std::shared_ptr<SessionState>& state) {
     options.username = state->username;
     options.domain = state->domain;
     options.password = state->password;
+    // 会话级音频开关：只拷贝 shared_ptr（指针创建后不再改换），整个重连循环
+    // 共用这一份；标记的最新值由 rdpsnd 播放器从原子量读到。空指针 = 不静音。
+    options.audioMuted = state->audioMuted;
   }
   // The copies live only for this call; wipe them when it returns (the reaper
   // wipes the stored copies after the thread is joined).
@@ -3516,6 +3525,9 @@ void runSunshineSession(const std::shared_ptr<SessionState>& state) {
     options.bitrate = state->sunshineBitrate;
     options.formats = state->sunshineFormats;
     options.encryption = state->sunshineEncryption;
+    // 会话级音频开关：拷贝 shared_ptr（不是值），会话线程之后能无锁看到
+    // setAudioMuted() 的最新值；每次连接尝试新建的 sink 都按它初始化。
+    options.audioMuted = state->audioMuted;
   }
 
   tianguan::SunshineHost bridge;
@@ -3988,6 +4000,8 @@ std::shared_ptr<SessionState> launchSession(const SessionOptions& options,
   state->sunshineEncryption = options.sunshineEncryption;
   state->sunshineVsync = options.sunshineVsync;
   state->cursorHidden = options.sunshineHostCursorHidden;
+  // 会话级音频开关：默认开启，之后只改原子量、不改指针（重连/换代保留）。
+  state->audioMuted = std::make_shared<std::atomic<bool>>(false);
   // Start the thread before publishing the session so closeSession() can never
   // find a session whose thread is still not joinable.
   try {
@@ -4301,6 +4315,12 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   if (state->protocol == "sunshine")
     out += remoteCursorHidden ? ",\"remoteCursorHidden\":true"
                               : ",\"remoteCursorHidden\":false";
+  // Additive, Sunshine / RDP only: the session-level user audio switch. Emitted
+  // in every phase (it is a recorded setting, not a stream property); VNC has no
+  // audio output and never emits the key.
+  if (state->protocol == "sunshine" || state->protocol == "rdp")
+    out += state->audioMuted->load() ? ",\"audioMuted\":true"
+                                     : ",\"audioMuted\":false";
   out += "}";
   return out;
 }
@@ -4614,6 +4634,21 @@ bool tianguan::setRemoteCursorHidden(const std::string& sessionId, bool hidden,
                          : "no send");
   emitDiagWarn(line);
   return connected;
+}
+
+// 会话级「音频禁止」开关（Sunshine / RDP）。标记跨重连/换代保留（beginAttempt()
+// 刻意不复位它），不持久化，也不是 createSession() 的 option。NAPI 线程只翻转
+// 共享原子量；后端在 sink 创建时读一次初值，并在每个音频包里比较、切换静音。
+bool tianguan::setAudioMuted(const std::string& sessionId, bool muted) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return false;
+  if (state->protocol != "sunshine" && state->protocol != "rdp") return false;
+  state->audioMuted->store(muted);
+  char line[160];
+  std::snprintf(line, sizeof(line), "session: audio muted=%d (protocol %s)",
+                muted ? 1 : 0, state->protocol.c_str());
+  emitDiagWarn(line);
+  return true;
 }
 
 // Gamepad passthrough (Sunshine only). The NAPI thread calls common-c's input API

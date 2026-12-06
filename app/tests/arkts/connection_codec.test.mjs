@@ -813,8 +813,8 @@ test('4-item main fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
     .map((angle) => Math.round(angle * 1000) / 1000);
   assert.deepEqual(angles, [-59, -19.667, 19.667, 59]);
   // The 2-item sub-fan keeps the narrow 90° span (+-45°); bigger sub-fans
-  // (3 items: 信息面板 only, 4 items: Sunshine phone with 横竖屏) fall back to
-  // the main-fan spans so the extra buttons keep their spacing.
+  // (3 items: 信息面板 + 横竖屏 on VNC, 4/5 items: Sunshine with 音频) fall back
+  // to the main-fan spans so the extra buttons keep their spacing.
   assert.equal(bubbleMenuSpanFor(2, true), 90);
   assert.equal(bubbleMenuSpanFor(3, true), 110);
   assert.equal(bubbleMenuSpanFor(4, true), 118);
@@ -824,50 +824,93 @@ test('4-item main fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
 
 test('settings submenu list and the main entry that owns it', () => {
   const { settingsSubmenuEntries, mainBubbleMenuEntries } = bubbleMenu;
-  // Sunshine PC: the two cursor switches + 信息面板; VNC/RDP: 信息面板 only.
-  const subPcSun = settingsSubmenuEntries(true, false);
+  // 音频 sits between the cursor switches and 信息面板; only Sunshine and RDP
+  // sessions have audio, VNC never shows it. The six protocol x form layouts.
+  const subPcSun = settingsSubmenuEntries(true, true, false);
   assert.deepEqual(subPcSun.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'info-panel']);
+    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
   assert.deepEqual(subPcSun.map((entry) => entry.label),
-    ['本地光标', '远端光标', '信息面板']);
-  assert.deepEqual(settingsSubmenuEntries(false, false).map((entry) => entry.id),
-    ['info-panel']);
+    ['本地光标', '远端光标', '音频', '信息面板']);
+  assert.equal(subPcSun.length, 4);
+  const subPcRdp = settingsSubmenuEntries(false, true, false);
+  assert.deepEqual(subPcRdp.map((entry) => entry.id), ['audio', 'info-panel']);
+  assert.deepEqual(subPcRdp.map((entry) => entry.label), ['音频', '信息面板']);
+  assert.equal(subPcRdp.length, 2);
+  const subPcVnc = settingsSubmenuEntries(false, false, false);
+  assert.deepEqual(subPcVnc.map((entry) => entry.id), ['info-panel']);
+  assert.deepEqual(subPcVnc.map((entry) => entry.label), ['信息面板']);
+  assert.equal(subPcVnc.length, 1);
   // A phone appends 横竖屏 after 信息面板.
-  assert.deepEqual(settingsSubmenuEntries(true, true).map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'info-panel', 'rotate']);
-  assert.deepEqual(settingsSubmenuEntries(false, true).map((entry) => entry.id),
-    ['info-panel', 'rotate']);
+  const subPhoneSun = settingsSubmenuEntries(true, true, true);
+  assert.deepEqual(subPhoneSun.map((entry) => entry.id),
+    ['local-cursor', 'remote-cursor', 'audio', 'info-panel', 'rotate']);
+  assert.deepEqual(subPhoneSun.map((entry) => entry.label),
+    ['本地光标', '远端光标', '音频', '信息面板', '横竖屏']);
+  assert.equal(subPhoneSun.length, 5);
+  const subPhoneRdp = settingsSubmenuEntries(false, true, true);
+  assert.deepEqual(subPhoneRdp.map((entry) => entry.id),
+    ['audio', 'info-panel', 'rotate']);
+  assert.deepEqual(subPhoneRdp.map((entry) => entry.label),
+    ['音频', '信息面板', '横竖屏']);
+  assert.equal(subPhoneRdp.length, 3);
+  const subPhoneVnc = settingsSubmenuEntries(false, false, true);
+  assert.deepEqual(subPhoneVnc.map((entry) => entry.id), ['info-panel', 'rotate']);
+  assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
+  assert.equal(subPhoneVnc.length, 2);
 
   // Sunshine PC main fan: [最小化, 全屏, 设置 ▸, 关闭]; 关闭 stays at the +end.
-  const pcSun = mainBubbleMenuEntries(true, false, true);
+  const pcSun = mainBubbleMenuEntries(true, false, true, true);
   assert.deepEqual(pcSun.map((entry) => entry.id),
     ['minimize', 'fullscreen', 'settings', 'disconnect']);
   assert.deepEqual(pcSun.map((entry) => entry.label),
     ['最小化', '全屏', '设置 ▸', '关闭']);
   assert.deepEqual(pcSun[2].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'info-panel']);
-  // VNC/RDP PC: same main fan, but the sub-fan holds only the info panel.
-  const pcVnc = mainBubbleMenuEntries(true, false, false);
+    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
+  // VNC PC: same main fan, but the sub-fan holds only the info panel.
+  const pcVnc = mainBubbleMenuEntries(true, false, false, false);
   assert.deepEqual(pcVnc.map((entry) => entry.id),
     ['minimize', 'fullscreen', 'settings', 'disconnect']);
   assert.deepEqual(pcVnc[2].children.map((entry) => entry.id), ['info-panel']);
   // Phone (Sunshine): no 全屏, and 横竖屏 joins the sub-fan.
-  const phoneSun = mainBubbleMenuEntries(false, true, true);
+  const phoneSun = mainBubbleMenuEntries(false, true, true, true);
   assert.deepEqual(phoneSun.map((entry) => entry.id),
     ['main-list', 'settings', 'disconnect']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'info-panel', 'rotate']);
+    ['local-cursor', 'remote-cursor', 'audio', 'info-panel', 'rotate']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.label),
-    ['本地光标', '远端光标', '信息面板', '横竖屏']);
-  // Phone VNC/RDP: sub-fan is the info panel + 横竖屏.
-  assert.deepEqual(mainBubbleMenuEntries(false, true, false)[1].children
+    ['本地光标', '远端光标', '音频', '信息面板', '横竖屏']);
+  // Phone VNC: sub-fan is the info panel + 横竖屏.
+  assert.deepEqual(mainBubbleMenuEntries(false, true, false, false)[1].children
     .map((entry) => entry.id), ['info-panel', 'rotate']);
   // Tablet (neither PC nor phone UI) keeps 全屏, like the PC.
-  const tabletSun = mainBubbleMenuEntries(false, false, true);
+  const tabletSun = mainBubbleMenuEntries(false, false, true, true);
   assert.deepEqual(tabletSun.map((entry) => entry.id),
     ['main-list', 'fullscreen', 'settings', 'disconnect']);
   assert.deepEqual(tabletSun[2].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'info-panel']);
+    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
+});
+
+test('5-item Sunshine phone sub-fan: 118 deg, 29.5 deg steps, no overlap', () => {
+  const { bubbleMenuAnglesFor, bubbleMenuSpanFor } = bubbleMenu;
+  // Page geometry: Remote.ets BUBBLE_MENU_RADIUS_LARGE_VP /
+  // BUBBLE_MENU_BUTTON_LARGE_VP. The 5-item sub-fan takes the large fan.
+  const BUBBLE_MENU_RADIUS_LARGE_VP = 112;
+  const BUBBLE_MENU_BUTTON_LARGE_VP = 50;
+  assert.equal(bubbleMenuSpanFor(5, true), 118);
+  const angles = bubbleMenuAnglesFor(5, 0, 118)
+    .map((angle) => Math.round(angle * 1000) / 1000);
+  assert.deepEqual(angles, [-59, -29.5, 0, 29.5, 59]);
+  for (let i = 1; i < angles.length; i++) {
+    assert.equal(Math.round((angles[i] - angles[i - 1]) * 1000) / 1000, 29.5);
+  }
+  // Adjacent button centres sit on a circle of radius 112 vp: chord =
+  // 2 * R * sin(step / 2) >= the 50 vp button diameter, so nothing overlaps.
+  for (let i = 1; i < angles.length; i++) {
+    const radians = (angles[i] - angles[i - 1]) * Math.PI / 180;
+    const distance = 2 * BUBBLE_MENU_RADIUS_LARGE_VP * Math.sin(radians / 2);
+    assert.ok(distance >= BUBBLE_MENU_BUTTON_LARGE_VP,
+      `buttons ${i - 1}/${i} overlap: ${distance} < ${BUBBLE_MENU_BUTTON_LARGE_VP}`);
+  }
 });
 
 test('menu symbols map to existing sys.symbol names', () => {
@@ -905,6 +948,7 @@ test('menu symbols map to existing sys.symbol names', () => {
     'rotate': 'rectangle_portrait_rotate',
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
+    'audio': 'speaker_wave_2',
     'disconnect': 'xmark'
   };
   for (const [action, name] of Object.entries(expected)) {
@@ -917,6 +961,13 @@ test('menu symbols map to existing sys.symbol names', () => {
   assert.equal(menuSymbolName('fullscreen', true), 'exit_full_screen');
   assert.ok(names.has('fullscreen'), 'sys.symbol.fullscreen missing');
   assert.ok(names.has('exit_full_screen'), 'sys.symbol.exit_full_screen missing');
+  // 音频: ON uses the playing speaker, muted the crossed-out one; the third
+  // parameter defaults to OFF so the fullscreen calls above stay unchanged.
+  assert.equal(MENU_SYMBOL_NAMES.audio, 'speaker_wave_2');
+  assert.equal(menuSymbolName('audio', false, false), 'speaker_wave_2');
+  assert.equal(menuSymbolName('audio', false, true), 'speaker_slash');
+  assert.ok(names.has('speaker_wave_2'), 'sys.symbol.speaker_wave_2 missing');
+  assert.ok(names.has('speaker_slash'), 'sys.symbol.speaker_slash missing');
   // The two cursor switches must stay visually distinguishable.
   assert.notEqual(menuSymbolName('local-cursor', false),
     menuSymbolName('remote-cursor', false));

@@ -42,8 +42,10 @@
 //     宿主里持锁的适配函数。
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace tianguan {
@@ -80,6 +82,10 @@ struct SunshineOptions {
   int bitrate = 5000;        // kbps
   std::string formats;       // "h264,hevc"；空 = 按设备硬解能力自动
   bool encryption = true;    // false -> ENCFLG_NONE（sunshineEncryption=none）
+  // 会话级「音频禁止」标记（diagnostics.cxx 的 setAudioMuted）。空指针 = 不静音。
+  // 后端只拷贝 shared_ptr：每次连接尝试新建的 sink 按它初始化，运行中由音频
+  // 解码回调比较最新值并在一个音频包内切换。
+  std::shared_ptr<std::atomic<bool>> audioMuted;
 };
 
 // 画面全黑检测（Sunshine 专用，进程级单例，与 common-c 的回调状态同一生命周期）。

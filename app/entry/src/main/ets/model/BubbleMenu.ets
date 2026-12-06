@@ -39,13 +39,21 @@ export const MENU_SYMBOL_NAMES: Record<string, string> = {
   'rotate': 'rectangle_portrait_rotate', // the phone's 横竖屏 switch
   'local-cursor': 'arrow_up_left', // the client's own pointer
   'remote-cursor': 'mouse_fill',   // the cursor the host draws into the video
+  'audio': 'speaker_wave_2',       // 音频: ON is speaker_wave_2, muted is speaker_slash
   'disconnect': 'xmark'
 };
 
-/** Symbol name of a menu action; 全屏 toggles between the two fullscreen symbols. */
-export function menuSymbolName(action: string, fullscreen: boolean): string {
+/**
+ * Symbol name of a menu action; 全屏 toggles between the two fullscreen symbols,
+ * 音频 switches between the playing / muted speaker when audioMuted is set.
+ */
+export function menuSymbolName(action: string, fullscreen: boolean,
+  audioMuted: boolean = false): string {
   if (action === 'fullscreen') {
     return fullscreen ? 'exit_full_screen' : 'fullscreen';
+  }
+  if (action === 'audio') {
+    return audioMuted ? 'speaker_slash' : 'speaker_wave_2';
   }
   const name = MENU_SYMBOL_NAMES[action];
   return name === undefined ? 'xmark' : name;
@@ -55,17 +63,21 @@ export function menuSymbolName(action: string, fullscreen: boolean): string {
 /**
  * The settings sub-fan, opened by tapping the 设置 ▸ entry on the main fan.
  * 本地光标 is the client's own pointer; 远端光标 is the cursor the HOST draws
- * into the video (Sunshine sessions only). There is no 返回 item: tapping the
- * bubble (always back to the main fan) or outside the menu closes the menu.
- * The page shows the on/off state by highlighting the button (the menu renders
- * icons only — no text labels, 2026-11-29 user request).
+ * into the video (Sunshine sessions only); 音频 is the host audio switch
+ * (Sunshine and RDP sessions only, VNC has no audio). There is no 返回 item:
+ * tapping the bubble (always back to the main fan) or outside the menu closes
+ * the menu. The page shows the on/off state by highlighting the button (the
+ * menu renders icons only — no text labels, 2026-11-29 user request).
  */
 export function settingsSubmenuEntries(sunshine: boolean,
-  phoneUi: boolean): BubbleMenuEntry[] {
+  audio: boolean, phoneUi: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (sunshine) {
     entries.push({ id: 'local-cursor', label: '本地光标' });
     entries.push({ id: 'remote-cursor', label: '远端光标' });
+  }
+  if (audio) {
+    entries.push({ id: 'audio', label: '音频' });
   }
   entries.push({ id: 'info-panel', label: '信息面板' });
   if (phoneUi) {
@@ -81,7 +93,7 @@ export function settingsSubmenuEntries(sunshine: boolean,
  * 横竖屏 there too. 关闭 stays at the +end of the arc.
  */
 export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
-  sunshine: boolean): BubbleMenuEntry[] {
+  sunshine: boolean, audio: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (pcUi) {
     entries.push({ id: 'minimize', label: '最小化' });
@@ -92,7 +104,7 @@ export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
     entries.push({ id: 'fullscreen', label: '全屏' });
   }
   entries.push({ id: 'settings', label: '设置 ▸',
-    children: settingsSubmenuEntries(sunshine, phoneUi) });
+    children: settingsSubmenuEntries(sunshine, audio, phoneUi) });
   entries.push({ id: 'disconnect', label: '关闭' });
   return entries;
 }
