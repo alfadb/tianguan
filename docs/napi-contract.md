@@ -29,7 +29,7 @@
 | `pauseSunshineStream(sessionId: string): boolean` | **Sunshine/Moonlight 专用**：记录「应用退到后台」并暂停正在跑的串流（停媒体、**不发 `/cancel`**，主机上的应用继续运行，会话保持 `state=connected` 并出现 `streamPaused: true`）。意图对所有相位都记录（连接中/重连中不会起新流）；`true` = 这次新排入了暂停请求；`false` = 会话不存在 / 不是 Sunshine / 只记录了意图（未连接、已在暂停或续播中）。 |
 | `resumeSunshineStream(sessionId: string, windowVisible?: boolean): boolean` | **Sunshine/Moonlight 专用**：记录「应用回前台」并续播暂停的串流，走与分辨率调整相同的 `/resume` 续播路径（失败才回退 `cancel + launch`，且只在应用仍在前台时回退）。`windowVisible` 缺省 `true`；为 `false`（会话页已销毁、没有 surface）时不排续播，保持暂停，只清后台意图——否则会在没有 surface 时落入 Buffer 模式。`true` = 这次新排入了续播请求；`false` = 会话不存在 / 不是 Sunshine / 当前没有暂停（或已在续播）/ `windowVisible=false`。会话线程领取续播请求时清除 `streamPaused`；领取时应用仍在后台则丢弃该续播。 |
 | `resolveSunshineConfirm(sessionId: string, allow: boolean): boolean` | **Sunshine/Moonlight 专用**：回答 `state=confirm-required` 的「主机正在运行别的应用」确认。`allow=true` = 结束主机上正在运行的应用并启动请求的应用；`allow=false` = 取消（与 30 秒无应答等价），会话随后以 `state=disconnected` + `errorCode=cancelled` 结束。**同步**返回：`true` = 已受理；`false` = 会话不存在 / 不是 Sunshine / 不在 `confirm-required`（已应答或已超时）。 |
-| `setAudioMuted(sessionId: string, muted: boolean): boolean` | **Sunshine / RDP 专用**：记录会话级「音频禁止」标记并立即作用到正在播放的音频输出。`true` = 会话存在且协议是 `sunshine` / `rdp`（未连接时也返回 `true`：标记已记录，之后每次连接尝试都按它来）；`false` = 会话不存在或协议是 VNC（什么都不做）。默认 `false`（音频开启）；标记是会话级的，重连/换代不重置，不持久化（会话关闭即消失），也不是 `createSession` 的 option。语义与状态字段见「音频禁止」。 |
+| `setAudioMuted(sessionId: string, muted: boolean): boolean` | **Sunshine / RDP 专用**：记录会话级「音频禁止」标记并立即作用到正在播放的音频输出。`true` = 会话存在且协议是 `sunshine` / `rdp`（未连接时也返回 `true`：标记已记录，之后每次连接尝试都按它来）；`false` = 会话不存在或协议是 VNC（什么都不做）。默认 `false`（音频开启）；原生标记是会话级的，重连/换代不重置，也不是 `createSession` 的 option。**持久化在 ArkTS 层**：开关状态按连接写入连接记录（`audioMuted`），打开该连接时在 `createSession` 之后立即调用 `setAudioMuted(sessionId, 记录值)` 回填。语义与状态字段见「音频禁止」。 |
 
 `optionsJson` 字段：
 
@@ -104,7 +104,7 @@
 - **服务端撤销客户端授权**（Sunshine）：HTTPS 请求返回 401/403 且服务端证书仍通过本地 pin 校验时，视为主机已移除本客户端的授权，不是网络故障。会话保留服务端 pin 并进入配对流程（`state=pairing-required`，客户端生成并显示新的配对码，由用户在主机网页输入）；配对第五阶段照常校验服务端证书，**不再**按 `errorCode="network"` 退避重试。
 - `app`（Sunshine 专用，可选）是 `/applist` 实际匹配并启动的应用标题；没有匹配时会回退到第一个应用，与请求的 `sunshineApp` 可能不同。
 - `remoteCursorHidden`（Sunshine 专用，布尔）：本地记录的「主机光标是否已隐藏」（本地光标模式）。Sunshine 把光标画在视频里，延迟等于视频链路；隐藏主机光标后由客户端显示本地系统光标。该状态是主机进程级、跨会话保持、**客户端无法查询**，只能由客户端记录（ArkTS 持久化到连接条目，下次 `createSession` 通过 `sunshineHostCursorHidden` 传回）；Sunshine 进程重启后会回到「显示」，此时界面应把记录重置为 `false` 后再切换。
-- `audioMuted`（Sunshine / RDP 专用，布尔）：会话级「音频禁止」标记，与连接状态无关，这两种协议的状态 JSON **恒输出** `"audioMuted":true|false`；VNC 不输出该键。默认 `false`（音频开启）；重连/换代不重置，不持久化（会话关闭即消失），也不是 `createSession` 的 option；只能由 `setAudioMuted()` 修改。静音时 Sunshine 与 RDP 的音频包照常接收、解码，只是本地输出静音（Sunshine 的 Opus 解码器状态保持连续，恢复时无痕）。
+- `audioMuted`（Sunshine / RDP 专用，布尔）：会话级「音频禁止」标记，与连接状态无关，这两种协议的状态 JSON **恒输出** `"audioMuted":true|false`；VNC 不输出该键。默认 `false`（音频开启）；原生标记是**会话级**的，重连/换代不重置，也不是 `createSession` 的 option；只能由 `setAudioMuted()` 修改。**按连接的持久化不在原生层**：ArkTS 把开关状态写进连接记录（`audioMuted`），打开该连接时在建会话后立即用 `setAudioMuted(sessionId, 记录值)` 回填；该接口在未连接时调用也会记录标记，对之后每次连接尝试生效，旧记录 / 缺省字段按 `false` 处理。静音时 Sunshine 与 RDP 的音频包照常接收、解码，只是本地输出静音（Sunshine 的 Opus 解码器状态保持连续，恢复时无痕）。
 - `resize`（Sunshine 专用，可选）表示**正在**按 `requestDesktopSize` 的新尺寸重启串流：`{width, height}` 是目标分辨率。出现该字段时界面可显示「正在按窗口调整分辨率…」；新尺寸的串流 `connectionStarted` 后该字段消失（`resizeSupport` 变为 `"ok"`），重启失败/会话终态时也会消失。
 - `streamPaused`（Sunshine 专用，可选，缺省按 `false` 读）：`true` 表示**暂停已受理、续播请求尚未被会话线程领取**（不是「媒体已经拆完」）。此时 `state` 仍是 `connected`、`error` 为「已暂停（应用在后台）」，主机上的应用继续运行（没有发 `/cancel`）；会话线程在等「回前台续播 / 停止 / 换代」，领取续播请求或阶段离开 `connected` 时该字段消失。只在非 2in1 设备上由 EntryAbility 的应用级前后台监听按需调用（PC 后台不受该约束，保持既有行为）。
 - `state=failed` 且 `errorCode=fingerprint-mismatch` 时也附带当前观测到的 `fingerprint`（VNC 与 RDP 一致）：它是本次连接中服务端实际出示的指纹，供界面与已信任值对比展示。
@@ -337,7 +337,7 @@ setAudioMuted(sessionId: string, muted: boolean): boolean
 ```
 
 - **Sunshine / RDP 专用**。记录会话级「音频禁止」标记；`true` = 会话存在且协议是 `sunshine` / `rdp`，`false` = 会话不存在或协议是 VNC（什么都不做）。未连接时调用同样返回 `true`：标记已记录，之后每次连接尝试都按它来。
-- 标记默认 `false`（音频开启），是**会话级**的：重连/换代不重置，不持久化（会话关闭即消失），也不是 `createSession` 的 option。状态 JSON 的 `audioMuted` 在两种协议下**恒输出**（与连接状态无关），VNC 不输出该键。
+- 标记默认 `false`（音频开启），原生只把它存成**会话级**标记：重连/换代不重置，也不是 `createSession` 的 option。**按连接的持久化在 ArkTS 层**——开关状态写入连接记录的 `audioMuted`（`connections.json`），打开该连接时在 `createSession` 之后立即调用 `setAudioMuted(sessionId, 记录值)`；原生接口在未连接时调用也会记录标记，之后每次连接尝试都按它来，旧记录 / 缺省字段按 `false` 处理。状态 JSON 的 `audioMuted` 在两种协议下**恒输出**（与连接状态无关），VNC 不输出该键。
 - 静音语义：音频包照常接收、解码（Sunshine 的 Opus 解码器状态保持连续，恢复时无痕），只是本地输出静音——Sunshine 与 RDP 的写回调都整块补静音并丢弃环内积压数据，不累计播放/欠载统计（RDP 的 Play/解码照常入环，恢复后不会先播陈旧 PCM）。运行中切换在一个音频包间隔内生效。
 
 ### RDP 锁定状态同步

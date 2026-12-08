@@ -22,7 +22,7 @@ import { display } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import type { common } from '@kit.AbilityKit';
 import {
-  createSession, diagMultiSessionAvailable, forgetTrustedFingerprint,
+  createSession, diagMultiSessionAvailable, forgetTrustedFingerprint, setAudioMuted,
   SESSION_ERROR_SESSION_TAKEN_OVER, SESSION_STATE_PAIRING_REQUIRED,
   SESSION_STATE_CONFIRM_REQUIRED, SESSION_ERROR_CANCELLED
 } from '../diag/SessionApi';
@@ -1131,7 +1131,11 @@ struct Index {
       sunshineHostCursorHidden: sunshine ? !this.formSunshineRemoteCursor :
         (previous === undefined ? false : previous.sunshineHostCursorHidden === true),
       sunshineFollowWindow: sunshine ? this.formSunshineFollowWindow : true,
-      sunshineVsync: sunshine ? this.formSunshineVsync : true
+      sunshineVsync: sunshine ? this.formSunshineVsync : true,
+      // Audio / the info panel are not edited in the form, so the previous
+      // record's value is kept (false for a brand-new record).
+      audioMuted: previous === undefined ? false : previous.audioMuted === true,
+      infoPanelVisible: previous === undefined ? false : previous.infoPanelVisible === true
     };
     return entry;
   }
@@ -1186,7 +1190,9 @@ struct Index {
       sunshineLocalCursor: entry.sunshineLocalCursor,
       sunshineHostCursorHidden: entry.sunshineHostCursorHidden,
       sunshineFollowWindow: entry.sunshineFollowWindow,
-      sunshineVsync: entry.sunshineVsync
+      sunshineVsync: entry.sunshineVsync,
+      audioMuted: entry.audioMuted,
+      infoPanelVisible: entry.infoPanelVisible
     };
     upsertConnection(copy);
     this.connections = savedConnections();
@@ -1722,6 +1728,15 @@ struct Index {
         const reason = sessionId.substring(6).trim();
         this.showHint('创建会话失败：' + (reason.length > 0 ? reason : '原生层未给出原因'), true);
         return;
+      }
+      // Per-connection audio preference: only Sunshine/RDP have audio. The
+      // native call records the value (also while not yet connected) and
+      // applies it to every connection attempt, so it runs before the session
+      // connects. false only means an unknown session; VNC is never called.
+      if (entry.protocol === 'sunshine' || entry.protocol === 'rdp') {
+        if (!setAudioMuted(sessionId, entry.audioMuted === true)) {
+          hilog.warn(DOMAIN, TAG, '会话音频静音偏好设置失败 session=%{public}s', sessionId);
+        }
       }
       // Register before opening the window: the page resolves its id through the
       // registry when the AppStorage keys cannot answer. lastConnectedAt is

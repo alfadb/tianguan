@@ -125,7 +125,9 @@ function sameConnection(a: ConnectionEntry, b: ConnectionEntry): boolean {
     a.sunshineLocalCursor === b.sunshineLocalCursor &&
     a.sunshineHostCursorHidden === b.sunshineHostCursorHidden &&
     a.sunshineFollowWindow === b.sunshineFollowWindow &&
-    a.sunshineVsync === b.sunshineVsync;
+    a.sunshineVsync === b.sunshineVsync &&
+    a.audioMuted === b.audioMuted &&
+    a.infoPanelVisible === b.infoPanelVisible;
 }
 
 function connectionsRoundTripEqual(expected: ConnectionEntry[],
@@ -196,6 +198,10 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
   // Follow-window and vsync both default ON; only a literal false disables them.
   const sunshineFollowWindow = entry.sunshineFollowWindow !== false;
   const sunshineVsync = entry.sunshineVsync !== false;
+  // Audio and the info panel are per-connection preferences that default OFF;
+  // only an explicit true enables them.
+  const audioMuted = entry.audioMuted === true;
+  const infoPanelVisible = entry.infoPanelVisible === true;
   const normalized: ConnectionEntry = {
     id: id,
     name: entry.name.trim().length > 0 ? entry.name.trim() : host,
@@ -218,7 +224,9 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
     sunshineLocalCursor: sunshineLocalCursor,
     sunshineHostCursorHidden: sunshineHostCursorHidden,
     sunshineFollowWindow: sunshineFollowWindow,
-    sunshineVsync: sunshineVsync
+    sunshineVsync: sunshineVsync,
+    audioMuted: audioMuted,
+    infoPanelVisible: infoPanelVisible
   };
   const kept: ConnectionEntry[] = [];
   let replaced = false;

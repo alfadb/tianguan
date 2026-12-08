@@ -180,7 +180,8 @@ function entry(overrides) {
     sunshinePreset: 'balanced', sunshineWidth: 1920, sunshineHeight: 1080,
     sunshineFps: 60, sunshineBitrate: 20, sunshineCodec: 'auto',
     sunshineLocalCursor: false, sunshineHostCursorHidden: false,
-    sunshineFollowWindow: true, sunshineVsync: true
+    sunshineFollowWindow: true, sunshineVsync: true,
+    audioMuted: false, infoPanelVisible: false
   }, overrides || {});
 }
 
@@ -431,6 +432,35 @@ test('local cursor preference and recorded host state round-trip', () => {
   const raw = JSON.parse(text)[0];
   assert.equal(raw.sunshineLocalCursor, true);
   assert.equal(raw.sunshineHostCursorHidden, true);
+});
+
+test('audio mute / info panel default OFF: only an explicit true enables them', () => {
+  const parsed = parseConnectionRecords(JSON.stringify([
+    { id: 'c1', host: 'a', protocol: 'sunshine' },
+    { id: 'c2', host: 'b', protocol: 'rdp', audioMuted: 'true', infoPanelVisible: 1 },
+    { id: 'c3', host: 'c', protocol: 'vnc', audioMuted: false, infoPanelVisible: true },
+    { id: 'c4', host: 'd', protocol: 'sunshine', audioMuted: true, infoPanelVisible: true }
+  ]));
+  assert.deepEqual(parsed.map((record) => record.audioMuted),
+    [false, false, false, true]);
+  assert.deepEqual(parsed.map((record) => record.infoPanelVisible),
+    [false, false, true, true]);
+});
+
+test('audio mute / info panel preference round-trips (explicit true survives)', () => {
+  const expected = [
+    entry({ id: 'cprefs-on', host: '10.0.0.7', port: '47989', protocol: 'sunshine',
+      audioMuted: true, infoPanelVisible: true }),
+    entry({ id: 'cprefs-off', host: '10.0.0.8', port: '47989', protocol: 'sunshine' })
+  ];
+  const text = serializeConnectionRecords(expected);
+  assert.deepEqual(parseConnectionRecords(text), expected);
+  // A second round trip is stable, and both fields are really on disk.
+  assert.deepEqual(parseConnectionRecords(serializeConnectionRecords(parseConnectionRecords(text))),
+    expected);
+  const raw = JSON.parse(text)[0];
+  assert.equal(raw.audioMuted, true);
+  assert.equal(raw.infoPanelVisible, true);
 });
 
 test('follow-window defaults ON for old records; only a literal false disables it', () => {

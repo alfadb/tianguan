@@ -35,6 +35,8 @@ interface StoredConnection {
   sunshineHostCursorHidden?: boolean;
   sunshineFollowWindow?: boolean;
   sunshineVsync?: boolean;
+  audioMuted?: boolean;
+  infoPanelVisible?: boolean;
 }
 
 /**
@@ -109,6 +111,18 @@ export interface ConnectionEntry {
    * VNC/RDP are never affected.
    */
   sunshineVsync?: boolean;
+  /**
+   * Per-connection audio preference: true starts this connection muted. Default
+   * false (audio on) — old records and any absent / non-true value too. Only
+   * Sunshine and RDP sessions have audio; VNC never shows the switch.
+   */
+  audioMuted?: boolean;
+  /**
+   * Per-connection info panel: true shows the overlay panel for this
+   * connection. Default false (hidden), including records written before this
+   * setting existed.
+   */
+  infoPanelVisible?: boolean;
 }
 
 /**
@@ -331,6 +345,11 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
     // Both behaviour switches default to ON; only a literal false turns them off.
     const sunshineFollowWindow = item.sunshineFollowWindow !== false;
     const sunshineVsync = item.sunshineVsync !== false;
+    // Audio and the info panel are per-connection preferences that default OFF:
+    // only an explicit true enables them, so old/absent/non-true values are
+    // false (audio on, panel hidden).
+    const audioMuted = item.audioMuted === true;
+    const infoPanelVisible = item.infoPanelVisible === true;
     const entry: ConnectionEntry = {
       id: id,
       name: name,
@@ -353,7 +372,9 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
       sunshineLocalCursor: sunshineLocalCursor,
       sunshineHostCursorHidden: sunshineHostCursorHidden,
       sunshineFollowWindow: sunshineFollowWindow,
-      sunshineVsync: sunshineVsync
+      sunshineVsync: sunshineVsync,
+      audioMuted: audioMuted,
+      infoPanelVisible: infoPanelVisible
     };
     result.push(entry);
   }

@@ -870,8 +870,8 @@ struct Remote {
   @State private bubbleMenuVisible: boolean = false;
   /** '' = main fan; 'settings' = the 设置 sub-fan. Only one fan is shown at a time. */
   @State private bubbleMenuSubmenu: string = '';
-  // 信息面板: shown / hidden by the settings sub-fan's 信息面板 switch. Page
-  // lifetime only, never persisted.
+  // 信息面板: shown / hidden by the settings sub-fan's 信息面板 switch. The
+  // preference is saved on the connection and restored in bootstrap().
   @State private infoPanelVisible: boolean = false;
   // fps from the last pollRenderStats() snapshot, for the info panel's frame
   // rate row. Plain renderFps is diagnostic-only and not a @State. -1 = no
@@ -922,8 +922,9 @@ struct Remote {
   @State private sunshineLocalCursor: boolean = false;
   @State private remoteCursorHidden: boolean = false;
   // Audio output switch (Sunshine / RDP), ON by default. The host side owns the
-  // state and remembers it per session across reconnects, so it is not persisted
-  // here; applyStatus() adopts the authoritative value from every status poll.
+  // state and remembers it per session across reconnects; the preference is
+  // saved on the connection (restored in bootstrap) and applyStatus() adopts the
+  // authoritative value from every status poll.
   @State private audioMuted: boolean = false;
   private bubbleMenuHideTimer: number = -1;
   // Which bubble / menu element currently owns the pointer. Crossing the gap
@@ -1349,6 +1350,13 @@ struct Remote {
       clearTimeout(this.sunshineFollowTimer);
       this.sunshineFollowTimer = -1;
     }
+    // Per-connection preferences of the settings sub-fan: the info panel is
+    // protocol-independent, audio exists only on Sunshine / RDP (VNC stays
+    // unmuted, just like the switch it does not show).
+    this.infoPanelVisible = cursorEntry !== undefined &&
+      cursorEntry.infoPanelVisible === true;
+    this.audioMuted = this.sessionHasAudio() && cursorEntry !== undefined &&
+      cursorEntry.audioMuted === true;
     markWindowOpen(this.sessionId, true);
     clipboardRegisterSession(this.sessionId);
     // onPageShow may have run (or not) before the session id was known; keep the
@@ -2529,6 +2537,7 @@ struct Remote {
     }
     if (action === 'info-panel') {
       this.infoPanelVisible = !this.infoPanelVisible;
+      this.persistInfoPanelVisible(this.infoPanelVisible);
       return;
     }
     if (action === 'rotate') {
@@ -2965,6 +2974,30 @@ struct Remote {
   }
 
   /**
+   * Records the audio-switch preference on the saved connection, same pattern
+   * as the cursor helper above: the live record is updated and upsertConnection()
+   * persists a normalized copy, so no other field can be lost.
+   */
+  private persistAudioMuted(muted: boolean): void {
+    const entry = this.connectionEntry();
+    if (entry === undefined || entry.audioMuted === muted) {
+      return;
+    }
+    entry.audioMuted = muted;
+    upsertConnection(entry);
+  }
+
+  /** Records the info-panel visibility on the saved connection. */
+  private persistInfoPanelVisible(visible: boolean): void {
+    const entry = this.connectionEntry();
+    if (entry === undefined || entry.infoPanelVisible === visible) {
+      return;
+    }
+    entry.infoPanelVisible = visible;
+    upsertConnection(entry);
+  }
+
+  /**
    * 本地光标 radial-menu action: client-side only. It decides whether the system
    * pointer is shown as the cursor; the host cursor is owned by the independent
    * 远端光标 switch.
@@ -3012,9 +3045,10 @@ struct Remote {
   /**
    * 音频 radial-menu action: flips the host audio output. The host side owns the
    * state and remembers it per session (it survives reconnects), so the page
-   * takes the new value from the status poll; a refused request leaves the
-   * switch where it was and shows one notice. The menu stays open, like the
-   * other sub-fan switches.
+   * takes the new value from the status poll; the flip is also saved on the
+   * connection for the next connection. A refused request leaves the switch
+   * where it was and shows one notice. The menu stays open, like the other
+   * sub-fan switches.
    */
   private toggleAudioMuted(): void {
     if (this.sessionId.length === 0 || !this.sessionHasAudio()) {
@@ -3025,6 +3059,7 @@ struct Remote {
       return;
     }
     this.audioMuted = !this.audioMuted;
+    this.persistAudioMuted(this.audioMuted);
   }
 
   /** (Re)starts the debounce; only a real area size change calls this. */
@@ -4237,6 +4272,7 @@ struct Remote {
     if (this.sessionHasAudio() && typeof status.audioMuted === 'boolean' &&
         this.audioMuted !== status.audioMuted) {
       this.audioMuted = status.audioMuted;
+      this.persistAudioMuted(status.audioMuted);
     }
     // Sunshine connection boundaries. Only the window's FIRST connection skips
     // the size reports that map to its remembered target mode (the stream already
