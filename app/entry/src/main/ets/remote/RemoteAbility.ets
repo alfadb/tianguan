@@ -29,6 +29,7 @@ import { UIAbility } from '@kit.AbilityKit';
 import type { Want } from '@kit.AbilityKit';
 import { window, display } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { closeSessionById } from '../model/SessionRegistry';
 import {
   REMOTE_QUIT_KEY, clearRemoteWindowRegistry, remoteCloseKeyForSession,
@@ -66,6 +67,12 @@ const PLACEMENT_SETTLE_MS: number = 200;
 const PLACEMENT_RETRY_MS: number = 300;
 const PLACEMENT_MAX_ATTEMPTS: number = 3;
 const PLACEMENT_TOLERANCE_PX: number = 2;
+/**
+ * Phone form factor: the system hands a session window the whole display and
+ * owns its size and position. Both the placement skip and the immersive layout
+ * below branch on this, so the form-factor test exists in exactly one place.
+ */
+const IS_PHONE_FORM: boolean = deviceInfo.deviceType === 'phone';
 
 interface ScreenInfo {
   width: number;
@@ -168,6 +175,9 @@ export default class RemoteAbility extends UIAbility {
     } catch (error) {
       hilog.warn(DOMAIN, TAG, 'remote ability windowStageClose 注册失败：%{public}s', String(error));
     }
+    // Go immersive before the page lays out for the first time, so the first
+    // frame already uses the whole screen instead of being resized afterwards.
+    this.applyImmersiveLayout(main);
     const title: string = this.sessionId.length > 0
       ? titleForSession(this.sessionId, this.wantTitle) : '天关';
     windowStage.loadContent('pages/Remote', (error) => {
@@ -176,11 +186,22 @@ export default class RemoteAbility extends UIAbility {
         return;
       }
       this.applyWindowChrome(main, title);
-      // The window exists now, but WMS still lays it out for the first time;
-      // applying our rectangle immediately loses to that initial placement.
-      setTimeout((): void => {
-        this.placeWindow(main);
-      }, PLACEMENT_DELAY_MS);
+      // A phone session window is the system-given whole-display window (rect
+      // [0,0,1316,2832] on PLA-AL10): resizeAsync/moveWindowToAsync are rejected
+      // there ("The operation in the current window status is invalid"), and the
+      // proportional target below (~1211x1080 at y=876) makes no sense on a
+      // phone. The phone owns the window's size and position, so skip placement
+      // instead of failing three times and logging "gave up centring".
+      // PC (2in1) and tablet keep the centred placement unchanged.
+      if (IS_PHONE_FORM) {
+        hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口由系统整屏摆放，跳过居中');
+      } else {
+        // The window exists now, but WMS still lays it out for the first time;
+        // applying our rectangle immediately loses to that initial placement.
+        setTimeout((): void => {
+          this.placeWindow(main);
+        }, PLACEMENT_DELAY_MS);
+      }
     });
   }
 
@@ -342,9 +363,54 @@ export default class RemoteAbility extends UIAbility {
     if (main === undefined) {
       return;
     }
+    // A phone session window has no title bar, and setWindowTitle() is rejected
+    // there ("This window state is abnormal.[window][setWindowTitle]msg: Window
+    // set title failed."): one W line per session window, with no visible
+    // effect. The phone form skips it; PC (2in1) and tablet keep the title.
+    if (IS_PHONE_FORM) {
+      hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口无标题栏，跳过设置窗口标题');
+      return;
+    }
     main.setWindowTitle(title).catch((error: Error): void => {
       hilog.warn(DOMAIN, TAG, 'remote ability 设置窗口标题失败：%{public}s', String(error));
     });
+  }
+
+  /**
+   * Phone session windows are already laid out over the whole display, but ArkUI
+   * still keeps the page out from under the system bars: on PLA-AL10 (1316x2832)
+   * the status bar took 137 px at the top and the gesture navigation bar 98 px at
+   * the bottom, so the picture never filled the screen. Setting the layout to
+   * full screen lets the page extend under both bars and hiding them removes the
+   * reserved area; the page root and remote_area are 100%x100% and driven by
+   * onAreaChange, so the wider area flows through to the remote resolution
+   * without a page change.
+   *
+   * maximize() is not used: on a phone it is a documented no-op that neither
+   * resizes nor reports an error. Tablets and 2in1 are left exactly as they are
+   * (the system already handles their chrome), hence the phone-only guard.
+   *
+   * Nothing restores the bars: they belong to this window, the window is
+   * destroyed with the session (terminateSelf, or the user's window close), and
+   * this window never switches to another page. Both calls are best effort and
+   * only log a warning, so a refusal can never break an otherwise usable session.
+   */
+  private applyImmersiveLayout(main: window.Window | undefined): void {
+    if (main === undefined || !IS_PHONE_FORM) {
+      return;
+    }
+    main.setWindowLayoutFullScreen(true).catch((error: BusinessError): void => {
+      hilog.warn(DOMAIN, TAG, 'remote ability 整屏布局失败 code=%{public}d message=%{public}s',
+        error.code, error.message);
+    });
+    // 2in1 上 setWindowSystemBarEnable 是空实现；本方法入口已有 IS_PHONE_FORM 门控。
+    // 编译器 syscap 检查不识别运行时门控，此处按官方注释方式抑制该告警。
+    // @SuppressWarnings syscap
+    main.setWindowSystemBarEnable([]).catch((error: BusinessError): void => {
+      hilog.warn(DOMAIN, TAG, 'remote ability 隐藏系统栏失败 code=%{public}d message=%{public}s',
+        error.code, error.message);
+    });
+    hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口按整屏布局并隐藏状态栏/导航条');
   }
 
   /**
