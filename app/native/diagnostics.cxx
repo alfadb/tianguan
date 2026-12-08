@@ -1178,11 +1178,11 @@ std::string firstFrameLine(const rfb::PixelFormat& pf, bool directBgrx, int x,
   return std::string(line);
 }
 
-void emitDiagWarn(const std::string& line) {
+void emitDiagInfo(const std::string& line) {
 #if defined(__MUSL__)
-  OH_LOG_Print(LOG_APP, LOG_WARN, 0, "TianguanDiag", "%{public}s", line.c_str());
+  OH_LOG_Print(LOG_APP, LOG_INFO, 0, "TianguanDiag", "%{public}s", line.c_str());
 #else
-  std::fprintf(stderr, "W TianguanDiag %s\n", line.c_str());
+  std::fprintf(stderr, "I TianguanDiag %s\n", line.c_str());
 #endif
 }
 
@@ -1972,7 +1972,7 @@ public:
     if (committed) state->perf.noteFrame();
     if (committed && !diagLine.empty()) {
       diagPending = false;
-      emitDiagWarn(diagLine);
+      emitDiagInfo(diagLine);
     }
   }
 
@@ -4662,7 +4662,7 @@ bool tianguan::setRemoteCursorHidden(const std::string& sessionId, bool hidden,
                 hidden ? 1 : 0, force ? 1 : 0, previous ? 1 : 0,
                 willSend ? (connected ? "chord queued" : "queued until connected")
                          : "no send");
-  emitDiagWarn(line);
+  emitDiagInfo(line);
   return connected;
 }
 
@@ -4677,7 +4677,7 @@ bool tianguan::setAudioMuted(const std::string& sessionId, bool muted) {
   char line[160];
   std::snprintf(line, sizeof(line), "session: audio muted=%d (protocol %s)",
                 muted ? 1 : 0, state->protocol.c_str());
-  emitDiagWarn(line);
+  emitDiagInfo(line);
   return true;
 }
 
