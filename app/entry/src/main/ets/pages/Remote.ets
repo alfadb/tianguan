@@ -894,6 +894,13 @@ struct Remote {
   // Serialises enter/exit: maximize()/recover() are async and a double toggle
   // must not interleave two window-state transitions.
   private fullscreenBusy: boolean = false;
+  // --- 横竖屏 availability (phone only) --------------------------------------
+  // A split-screen / floating window silently ignores setPreferredOrientation(),
+  // so the settings sub-fan hides 横竖屏 there and shows it again once the window
+  // is full screen / maximized. The value follows the window's own status
+  // report ('windowStatusChange' plus one getWindowStatus() read when the
+  // listeners attach), never a guess from the page size.
+  @State private rotationBlockedByWindow: boolean = false;
   // --- Floating bubble and radial menu --------------------------------------
   // Bubble centre saved as normalised picture coordinates (0..1). After the
   // user has dragged / snapped the bubble a picture resize (window drag,
@@ -1099,24 +1106,13 @@ struct Remote {
   private sunshineLastTargetW: number = 0;
   private sunshineLastTargetH: number = 0;
   /**
-   * Host display mode (w x h) selected for the picture area of the ONE first
-   * connection of this window. That is the "first size report": the stream
-   * already runs at the configured sunshineWidth/Height, so a size event that
-   * maps to this same mode must not restart it. The comparison is by MODE, not
-   * by area: coming back from the background re-reports an area a pixel or two
-   * off, which looked like a resize while selecting the same mode. Later
-   * connections (network drop / host end / our own resize restart) clear it and
-   * re-evaluate immediately on `connected` instead (see applyStatus).
-   * 0 means "do not skip".
-   */
-  private sunshineSkipTargetW: number = 0;
-  private sunshineSkipTargetH: number = 0;
-  /**
    * Until this time (Date.now() ms) after a connect transition that ends a
-   * pause (or is the first one), size evaluations only track the current target
-   * as the skip target and never send: the resume is so fast that "connected"
+   * pause, size evaluations do not send: the resume is so fast that "connected"
    * arrives while the window is still being sized, so the area seen at that
-   * moment is transitional. 0 = no grace period.
+   * moment is transitional. Such an evaluation is re-scheduled for after this
+   * time instead of being dropped (see maybeRequestSunshineSize). The first
+   * connection never arms it: the page is already laid out before the session
+   * connects, so its one evaluation must send. 0 = no grace period.
    */
   private sunshineSkipGraceUntil: number = 0;
   /** True once this window has completed its very first connection. */
@@ -1637,6 +1633,21 @@ struct Remote {
         hilog.warn(DOMAIN, TAG, '监听窗口状态失败（全屏状态仍由本地标志兜底）：%{public}s',
           String(statusError));
       }
+      // Seed the rotate-entry gate from the window as it is right now: a page
+      // can be created while its window is already split / floating (reopened
+      // from the task cards), and no status event follows for the initial form.
+      // An unreadable status keeps the default (entry shown).
+      const initialStatus = this.currentWindowStatus(own);
+      if (initialStatus !== undefined) {
+        const initialBlocked = this.rotationBlockedByStatus(initialStatus);
+        if (initialBlocked !== undefined) {
+          this.rotationBlockedByWindow = initialBlocked;
+        }
+        hilog.info(DOMAIN, TAG,
+          'remote window status initial=%{public}d(%{public}s) rotationBlocked=%{public}s',
+          initialStatus, this.windowStatusName(initialStatus),
+          this.rotationBlockedByWindow ? 'true' : 'false');
+      }
       // The window is the authority on the soft keyboard's height. Because this
       // page renders no editable component, no ArkUI keyboard avoidance runs on
       // it: the page neither moves nor resizes while the keyboard is up
@@ -1898,14 +1909,66 @@ struct Remote {
   }
 
   /**
+   * Whether setPreferredOrientation() cannot work in this window form: only a
+   * split-screen or floating window ignores it. The blocking states are named
+   * explicitly instead of testing for FULL_SCREEN, because a phone's full-screen
+   * session may report either FULL_SCREEN or UNDEFINED and both must keep the
+   * 横竖屏 entry. MINIMIZE / UNDEFINED say nothing about the form, so they return
+   * undefined and the last known value survives.
+   */
+  private rotationBlockedByStatus(status: window.WindowStatusType): boolean | undefined {
+    if (status === window.WindowStatusType.SPLIT_SCREEN ||
+        status === window.WindowStatusType.FLOATING) {
+      return true;
+    }
+    if (status === window.WindowStatusType.FULL_SCREEN ||
+        status === window.WindowStatusType.MAXIMIZE) {
+      return false;
+    }
+    return undefined;
+  }
+
+  /** Enum name of a window status, for the rotate-gate log line. */
+  private windowStatusName(status: window.WindowStatusType): string {
+    switch (status) {
+      case window.WindowStatusType.FULL_SCREEN:
+        return 'FULL_SCREEN';
+      case window.WindowStatusType.MAXIMIZE:
+        return 'MAXIMIZE';
+      case window.WindowStatusType.MINIMIZE:
+        return 'MINIMIZE';
+      case window.WindowStatusType.FLOATING:
+        return 'FLOATING';
+      case window.WindowStatusType.SPLIT_SCREEN:
+        return 'SPLIT_SCREEN';
+      default:
+        return 'UNDEFINED';
+    }
+  }
+
+  /**
    * Keeps the page's full-screen flag in line with the window. The operation
    * bar sets the flag immediately for feedback, but the system can also enter
    * or leave full screen on its own (Esc / system gesture); this event makes
    * the window the final authority. MINIMIZE says nothing about full screen (a
    * minimized full-screen window is restored as it was), and UNDEFINED is not a
    * real state, so neither changes the flag.
+   *
+   * The same event also gates the settings sub-fan's 横竖屏 entry: a split-screen
+   * / floating window ignores setPreferredOrientation(), so the entry is hidden
+   * there and comes back when the window is full screen / maximized again.
    */
   private onWindowStatusChange(status: window.WindowStatusType): void {
+    // One I-level line per transition, with the raw value AND its name, so a
+    // real-device run can record what a phone reports in each window form.
+    const rotationBlocked = this.rotationBlockedByStatus(status);
+    if (rotationBlocked !== undefined) {
+      this.rotationBlockedByWindow = rotationBlocked;
+    }
+    hilog.info(DOMAIN, TAG,
+      'remote window status change=%{public}d(%{public}s) rotationBlocked=%{public}s',
+      status, this.windowStatusName(status),
+      this.rotationBlockedByWindow ? 'true' : 'false');
     if (status === window.WindowStatusType.FULL_SCREEN) {
       // A full-screen switch relayouts the picture, so the menu's fan no longer
       // matches and the system may never deliver the hover-leave that would
@@ -2497,16 +2560,27 @@ struct Remote {
    *     above); 设置 owns the settings sub-fan (cursor switches, the info panel,
    *     the phone's rotate switch);
    *   - 设置 sub-fan: settingsSubmenuEntries() — [本地光标, 远端光标]? (Sunshine),
-   *     音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone) (no 返回 item; tapping the
-   *     bubble or outside the menu closes the whole menu).
+   *     音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone whose window allows
+   *     rotation) (no 返回 item; tapping the bubble or outside the menu closes
+   *     the whole menu).
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
     if (this.bubbleMenuSubmenu === 'settings') {
       return settingsSubmenuEntries(this.sunshineProtocol, this.sessionHasAudio(),
-        this.phoneUi);
+        this.showRotateEntry());
     }
     return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol,
-      this.sessionHasAudio());
+      this.sessionHasAudio(), this.showRotateEntry());
+  }
+
+  /**
+   * 横竖屏 entry gate: a phone, in a window form where setPreferredOrientation()
+   * works. Split screen and floating windows ignore that call, so the entry is
+   * hidden there; the window's status change re-evaluates it and closing the
+   * open menu (see onWindowStatusChange) makes the next open rebuild the fan.
+   */
+  private showRotateEntry(): boolean {
+    return this.phoneUi && !this.rotationBlockedByWindow;
   }
 
   private bubbleMenuCount(): number {
@@ -2555,9 +2629,9 @@ struct Remote {
    */
   private bubbleMenuLargeFan(): boolean {
     const mainCount = mainBubbleMenuEntries(this.pcUi, this.phoneUi,
-      this.sunshineProtocol, this.sessionHasAudio()).length;
+      this.sunshineProtocol, this.sessionHasAudio(), this.showRotateEntry()).length;
     const subCount = settingsSubmenuEntries(this.sunshineProtocol,
-      this.sessionHasAudio(), this.phoneUi).length;
+      this.sessionHasAudio(), this.showRotateEntry()).length;
     return mainCount >= 4 || subCount >= 4;
   }
 
@@ -2828,6 +2902,14 @@ struct Remote {
     if (!this.phoneUi) {
       return;
     }
+    if (this.rotationBlockedByWindow) {
+      // Split screen / floating windows ignore setPreferredOrientation(); the
+      // settings sub-fan already hides the entry there, and this guard keeps a
+      // stale tap (or a programmatic call) from issuing a call that cannot work.
+      hilog.info(DOMAIN, TAG,
+        'remote 横竖屏切换忽略：分屏/悬浮窗下 setPreferredOrientation 不生效');
+      return;
+    }
     const own = this.fullscreenWindow();
     if (own === undefined) {
       hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换失败：拿不到本窗口实例');
@@ -2836,6 +2918,9 @@ struct Remote {
     const landscape = this.viewWidth > this.viewHeight;
     const target = landscape ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE;
     try {
+      // 2in1 上 setPreferredOrientation 不可用（旋转只在 phone/tablet 有定义）；
+      // 入口已有 if (!this.phoneUi) return 门控，编译器不识别运行时门控，按官方注释方式抑制。
+      // @SuppressWarnings syscap
       own.setPreferredOrientation(target).catch((error: Error): void => {
         hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换失败：%{public}s', String(error));
         this.showCursorNotice('横竖屏切换失败');
@@ -3023,7 +3108,12 @@ struct Remote {
     this.sunshineLastTargetH = 0;
   }
 
-  /** 700 ms debounce for Sunshine (a drag produces many interim sizes). */
+  /**
+   * Sunshine resize follow timer: 700 ms by default, the debounce a drag needs
+   * (it produces many interim sizes). Callers that know the exact remaining
+   * wait re-arm with their own delay: the throttle branch passes what is left
+   * of the 2 s window, the grace branch the remaining grace + 50 ms.
+   */
   private scheduleSunshineResizeFollow(delayMs: number = SUNSHINE_RESIZE_SETTLE_MS): void {
     if (this.disposed || this.sessionId.length === 0 || !this.sunshineFollowWindow) {
       return;
@@ -3034,13 +3124,13 @@ struct Remote {
     this.sunshineFollowTimer = setTimeout((): void => {
       this.sunshineFollowTimer = -1;
       this.maybeRequestSunshineSize();
-    }, SUNSHINE_RESIZE_SETTLE_MS);
+    }, delayMs);
   }
 
   /**
    * Asks the backend to restart the stream at the host mode that best matches
-   * the picture area. Guards: connected only, not a report that maps to the
-   * skip target of the page's first connection, >= 2 s since the previous
+   * the picture area. Guards: connected only, outside the post-resume grace
+   * period (re-scheduled instead of dropped), >= 2 s since the previous
    * request, and the target must differ from both the last request and the
    * current stream size.
    */
@@ -3062,16 +3152,6 @@ struct Remote {
     if (target.width <= 0 || target.height <= 0) {
       return;
     }
-    if (this.sunshineSkipTargetW > 0 && this.sunshineSkipTargetH > 0 &&
-        Math.abs(target.width - this.sunshineSkipTargetW) <= FOLLOW_TOLERANCE_PX &&
-        Math.abs(target.height - this.sunshineSkipTargetH) <= FOLLOW_TOLERANCE_PX) {
-      // Same host mode as the window's very first connection: the stream already
-      // runs at the configured sunshineWidth/Height, so restarting it would be
-      // churn. Compared as a mode because a report after coming back from the
-      // background can differ by a pixel or two while selecting the same mode.
-      // Later connections clear the skip target and are re-evaluated on connect.
-      return;
-    }
     const now = Date.now();
     const sinceLast = now - this.sunshineLastRequestMs;
     if (sinceLast < SUNSHINE_RESIZE_MIN_INTERVAL_MS) {
@@ -3090,18 +3170,26 @@ struct Remote {
         target.height === this.sunshineLastTargetH) {
       return;
     }
+    const graceLeftMs = this.sunshineSkipGraceUntil - now;
+    if (graceLeftMs > 0) {
+      // Still inside the post-resume grace period (the window may be settling):
+      // ask again once it has expired instead of dropping this evaluation.
+      this.scheduleSunshineResizeFollow(graceLeftMs + 50);
+      hilog.debug(DOMAIN, TAG,
+        'sunshine resize deferred (grace %{public}d ms left) session=%{public}s target=%{public}dx%{public}d',
+        graceLeftMs, this.sessionId, target.width, target.height);
+      return;
+    }
     // The attempt is throttled even when the native side refuses it.
     const outcome = this.sendResizeRequest(target.width, target.height);
     if (outcome === 'grace') {
-      // Not an attempt: keep the throttle history and the skip target.
+      // Not an attempt: keep the throttle history. Only reachable if the grace
+      // period was armed after the check above.
       return;
     }
     this.sunshineLastRequestMs = now;
     this.sunshineLastTargetW = target.width;
     this.sunshineLastTargetH = target.height;
-    // The first-report skip only ever covers the initial connection's mode.
-    this.sunshineSkipTargetW = 0;
-    this.sunshineSkipTargetH = 0;
     this.sunshineSkipGraceUntil = 0;
     const accepted = outcome === 'sent';
     if (!accepted) {
@@ -3345,15 +3433,12 @@ struct Remote {
   /**
    * The ONE place this page asks the backend for a new desktop size (both the
    * Sunshine mode follow and the VNC/RDP follow go through it). During the
-   * post-resume grace period nothing is sent: the request is remembered as the
-   * skip target instead, because the stream already runs and the window may
-   * still be settling.
+   * post-resume grace period nothing is sent, because the stream already runs
+   * and the window may still be settling; the caller re-evaluates afterwards.
    */
   private sendResizeRequest(targetW: number, targetH: number): 'sent' | 'refused' | 'grace' {
     const leftMs = this.sunshineSkipGraceUntil - Date.now();
     if (leftMs > 0) {
-      this.sunshineSkipTargetW = targetW;
-      this.sunshineSkipTargetH = targetH;
       hilog.debug(DOMAIN, TAG,
         'sunshine resize skipped (grace %{public}d ms left) session=%{public}s target=%{public}dx%{public}d',
         leftMs, this.sessionId, targetW, targetH);
@@ -4489,13 +4574,12 @@ struct Remote {
       this.audioMuted = status.audioMuted;
       this.persistAudioMuted(status.audioMuted);
     }
-    // Sunshine connection boundaries. Only the window's FIRST connection skips
-    // the size reports that map to its remembered target mode (the stream already
-    // runs at the configured sunshineWidth/Height). Every later connection — a
-    // network drop, the host ending the stream, or our own resize restart —
-    // adopts the negotiated stream size and re-evaluates once right here, so the
-    // stream gets back to the right mode without the user resizing the window
-    // again.
+    // Sunshine connection boundaries. Every boundary — the window's first
+    // connection, a resume from pause, a network drop, the host ending the
+    // stream, or our own resize restart — adopts the negotiated stream size and
+    // re-evaluates the picture area once right here, so the stream reaches the
+    // mode the picture needs without the user resizing the window again. Only
+    // the resume arms the no-resize grace period.
     if (this.sunshineProtocol && status.state === SESSION_STATE_CONNECTED &&
         (!wasConnected || resumedFromPause)) {
       // A fresh connection starts with a clean controller state; the first
@@ -4507,41 +4591,26 @@ struct Remote {
         logLine(GAMEPAD_PROBE_TAG,
           `probe armed session=${this.sessionId} proto=sunshine`);
       }
-      if (!this.sunshineFirstConnectionDone || wasStreamPaused) {
-        // First connection, or the connected transition that ends a pause: a
-        // resume re-reports the window area (the page was hidden), and that
-        // report must be matched against the remembered host MODE again.
-        // Otherwise it would look like a new size and restart the stream right
-        // after resuming (K).
+      if (!this.sunshineFirstConnectionDone) {
+        // First connection: the page was already laid out before the session
+        // connected, so this is the one evaluation that must send. Arming the
+        // grace period here would only swallow it — nothing would retry.
         this.sunshineFirstConnectionDone = true;
-        // Remember the host MODE this connection's picture area maps to, not the
-        // area itself: the event that follows the first connection (or a
-        // foreground return) may re-report a slightly different area while
-        // selecting the same mode, and must not restart the stream. When it
-        // cannot be resolved here, the evaluations during the grace period
-        // track it instead (sunshineSkipGraceUntil).
+      } else if (wasStreamPaused) {
+        // Connected transition that ends a pause: the resume re-reports the
+        // window area (the page was hidden) while the window may still be
+        // settling, so hold size requests for the grace period.
+        // maybeRequestSunshineSize() re-schedules itself until it expires (K).
         this.armSunshineResizeGrace();
-        const connectArea = this.pictureAreaPx();
-        if (connectArea.length === 2) {
-          const connectTarget = selectSunshineMode(connectArea[0], connectArea[1]);
-          if (connectTarget.width > 0 && connectTarget.height > 0) {
-            this.sunshineSkipTargetW = connectTarget.width;
-            this.sunshineSkipTargetH = connectTarget.height;
-          }
-        }
-      } else {
-        this.sunshineSkipTargetW = 0;
-        this.sunshineSkipTargetH = 0;
-        // A grace period armed by a resume that just completed (the page is
-        // reactivated, not recreated) stays: the evaluation below goes through
-        // sendResizeRequest, which only tracks the skip target while it runs.
-        if (width > 0 && height > 0) {
-          this.sunshineStreamW = width;
-          this.sunshineStreamH = height;
-        }
-        // lastState is already "connected", so this can send (throttled) now.
-        this.maybeRequestSunshineSize();
       }
+      // All three cases: the negotiated stream size is the dedupe baseline, so
+      // only a genuinely different host mode restarts the stream.
+      if (width > 0 && height > 0) {
+        this.sunshineStreamW = width;
+        this.sunshineStreamH = height;
+      }
+      // lastState is already "connected", so this can send (throttled) now.
+      this.maybeRequestSunshineSize();
       // Remote cursor: the switch state is the recorded host cursor state
       // (status-authoritative). Re-assert it once per connection; the backend
       // treats "already in that state" as a no-op. The local cursor switch never
@@ -6227,6 +6296,9 @@ struct Remote {
     // Feed the passthrough state first, then consume the event so it cannot
     // also drive focus / scrolling, and keep the rate-limited raw log.
     this.applyGamepadAxisEvent(event);
+    // FocusAxisEvent.stopPropagation 是 ArkUI.Full 成员，phone/tablet/2in1 都可调用；
+    // SDK 26 syscap 白名单按同名同签名命中 CrownEvent 的条目而误报，按官方注释方式抑制。
+    // @SuppressWarnings syscap
     event.stopPropagation();
     const now = Date.now();
     if (this.axisWindowStartMs === 0 || now - this.axisWindowStartMs >= 1000) {

@@ -19,6 +19,7 @@
  */
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import type { common } from '@kit.AbilityKit';
 import {
@@ -42,6 +43,7 @@ import {
   registerSession, closeSessionById, reconnectById
 } from '../model/SessionRegistry';
 import type { RuntimeSession } from '../model/SessionRegistry';
+import { selectSunshineMode } from '../model/SunshineResolutions';
 import { closeRemoteWindow, openRemoteWindow } from '../windows/RemoteWindows';
 import {
   isPrivacyAccepted, loadPrivacyPolicy, readAppVersion, setPrivacyAccepted
@@ -1549,6 +1551,63 @@ struct Index {
     return stateDir;
   }
 
+  /**
+   * Sunshine launch resolution for the first connect on a phone: the host mode
+   * that matches the current screen (current orientation), or [] when the
+   * display cannot be read and the caller must keep the preset tier.
+   *
+   * Why decide here, at connect time: the native backend starts the stream
+   * (POST /launch, then the host launches the app for ~9-10 s) right after
+   * createSession() returns, so the session page is not open yet and cannot
+   * choose the mode the host starts with. options.sunshineWidth/Height handed
+   * over here is that launch mode.
+   *
+   * Why the display: on a phone the session window is immersive full screen,
+   * so the picture area is exactly the display. The display reports its
+   * width/height (short/long edge) plus the clockwise rotation; rotation 1 / 3
+   * is 90° / 270°, i.e. landscape. The API may report the pair either in the
+   * natural portrait order or already rotated, so rebuild the screen from the
+   * short/long edges instead of blindly swapping.
+   *
+   * Remote.ets re-evaluates the mode once the session is connected and the real
+   * picture area is known; that is the safety net for a rotation mid-connect,
+   * a failed immersive layout or a split/floating window. Only the resolution
+   * follows the screen: fps / bitrate / codec stay on the configured tier,
+   * because the bitrate is tuned per tier and silently scaling it here would
+   * change the quality the user picked.
+   */
+  private phoneSunshineLaunchMode(presetW: number, presetH: number): number[] {
+    let displayW = 0;
+    let displayH = 0;
+    let rotation = 0;
+    try {
+      const info = display.getDefaultDisplaySync();
+      displayW = info.width;
+      displayH = info.height;
+      rotation = info.rotation;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'sunshine 手机首连读取屏幕尺寸失败，保持预设档位：%{public}s',
+        String(error));
+      return [];
+    }
+    if (displayW <= 0 || displayH <= 0) {
+      return [];
+    }
+    const landscape = rotation === 1 || rotation === 3;
+    const shortEdge = Math.min(displayW, displayH);
+    const longEdge = Math.max(displayW, displayH);
+    const screenW = landscape ? longEdge : shortEdge;
+    const screenH = landscape ? shortEdge : longEdge;
+    const mode = selectSunshineMode(screenW, screenH);
+    if (mode.width <= 0 || mode.height <= 0) {
+      return [];
+    }
+    hilog.info(DOMAIN, TAG,
+      'sunshine 手机首连按屏幕档位起流 %{public}dx%{public}d（display %{public}dx%{public}d rotation %{public}d，预设 %{public}dx%{public}d）',
+      mode.width, mode.height, displayW, displayH, rotation, presetW, presetH);
+    return [mode.width, mode.height];
+  }
+
   private activateSession(sessionId: string, displayName: string): void {
     // Opening is async; a double click used to start two opens, and multiton
     // does not deduplicate, so two instances (double polling, two input
@@ -1672,6 +1731,21 @@ struct Index {
         const custom = quality.preset === SUNSHINE_PRESET_CUSTOM;
         options.sunshineWidth = custom ? quality.width : tier.width;
         options.sunshineHeight = custom ? quality.height : tier.height;
+        // Phone + 跟随窗口 + named tier: the native backend launches the
+        // stream immediately, so the mode must already match the screen here
+        // (the preset tiers are 16:9 and the phone screen is much taller).
+        // 'custom' keeps the user's numbers; follow-window OFF keeps the tier.
+        // Remote.ets re-checks the real picture area after connecting as the
+        // fallback (rotation mid-connect / immersive layout failure).
+        if (!custom && entry.sunshineFollowWindow !== false &&
+            deviceInfo.deviceType === 'phone') {
+          const launchMode = this.phoneSunshineLaunchMode(options.sunshineWidth,
+            options.sunshineHeight);
+          if (launchMode.length === 2) {
+            options.sunshineWidth = launchMode[0];
+            options.sunshineHeight = launchMode[1];
+          }
+        }
         options.sunshineFps = custom ? quality.fps : tier.fps;
         options.sunshineBitrate = (custom ? quality.bitrateMbps : tier.bitrateMbps) * 1000;
         // auto: omit -> native picks by hardware decoder; h264 -> "h264";

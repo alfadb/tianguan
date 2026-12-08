@@ -66,9 +66,15 @@ export function menuSymbolName(action: string, fullscreen: boolean,
  * tapping the bubble (always back to the main fan) or outside the menu closes
  * the menu. The page shows the on/off state by highlighting the button (the
  * menu renders icons only — no text labels, 2026-11-29 user request).
+ *
+ * showRotate is the page's answer to "may this window rotate": it is true only
+ * on a phone whose window is in a form where setPreferredOrientation() works
+ * (full screen / maximized). A split-screen or floating window ignores that
+ * call, so the page hides 横竖屏 there and shows it again after the window
+ * returns to full screen (the window's status is the authority, not the page).
  */
 export function settingsSubmenuEntries(sunshine: boolean,
-  audio: boolean, phoneUi: boolean): BubbleMenuEntry[] {
+  audio: boolean, showRotate: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (sunshine) {
     entries.push({ id: 'local-cursor', label: '本地光标' });
@@ -78,7 +84,7 @@ export function settingsSubmenuEntries(sunshine: boolean,
     entries.push({ id: 'audio', label: '音频' });
   }
   entries.push({ id: 'info-panel', label: '信息面板' });
-  if (phoneUi) {
+  if (showRotate) {
     entries.push({ id: 'rotate', label: '横竖屏' });
   }
   return entries;
@@ -91,9 +97,14 @@ export function settingsSubmenuEntries(sunshine: boolean,
  * on-screen keyboard switch); the PC (2in1) has a physical keyboard and shows
  * only 全屏. 设置 ▸ owns the settings sub-fan every session gets, and a phone
  * adds 横竖屏 there too.
+ *
+ * showRotate is optional so callers that only describe the device form (the
+ * host-side unit test) keep the plain rule: a phone shows 横竖屏. The page
+ * passes its window-derived flag explicitly; a split-screen / floating window
+ * hides the entry there.
  */
 export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
-  sunshine: boolean, audio: boolean): BubbleMenuEntry[] {
+  sunshine: boolean, audio: boolean, showRotate?: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (!pcUi) {
     entries.push({ id: 'keyboard', label: '键盘' });
@@ -101,8 +112,10 @@ export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   if (!phoneUi) {
     entries.push({ id: 'fullscreen', label: '全屏' });
   }
+  // No explicit flag -> the device form alone decides (phone shows 横竖屏).
+  const rotate = showRotate === undefined ? phoneUi : showRotate;
   entries.push({ id: 'settings', label: '设置 ▸',
-    children: settingsSubmenuEntries(sunshine, audio, phoneUi) });
+    children: settingsSubmenuEntries(sunshine, audio, rotate) });
   return entries;
 }
 
