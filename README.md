@@ -8,7 +8,7 @@ GPL-3.0-or-later · 当前版本 1.1.0 · API 26+ · 包内支持手机 / 平板
 
 天关把每个远程会话做成一个独立窗口，从 Dock 或系统窗口选择器直接切换，主窗口只负责连接管理。它连接运行 VNC 或 RDP 服务的主机，包括 Windows、Linux 与树莓派；也可以连接运行 Sunshine 的主机，以 Moonlight 串流协议低延迟查看桌面。
 
-画面经原生 EGL/GLES 渲染，不经过 WebView。VNC 已在鸿蒙 PC 与手机验证，RDP 与 Sunshine 已在鸿蒙 PC 验证。1.0.0 已上架 AppGallery；仓库不提供预编译安装包。
+画面经原生 EGL/GLES 渲染，不经过 WebView。VNC 已在鸿蒙 PC 与手机验证，RDP 与 Sunshine 已在鸿蒙 PC 验证；手机上的 Sunshine 会话与界面已验证（范围见下文「当前状态」的已验证清单），三协议的手机软键盘打字输入已由用户手动测试通过（2026-12-08）。1.0.0 已上架 AppGallery；仓库不提供预编译安装包。
 
 Tianguan (TG) is a native VNC, RDP and Sunshine client for HarmonyOS. Its name comes from a star gate in the *Jin Shu* (Book of Jin). It also connects to hosts running Sunshine through the Moonlight streaming protocol. The 1.0.0 release targets PC and 2-in-1 devices only; 1.1.0 adds phone and tablet support. It is an independent community project, not affiliated with or endorsed by Huawei.
 
@@ -69,6 +69,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 - RDP 连接 Windows，完成 NLA 登录，画面、键鼠、剪贴板（双向，含手机端）、音频与 GFX + H.264/AVC 均实测通过。
 - Sunshine 配对（2026-11-29，新流程：应用显示配对码、主机网页输入）：手机真机四个场景全过——首次配对成功；重连 11.4 秒出画；主机真实更换服务端证书后点连接自动重新配对（自动删本地旧记录、换新本机证书、显示新配对码，原因行「主机证书已变化」）；主机删除本设备后点连接自动恢复（原因行「主机已移除本设备」）；配对码未进日志。默认档位下协商到 HEVC，1920×1080@60 出画，首帧在配对完成后约 2 秒；H.264 与 HEVC 均出画。
 - Sunshine 键盘解锁 Windows 锁屏、鼠标可用（用户实测）；音频可听，视频码率 20 Mbps 时音频为高音质档（每声道 256 kbps，设备统计约 200 包/秒），用户反馈音质明显优于 5 Mbps 时。
+- 手机（PLA-AL10 + Windows 主机）上的 Sunshine 会话与界面（2026-11-28 至 2026-12-08）：串流出画与重连（直连首帧约 11–12 秒）、零拷贝页面重开（「主列表 → 打开」4 遍 0.5–1.6 秒恢复画面）、按 Home 退后台暂停 / 回前台续播、气泡径向菜单与「设置」二级（2026-12-06 起 5 项：本地 / 远端光标、音频、信息面板、横竖屏）、信息面板刷新、手机「横竖屏」切换，以及「音频」开关的界面与状态保持；2026-12-08 用户在手机上手动测试三协议（含 Sunshine）打字输入通过（手动测试）。静音功能由用户手动验证正常，但设备与协议未记录。证据见 `app/README.md` 的「Sunshine 接入（2026-11-27）」与「验证边界」的「Sunshine 零拷贝页面重开（V-B1）修复（2026-11-28）」「手机后台限制实测（2026-11-28）」「Sunshine 暂停/续播与挂起建源最终验收（2026-11-29）」「悬浮球径向菜单改版真机复验（2026-11-29）」「悬浮球音频开关与扇面不重叠排布（2026-12-06）」。
 - 手机软键盘与整串文本发送（2026-12-08，手机 PLA-AL10 + VNC 62）：径向菜单「键盘」打开系统软键盘，候选上屏「你」经 `sendText` 返回 `QUEUED`；键盘弹出 1099 px 时页面不重排、远端分辨率不变，悬浮球与菜单停在键盘上方，点下方再开键盘画面整体上移 691 px；返回键第一次收键盘、第二次断开回主列表。PC（SLM-W32 + VNC 61，`ime1` 包）主环为「全屏 / 设置 ▸」、无键盘入口，设置二级 1 项，全屏往返、标题栏最小化 / × 与物理按键转发正常。2026-12-08 用户在手机上手动测试三协议（VNC / RDP / Sunshine）打字输入通过（手动测试）。
 - Sunshine 强杀应用后重连可自动接管残留会话（约 4 秒出画）；画质档位切换生效；原有 VNC 卡片回归正常。
 - Sunshine 视频零拷贝（2026-11-28，鸿蒙 PC SLM-W32 + Windows 主机 192.168.50.12）：3000×2000 全屏实测，CPU 转换 25.6 ms → 0，送解码到出帧 P95 由 82–94 ms 降到 4–5 ms；VNC / RDP 路径不变。
@@ -93,7 +94,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 未验证：
 
 - RDP 服务端指纹变化后的拒绝路径：只有代码审查；构造该场景要更换或伪造服务端证书，尚未在真机复现。
-- 手机与平板上的 Sunshine 会话。
+- 平板上的 Sunshine 会话。
 - Sunshine 的长时间稳定性、多会话与断线重连：流媒体内核为进程级单例，同时只允许一路 Sunshine 串流。
 - Sunshine 的 5.1 / 7.1 声道。
 - 蓝牙手柄在其它系统版本上的表现：实测机型为鸿蒙 PC SLM-W32（API 26），蓝牙模式下部分按键与轴在别的系统版本可能映射不全。
