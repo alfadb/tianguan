@@ -46,16 +46,21 @@
  * the remote->local writes keep working).
  *
  * Permission: reading the system pasteboard needs
- * ohos.permission.READ_PASTEBOARD (system_basic / user_grant). It is granted at
- * runtime through a dialog and also needs an ACL entry in the signing profile;
- * while the profile ACL is empty the declaration is intentionally commented out
- * in module.json5 (a HAP declaring it fails to INSTALL with 9568289), so restore
- * the declaration together with the ACL and re-sign. Until the permission is
- * granted the module does NOT read at all (no update-driven getData, no fallback
- * poll): every rejected read is still a ~100 ms cross-process call. The dialog
- * is requested at most once per process (clipboardRequestReadPermission) and the
- * read path stays gated off after a denial or a failed request. Writing the
- * pasteboard (remote -> local) needs no permission and keeps working either way.
+ * ohos.permission.READ_PASTEBOARD (system_basic / user_grant), declared and
+ * enabled in module.json5. It is a restricted permission: whether the HAP can be
+ * installed depends on the signing profile carrying its ACL (a profile without
+ * the ACL makes the install fail with 9568289); the debug profile used here,
+ * TianGuanDebugDevicesACLDebug.p7b, is the ACL version, and release signing uses
+ * its own out-of-repo profile (scripts/build-release.sh). The permission is
+ * granted at runtime through a dialog as well. Until it is granted the module
+ * does NOT read at all (no update-driven getData, no fallback poll): every
+ * rejected read is still a ~100 ms cross-process call. The dialog is requested
+ * at most once per process (clipboardRequestReadPermission) and the read path
+ * stays gated off after a denial or a failed request. Writing the pasteboard
+ * (remote -> local) needs no permission and keeps working either way.
+ * A later clipboardRequestReadPermission() only re-checks the system setting
+ * (never prompts), so a grant/revoke made in Settings while the process is
+ * alive is picked up without a restart.
  */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { systemDateTime } from '@kit.BasicServicesKit';
@@ -475,6 +480,8 @@ let readPermissionState: string = 'unknown';
 let readPermissionRequested: boolean = false;
 /** The "perm=0, reads disabled" explanation is logged once, not per event. */
 let readGateLogged: boolean = false;
+/** The "check not finished yet" note is logged once, not per watch update. */
+let readPendingLogged: boolean = false;
 /**
  * Sessions whose page is currently visible; reads only make sense then.
  * Remote pages run in sibling ability instances but share this module (same
@@ -802,6 +809,14 @@ function readPermissionFlag(): number {
  * One-shot explanation that the local->remote direction is parked. It must stay
  * one line: without the permission the read path is never entered, so the usual
  * TianguanClip summary (which only runs after a read) would never appear.
+ *
+ * Only for a CONFIRMED denial (request failed / dialog rejected). When the
+ * state is still 'unknown'/'requesting' the asynchronous checkAccessToken() has
+ * simply not returned yet: on a real device it comes back GRANTED within a few
+ * milliseconds and the watch starts, so a W "perm=0, 未授权" here would state
+ * the opposite of the truth — and, being one-shot, it would consume
+ * readGateLogged and silence the later real denial line. Use
+ * logClipReadGatePendingOnce() for that window instead.
  */
 function logClipReadGateOnce(reason: string): void {
   if (readGateLogged) {
@@ -812,6 +827,23 @@ function logClipReadGateOnce(reason: string): void {
     'TianguanClip perm=0 mode=off reads=0 bytes=0 read=0.00/0.00 gate=%{public}s：' +
       '未授权 READ_PASTEBOARD，本机剪贴板读取已停用（不再按 update 事件或定时器调用 getData；' +
       '本机->远端自动同步不可用，远端->本地不受影响）',
+    reason);
+}
+
+/**
+ * One-shot I note for the window before checkAccessToken() returns. Nothing is
+ * wrong here: the watch is parked on purpose and starts by itself from
+ * onReadPermissionGranted(). Deliberately separate from readGateLogged so it
+ * never suppresses a later, real denial warning.
+ */
+function logClipReadGatePendingOnce(reason: string): void {
+  if (readPendingLogged) {
+    return;
+  }
+  readPendingLogged = true;
+  hilog.info(DOMAIN, TAG,
+    'TianguanClip gate=%{public}s：READ_PASTEBOARD 授权检查尚未完成，' +
+      '暂不启动本机剪贴板监听（检查完成后自动启动）',
     reason);
 }
 
@@ -834,10 +866,18 @@ function readAccessTokenId(): number {
  * dialog; authResults[0] === 0 means granted. Both outcomes are logged with
  * authResults/dialogShownResults/errorReasons. A denial or a failed request
  * leaves the read path gated OFF (never one getData per update event), so a
- * rejected read costs nothing; only a later process start can ask again.
+ * rejected read costs nothing.
+ *
+ * The dialog stays one-per-process: calls after the first one never prompt.
+ * They only re-sync with the system setting (resyncReadPermission()) because
+ * the user may have revoked or granted READ_PASTEBOARD in Settings while this
+ * process was alive; without that, the state would stay stale until a restart.
  */
 export function clipboardRequestReadPermission(context: common.Context): void {
-  if (readPermissionRequested || readPermissionState === 'granted') {
+  if (readPermissionRequested) {
+    if (readPermissionState !== 'requesting') {
+      resyncReadPermission();
+    }
     return;
   }
   readPermissionRequested = true;
@@ -895,6 +935,43 @@ async function requestReadPermission(context: common.Context): Promise<void> {
   updateWatchState();
 }
 
+/**
+ * "Check only, never prompt" re-sync of an already-requested READ_PASTEBOARD
+ * state: picks up a grant/revoke made in the system settings while this process
+ * was alive. Only the two real edges are logged and applied, so a repeated call
+ * is free; a failed check leaves the current state alone.
+ */
+async function resyncReadPermission(): Promise<void> {
+  const tokenId = readAccessTokenId();
+  if (tokenId < 0) {
+    return;
+  }
+  let status: abilityAccessCtrl.GrantStatus = abilityAccessCtrl.GrantStatus.PERMISSION_DENIED;
+  try {
+    const manager = abilityAccessCtrl.createAtManager();
+    status = await manager.checkAccessToken(tokenId, READ_PASTEBOARD_PERMISSION);
+  } catch (error) {
+    // Only a check failure: the state is left as it is, so a transient error
+    // cannot turn a granted permission off (or the other way round).
+    hilog.warn(DOMAIN, TAG,
+      'TianguanClip READ_PASTEBOARD 系统设置重查失败：%{public}s', String(error));
+    return;
+  }
+  if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+    if (readPermissionState !== 'granted') {
+      readPermissionState = 'granted';
+      hilog.info(DOMAIN, TAG, 'TianguanClip READ_PASTEBOARD 系统设置变更：→已授权');
+      onReadPermissionGranted();
+    }
+    return;
+  }
+  if (readPermissionState === 'granted') {
+    readPermissionState = 'denied';
+    hilog.info(DOMAIN, TAG, 'TianguanClip READ_PASTEBOARD 系统设置变更：→已撤销');
+    updateWatchState();
+  }
+}
+
 /** Grant edge: start the normal event watch and take the first baseline read. */
 function onReadPermissionGranted(): void {
   readGateLogged = false;
@@ -914,7 +991,12 @@ function startWatch(): void {
   if (readPermissionState !== 'granted') {
     // Without READ_PASTEBOARD every getData() would be a rejected ~100 ms IPC:
     // do not register the listener and do not start the fallback poll.
-    logClipReadGateOnce('watch');
+    if (readPermissionState === 'denied') {
+      logClipReadGateOnce('watch');
+    } else {
+      // 'unknown' / 'requesting': the async check simply has not returned yet.
+      logClipReadGatePendingOnce('watch');
+    }
     return;
   }
   const active = systemBoard();
