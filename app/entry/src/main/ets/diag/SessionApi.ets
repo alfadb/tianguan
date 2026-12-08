@@ -707,6 +707,21 @@ export function sendKey(sessionId: string, keysym: number, pressed: number): str
 }
 
 /**
+ * Sends a committed string (one system-input-method insertion) to the remote as
+ * typing: VNC = one Unicode keysym per code point, RDP = Unicode key events,
+ * Sunshine = one UTF-8 text event. Returns 'QUEUED', 'INVALID_SESSION',
+ * 'NOT_CONNECTED' or 'FAIL text: ...'. The native side never logs the text.
+ */
+export function sendText(sessionId: string, text: string): string {
+  try {
+    return diag.sendText(sessionId, text);
+  } catch (error) {
+    warn('sendText', error);
+    return 'INVALID_SESSION';
+  }
+}
+
+/**
  * RDP only: sets the remote CapsLock/NumLock state to the given absolute
  * values through the protocol's Client Synchronize Event (Sync PDU). Call it
  * whenever the local lock state changes; the CapsLock/NumLock key events

@@ -598,6 +598,18 @@ class InputTranslator {
   // Moonlight 协议没有剪贴板通道：setClipboard 的文本出队后直接丢弃。
   void clipboard(const char*) {}
 
+  // 整串已组好的 UTF-8 文本一次交给 Moonlight；库自己的发送线程按 32 字节/
+  // 码点切包（InputStream.c），这里不要切。返回值非 0 只记返回值与字节数，
+  // 绝不记文本内容（可能是密码）。
+  void text(const std::string& text) {
+    const unsigned int bytes = static_cast<unsigned int>(text.size());
+    const int result = LiSendUtf8TextEvent(text.data(), bytes);
+    noteSend(result);
+    if (result != 0)
+      logWarn(formatText("sunshine text input failed: result=%d bytes=%u", result,
+                         bytes));
+  }
+
  private:
   // 每次 LiSend* 调用都计数；返回非 0（如 -2 输入流未就绪）单独累计，便于在
   // W 级日志里区分「没在发」和「发了但没被接收」。
@@ -2247,6 +2259,9 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   };
   inputSink.clipboard = [](void* ctx, const char* text) {
     static_cast<InputTranslator*>(ctx)->clipboard(text);
+  };
+  inputSink.text = [](void* ctx, const std::string& text) {
+    static_cast<InputTranslator*>(ctx)->text(text);
   };
   inputSink.release = [](void* ctx) { static_cast<InputTranslator*>(ctx)->release(); };
 

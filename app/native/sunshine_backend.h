@@ -129,6 +129,9 @@ struct SunshineInputSink {
   // bit0 左键、bit1 中键、bit2 右键、bit3 滚轮上、bit4 滚轮下。
   void (*pointer)(void* ctx, int x, int y, int mask) = nullptr;
   void (*key)(void* ctx, int keysym, int pressed) = nullptr;
+  // Already-validated UTF-8 composed text (sendText). The backend forwards the
+  // whole string with one LiSendUtf8TextEvent call and never logs its content.
+  void (*text)(void* ctx, const std::string& text) = nullptr;
   // Moonlight 协议没有剪贴板通道，后端只记录并忽略（注释见 .cxx）。
   void (*clipboard)(void* ctx, const char* text) = nullptr;
   // releaseSessionInput() 推进了释放纪元：抬起本次尝试按下的所有键和按钮。

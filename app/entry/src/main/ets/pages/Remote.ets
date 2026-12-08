@@ -14,18 +14,26 @@
  *
  * The page is the remote picture plus a small floating bubble that can be
  * dragged anywhere inside the picture (normalised page coordinates, no
- * persistence). Tapping the bubble fans out a radial menu (minimise on
- * desktop, back to the connection list on phone/tablet, fullscreen on desktop,
- * disconnect); dragging it moves it and snaps it half
- * out of the nearest edge. The bubble and the menu buttons are siblings of the
- * picture, so nothing else covers it and their pointer events never reach the
- * remote input. The connection name belongs to the window title (set by
- * RemoteAbility). On a desktop the window's title-bar X is the disconnect path.
- * A phone has no title bar, so there the menu's disconnect button and the
- * system back action both end this session and close this window instead of
- * merely backgrounding it, through the same programmatic path the connection
- * list uses. Losing the view without either (backgrounding, another window on
- * top) still must NOT disconnect.
+ * persistence). Tapping the bubble fans out a radial menu (手机 = 键盘 / 设置 ▸,
+ * 平板 = 键盘 / 全屏 / 设置 ▸, PC = 全屏 / 设置 ▸), whose 设置 entry swaps in the
+ * settings sub-fan; dragging it moves it and snaps it half out of the nearest
+ * edge. The bubble and the menu buttons are siblings of the picture, so nothing
+ * else covers it and their pointer events never reach the remote input. The
+ * connection name belongs to the window title (set by RemoteAbility). On a
+ * desktop the window's title-bar X is the disconnect path; a phone has no title
+ * bar, so there the system back action ends this session and closes this window
+ * instead of merely backgrounding it, through the same programmatic path the
+ * connection list uses. Losing the view without either (backgrounding, another
+ * window on top) still must NOT disconnect.
+ *
+ * Text input has exactly two entry points and never both at once. A physical
+ * keyboard goes through onKeyPreIme -> handleKeyPreIme -> forwardKey (one
+ * keysym per key). A phone / tablet, which has no physical keyboard, uses the
+ * 键盘 menu entry: the page attaches the system input method as an IME CLIENT
+ * (no editable component, no permission — see showSoftKeyboard()) and forwards
+ * every string the IME commits through sendText(). While that IME session is up
+ * the page holds no text at all: a committed string is never rendered, echoed
+ * or logged, because it may be a password.
  *
  * Presentation (USE_GL_RENDER = true): an XComponent(SURFACE) whose surface is
  * attached, per session, to the native EGL/GLES renderer (app/native/render.cxx
@@ -74,13 +82,15 @@ import type { Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { deviceInfo, systemDateTime } from '@kit.BasicServicesKit';
+import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@ohos.multimodalInput.keyCode';
 import pointer from '@ohos.multimodalInput.pointer';
 import { display, window } from '@kit.ArkUI';
 import {
   copyCursor, forgetTrustedFingerprint, parseFrameMeta, reconnectSession,
   releaseSessionInput,
-  requestFullFrame, requestDesktopSize, sendKey, sendPointer, sessionStatus,
+  requestFullFrame, requestDesktopSize, sendKey, sendPointer, sendText,
+  sessionStatus,
   pauseSunshineStream, resumeSunshineStream, resolveSunshineConfirm,
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
@@ -401,6 +411,13 @@ const NUMPAD_NAV_KEYSYM: Map<number, number> = new Map<number, number>([
 // Remaining keys without a keysym / sendKey failures are logged at most once
 // per key per interval; key repeats must not flood the log.
 const KEY_LOG_INTERVAL_MS: number = 2000;
+// Keysyms of the keys the system input method asks for by name instead of as
+// text: deleteLeft / deleteRight arrive as a COUNT and sendFunctionKey as a
+// type, and both have to become ordinary key events on the wire (the physical
+// keyboard's own keysym table is not involved: there is no local key event).
+const IME_KEYSYM_BACKSPACE: number = 0xff08; // XK_BackSpace
+const IME_KEYSYM_RETURN: number = 0xff0d; // XK_Return
+const IME_KEYSYM_DELETE: number = 0xffff; // XK_Delete
 // System navigation / power keys belong to the platform, not to the remote
 // keyboard. handleKeyPreIme returns false for them before anything else, and
 // they are deliberately absent from KEYCODE_KEYSYM: back must keep driving
@@ -494,6 +511,14 @@ const BUBBLE_EDGE_INSET_VP: number = 10;
 const BUBBLE_REST_OPACITY: number = 0.5;
 const BUBBLE_ACTIVE_OPACITY: number = 0.9;
 const BUBBLE_EDGE_OPACITY: number = 0.3;
+// While the soft keyboard is up the picture is translated up by the distance
+// that keeps the last tapped point this far above the keyboard's top edge.
+// 64 vp covers the IME candidate bar (140 px above the key area on the phone)
+// and the input box itself.
+const KEYBOARD_SHIFT_MARGIN_VP: number = 64;
+// A tap older than this is no reason to move the picture when the keyboard
+// opens.
+const KEYBOARD_SHIFT_TAP_WINDOW_MS: number = 60000;
 // Per-session bubble position in AppStorage: "fx,fy,edge" (edge '' = free).
 // Read on the first layout, written after a drag/snap and on relayout, and
 // removed when the session ends (kept across a phone minimize -> reopen).
@@ -798,6 +823,34 @@ struct Remote {
   private lastUnmappedLogMs: number = 0;
   private lastSendFailureKeysym: number = -1;
   private lastSendFailureLogMs: number = 0;
+  // --- System soft keyboard (IME client) -----------------------------------
+  // One flag for "attached AND visible": this page detaches the input method as
+  // soon as it hides, so the menu highlight, the back-key guard and the focus
+  // rules all follow one state. It is @State because the 键盘 button's checked
+  // ring and remote_area's focusOnTouch depend on it.
+  @State private softKeyboardOpen: boolean = false;
+  // The client controller this page attached (undefined = not attached). Held so
+  // closeSoftKeyboard() can detach exactly the instance it subscribed on.
+  private imeController: inputMethod.InputMethodController | undefined = undefined;
+  // Height of the system soft keyboard in px as the window reports it, 0 while
+  // it is hidden (see the 'keyboardHeightChange' listener in
+  // attachWindowEvents()). The bubble must be placed above the keyboard instead
+  // of behind it, so the placement reads this.
+  @State private keyboardHeightPx: number = 0;
+  private keyboardHeightCallback: ((height: number) => void) | undefined = undefined;
+  // How far the picture is translated up (px) while the soft keyboard is up,
+  // so the last single-finger tap stays above the keyboard. 0 = no shift; on a
+  // PC (keyboardHeightPx stays 0) this is always 0.
+  @State private keyboardShiftPx: number = 0;
+  // remote_area's top-left corner in the window, px. onAreaChange records it;
+  // the keyboard's top arrives as a screen coordinate and this turns it into
+  // the Stack-local y the bubble clamp and the shift formula work in.
+  private remoteAreaOriginYPx: number = -1;
+  // Last single-finger tap actually sent to the remote (the Up补发点击):
+  // its remote_area-local y in px and when it happened. Two-finger gestures,
+  // long presses and bubble / menu touches never write it.
+  private lastRemoteTapAtMs: number = 0;
+  private lastRemoteTapLocalYPx: number = -1;
   // Rate limit for a rejected syncRemoteLockState (RDP absolute lock sync).
   private lastLockSyncFailureLogMs: number = 0;
   // Last remote pixel the pointer was actually at; the release uses it when the
@@ -860,6 +913,12 @@ struct Remote {
   // the centre through these, so a state change re-lays it out.
   @State private bubbleAreaW: number = 0;
   @State private bubbleAreaH: number = 0;
+  // Displayed bubble centre (vp) in Stack-local coordinates. layoutBubble()
+  // derives it from bubbleFx/Fy and the usable bottom (the keyboard top while
+  // the keyboard is up); the normalised pair itself is never overwritten by
+  // that keyboard clamp, so closing the keyboard restores the user's position.
+  @State private bubbleViewX: number = 0;
+  @State private bubbleViewY: number = 0;
   @State private bubblePlaced: boolean = false;
   // '' while free; otherwise the snapped edge. A snapped centre sits
   // BUBBLE_EDGE_INSET_VP inside that edge, so the visible part is a large
@@ -949,14 +1008,17 @@ struct Remote {
   private bubbleMenuLongPressIndex: number = -1;
   private bubbleMenuLongPressMs: number = 0;
   private disconnectRequested: boolean = false;
-  // 2-in-1 keeps the real minimize. On a phone a full-screen session window's
-  // minimize() backgrounds the whole app task (it lands on the launcher), so
-  // phone / tablet use "回到主列表" instead: raise EntryAbility and leave this
-  // session window behind, still connected.
+  // 2-in-1 (PC) is the physical-keyboard / title-bar form: its main ring has no
+  // 键盘 entry (a physical keyboard types into onKeyPreIme) and no 最小化 /
+  // 主列表 / 关闭 entry at all — the window's title bar owns minimise, its
+  // title-bar X owns disconnect, the system task cards switch windows, and 全屏
+  // is the ring's own toggle.
   private readonly pcUi: boolean = deviceInfo.deviceType === '2in1';
   // Touch-first layout: a phone has no title bar at all, so its menu is shorter
-  // (no fullscreen button). Tablet keeps the fullscreen button. Phone and tablet
-  // both replace "最小化" with "主列表" (see bubbleMenuAction()).
+  // (no 全屏 button; tablet keeps it). Phone and tablet are also the only forms
+  // that show the 键盘 entry — they have no physical keyboard, so it is their
+  // only way to type — and a phone disconnects with the system back key
+  // (onBackPress) instead of a 关闭 button.
   private readonly phoneUi: boolean = deviceInfo.deviceType === 'phone';
   // --- Remote-resolution follow ---------------------------------------------
   // PC, phone and tablet. resizeDisabled stops automatic requests for this
@@ -1239,6 +1301,14 @@ struct Remote {
   private gamepadSendTimer: number = -1;
 
   aboutToAppear(): void {
+    // No setKeyboardAvoidMode() here: this page renders no editable component,
+    // so no ArkUI keyboard avoidance applies to it. On the phone (PLA-AL10,
+    // 1316x2832 px) removing the explicit OFFSET call changed nothing
+    // measurable — identical keyboard height (1099 px) and top edge (1733 px),
+    // identical remote_area bounds, and the platform default is OFFSET anyway.
+    // The page therefore handles the keyboard itself: the window
+    // 'keyboardHeightChange' listener keeps keyboardHeightPx current so the
+    // bubble can be placed above the keyboard.
     this.glController.onSurfaceReady = (surfaceId: string): void => {
       this.attachRendererSurface(surfaceId);
     };
@@ -1431,6 +1501,9 @@ struct Remote {
     this.cancelGeometryRefresh();
     this.cancelLongPress('teardown');
     this.resetTouchPressState();
+    // The IME client must be detached before this window goes away; the call is
+    // idempotent and safe when no keyboard is up.
+    this.closeSoftKeyboard();
     this.touchFingerIds.clear();
     this.multiTouchBlocked = false;
     this.multiTouchActive = false;
@@ -1564,6 +1637,20 @@ struct Remote {
         hilog.warn(DOMAIN, TAG, '监听窗口状态失败（全屏状态仍由本地标志兜底）：%{public}s',
           String(statusError));
       }
+      // The window is the authority on the soft keyboard's height. Because this
+      // page renders no editable component, no ArkUI keyboard avoidance runs on
+      // it: the page neither moves nor resizes while the keyboard is up
+      // (verified on the phone), so the page places its own overlay above the
+      // keyboard from this value. 0 = keyboard hidden.
+      try {
+        const heightCallback = (height: number): void => {
+          this.applyKeyboardHeight(height);
+        };
+        own.on('keyboardHeightChange', heightCallback);
+        this.keyboardHeightCallback = heightCallback;
+      } catch (heightError) {
+        hilog.warn(DOMAIN, TAG, '监听键盘高度失败：%{public}s', String(heightError));
+      }
     } catch (error) {
       hilog.warn(DOMAIN, TAG, '监听窗口事件失败（改用页面生命周期）：%{public}s', String(error));
     }
@@ -1573,9 +1660,11 @@ struct Remote {
     const own = this.ownWindow;
     const callback = this.windowEventCallback;
     const statusCallback = this.windowStatusCallback;
+    const heightCallback = this.keyboardHeightCallback;
     this.ownWindow = undefined;
     this.windowEventCallback = undefined;
     this.windowStatusCallback = undefined;
+    this.keyboardHeightCallback = undefined;
     if (own === undefined) {
       return;
     }
@@ -1592,6 +1681,151 @@ struct Remote {
       }
     } catch (error) {
       // The window may already be destroyed; the listener dies with it.
+    }
+    try {
+      if (heightCallback !== undefined) {
+        own.off('keyboardHeightChange', heightCallback);
+      }
+    } catch (error) {
+      // The window may already be destroyed; the listener dies with it.
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Soft keyboard geometry.
+  //
+  // The system keyboard height and the display height are px; the page's own
+  // layout (remote_area, bubble, fan) is vp. The keyboard's top is a SCREEN
+  // coordinate, so it is converted into Stack-local px with remote_area's
+  // window origin before it is used for either the bubble clamp or the shift.
+  // On a PC keyboardHeightPx stays 0 and every method here is a no-op.
+  // -------------------------------------------------------------------------
+
+  /** Height of the current screen in px, in the current orientation. */
+  private screenHeightPx(): number {
+    try {
+      const info = display.getDefaultDisplaySync();
+      const width = info.width;
+      const height = info.height;
+      if (width <= 0 || height <= 0) {
+        return 0;
+      }
+      // rotation 1 / 3 is landscape: the screen's vertical extent is the
+      // display's short edge, whichever orientation the API reports the pair
+      // in. Portrait uses the long edge.
+      const landscape = info.rotation === 1 || info.rotation === 3;
+      return landscape ? Math.min(width, height) : Math.max(width, height);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '读取屏幕尺寸失败：%{public}s', String(error));
+      return 0;
+    }
+  }
+
+  /**
+   * The soft keyboard's top edge in remote_area-local px, or -1 while the
+   * geometry is unknown (keyboard hidden / area not laid out / display error):
+   * screen top = screen height - keyboard height, minus the page origin.
+   */
+  private keyboardTopLocalPx(): number {
+    if (this.keyboardHeightPx <= 0 || this.remoteAreaOriginYPx < 0) {
+      return -1;
+    }
+    const screenHeight = this.screenHeightPx();
+    if (screenHeight <= 0) {
+      return -1;
+    }
+    return screenHeight - this.keyboardHeightPx - this.remoteAreaOriginYPx;
+  }
+
+  /**
+   * Re-derives keyboardShiftPx: while the keyboard is up, the last tap point
+   * (plus KEYBOARD_SHIFT_MARGIN_VP) is brought to the keyboard's top edge by
+   * translating the picture up; no recent tap means no shift. The shift never
+   * exceeds the picture height.
+   */
+  private computeKeyboardShift(): void {
+    const keyboardTop = this.keyboardTopLocalPx();
+    if (this.keyboardHeightPx <= 0 || keyboardTop < 0) {
+      this.keyboardShiftPx = 0;
+      return;
+    }
+    const now = Date.now();
+    const recentTap = this.lastRemoteTapLocalYPx >= 0 && this.lastRemoteTapAtMs > 0 &&
+      now - this.lastRemoteTapAtMs <= KEYBOARD_SHIFT_TAP_WINDOW_MS;
+    if (!recentTap) {
+      this.keyboardShiftPx = 0;
+      return;
+    }
+    const ui = this.getUIContext();
+    const margin = ui.vp2px(KEYBOARD_SHIFT_MARGIN_VP);
+    const areaHeight = ui.vp2px(this.viewHeight);
+    const wanted = this.lastRemoteTapLocalYPx + margin - keyboardTop;
+    this.keyboardShiftPx = Math.round(Math.min(Math.max(wanted, 0),
+      Math.max(areaHeight, 0)));
+  }
+
+  /**
+   * Applies a keyboardHeightChange: recompute the shift, then re-place the
+   * bubble and re-fan an open menu inside the shorter usable area. Height 0
+   * clears the shift, so the picture and the bubble go back to where they were.
+   */
+  private applyKeyboardHeight(heightPx: number): void {
+    const previous = this.keyboardHeightPx;
+    this.keyboardHeightPx = heightPx > 0 ? heightPx : 0;
+    if (this.keyboardHeightPx === 0) {
+      this.keyboardShiftPx = 0;
+    } else {
+      this.computeKeyboardShift();
+    }
+    if (previous === this.keyboardHeightPx) {
+      return;
+    }
+    this.layoutBubble();
+    if (this.bubbleMenuVisible) {
+      const angles = this.computeBubbleMenuAngles();
+      if (angles.length > 0) {
+        this.bubbleMenuAngles = angles;
+      }
+    }
+  }
+
+  /** Full picture height in vp, before the keyboard clamp. */
+  private bubbleFullHeight(): number {
+    // viewHeight is the CURRENT layout size (updated in onAreaChange before
+    // layoutBubble() runs); bubbleAreaH can still be the previous size there.
+    return this.viewHeight > 0 ? this.viewHeight : this.bubbleAreaH;
+  }
+
+  /**
+   * Bottom of the area the bubble and the fan may use, in Stack-local vp: the
+   * full picture while the keyboard is hidden; while it is up, the keyboard's
+   * top edge plus the current shift (the picture itself is translated up by
+   * that much, so the Stack-local keyboard top moves down with it).
+   */
+  private bubbleUsableBottom(): number {
+    const full = this.bubbleFullHeight();
+    if (this.keyboardHeightPx <= 0) {
+      return full;
+    }
+    const keyboardTop = this.keyboardTopLocalPx();
+    if (keyboardTop < 0) {
+      return full;
+    }
+    const ui = this.getUIContext();
+    const usable = ui.px2vp(keyboardTop) + ui.px2vp(this.keyboardShiftPx);
+    return Math.min(full, usable);
+  }
+
+  /** The shift in vp for the picture Stack's .translate binding. */
+  private keyboardShiftVp(): number {
+    if (this.keyboardShiftPx <= 0) {
+      return 0;
+    }
+    try {
+      return this.getUIContext().px2vp(this.keyboardShiftPx);
+    } catch (error) {
+      const density = this.deviceDensity();
+      return density > 0 ? this.keyboardShiftPx / density : 0;
     }
   }
 
@@ -1815,11 +2049,11 @@ struct Remote {
 
   /** Bubble centre in vp, converted from the normalised page state. */
   private bubbleCenterX(): number {
-    return this.bubbleFx * this.bubbleAreaW;
+    return this.bubbleViewX;
   }
 
   private bubbleCenterY(): number {
-    return this.bubbleFy * this.bubbleAreaH;
+    return this.bubbleViewY;
   }
 
   private clampBubble(value: number, min: number, max: number): number {
@@ -1842,6 +2076,11 @@ struct Remote {
       return;
     }
     const r = BUBBLE_RADIUS_VP;
+    // The keyboard shortens the area the bubble may occupy. The normalised
+    // coordinates stay relative to the FULL picture, so the keyboard clamp is
+    // only reflected in bubbleViewY and closing the keyboard puts the bubble
+    // back where the user left it.
+    const bottom = this.bubbleUsableBottom();
     if (!this.bubblePlaced) {
       this.bubblePlaced = true;
       if (this.restoreBubblePosition()) {
@@ -1867,14 +2106,14 @@ struct Remote {
     let x = this.bubbleFx * width;
     let y = this.bubbleFy * height;
     if (this.bubbleEdge === 'left' || this.bubbleEdge === 'right') {
-      y = this.clampBubble(y, r, height - r);
+      y = this.clampBubble(y, r, bottom - r);
     } else if (this.bubbleEdge === 'top' || this.bubbleEdge === 'bottom') {
       x = this.clampBubble(x, r, width - r);
     } else {
       // A free bubble stays at least the snap distance away from every edge, so
       // "fully inside" and "within the snap threshold" never disagree.
       x = this.clampBubble(x, BUBBLE_EDGE_SNAP_VP, width - BUBBLE_EDGE_SNAP_VP);
-      y = this.clampBubble(y, BUBBLE_EDGE_SNAP_VP, height - BUBBLE_EDGE_SNAP_VP);
+      y = this.clampBubble(y, BUBBLE_EDGE_SNAP_VP, bottom - BUBBLE_EDGE_SNAP_VP);
     }
     if (this.bubbleEdge === 'left') {
       x = BUBBLE_EDGE_INSET_VP;
@@ -1883,12 +2122,14 @@ struct Remote {
     } else if (this.bubbleEdge === 'top') {
       y = BUBBLE_EDGE_INSET_VP;
     } else if (this.bubbleEdge === 'bottom') {
-      y = height - BUBBLE_EDGE_INSET_VP;
+      // Against the real picture edge only half the bubble may stick out; above
+      // the keyboard the whole bubble must stay visible.
+      y = bottom < height ? bottom - r : height - BUBBLE_EDGE_INSET_VP;
     }
     this.bubbleAreaW = width;
     this.bubbleAreaH = height;
-    this.bubbleFx = x / width;
-    this.bubbleFy = y / height;
+    this.bubbleViewX = x;
+    this.bubbleViewY = y;
     // Only a user-positioned bubble is persisted: a default that is re-applied
     // on every resize is not a stored choice.
     if (this.bubbleUserPositioned) {
@@ -2043,11 +2284,16 @@ struct Remote {
     if (width <= 0 || height <= 0) {
       return;
     }
+    // The keyboard's top is the bottom wall while it is up; the normalised
+    // coordinates below still use the full picture height.
+    const bottom = this.bubbleUsableBottom();
     // While dragging the centre may reach the very edge (the outer half is then
     // clipped by the window), which is what makes edge snapping possible; a
     // free bubble is clamped fully inside on release.
     const x = this.clampBubble(this.bubbleDragOriginX + offsetX, 0, width);
-    const y = this.clampBubble(this.bubbleDragOriginY + offsetY, 0, height);
+    const y = this.clampBubble(this.bubbleDragOriginY + offsetY, 0, bottom);
+    this.bubbleViewX = x;
+    this.bubbleViewY = y;
     this.bubbleFx = x / width;
     this.bubbleFy = y / height;
   }
@@ -2064,6 +2310,7 @@ struct Remote {
     if (width <= 0 || height <= 0) {
       return;
     }
+    const bottom = this.bubbleUsableBottom();
     const r = BUBBLE_RADIUS_VP;
     let x = this.bubbleCenterX();
     let y = this.bubbleCenterY();
@@ -2081,8 +2328,8 @@ struct Remote {
       best = y;
       edge = 'top';
     }
-    if (height - y < best) {
-      best = height - y;
+    if (bottom - y < best) {
+      best = bottom - y;
       edge = 'bottom';
     }
     if (edge === 'left' || edge === 'right') {
@@ -2090,18 +2337,23 @@ struct Remote {
       // the outer pixels belong to the system window-resize border and would
       // steal the drag. The visible shape is still a large part-circle.
       x = edge === 'left' ? BUBBLE_EDGE_INSET_VP : width - BUBBLE_EDGE_INSET_VP;
-      y = this.clampBubble(y, r, height - r);
+      y = this.clampBubble(y, r, bottom - r);
     } else if (edge === 'top' || edge === 'bottom') {
-      y = edge === 'top' ? BUBBLE_EDGE_INSET_VP : height - BUBBLE_EDGE_INSET_VP;
+      // A bottom snap only half-sticks out of the real picture edge; above the
+      // keyboard the whole bubble must stay visible.
+      y = edge === 'top' ? BUBBLE_EDGE_INSET_VP :
+        (bottom < height ? bottom - r : bottom - BUBBLE_EDGE_INSET_VP);
       x = this.clampBubble(x, r, width - r);
     } else {
       // Not close enough to snap: keep it fully inside the picture, at least
       // the snap distance from every edge.
       x = this.clampBubble(x, BUBBLE_EDGE_SNAP_VP, width - BUBBLE_EDGE_SNAP_VP);
-      y = this.clampBubble(y, BUBBLE_EDGE_SNAP_VP, height - BUBBLE_EDGE_SNAP_VP);
+      y = this.clampBubble(y, BUBBLE_EDGE_SNAP_VP, bottom - BUBBLE_EDGE_SNAP_VP);
     }
     this.bubbleEdge = edge;
     this.bubbleUserPositioned = true;
+    this.bubbleViewX = x;
+    this.bubbleViewY = y;
     this.bubbleFx = x / width;
     this.bubbleFy = y / height;
     this.saveBubblePosition();
@@ -2240,8 +2492,10 @@ struct Remote {
   /**
    * The entries of the fan that is currently shown. The structure lives in
    * model/BubbleMenu.ets (pure, unit-tested):
-   *   - main fan: [主列表/最小化, 全屏?, 设置 ▸, 关闭]; 设置 owns the settings
-   *     sub-fan (cursor switches, the info panel, the phone's rotate switch);
+   *   - main fan: [键盘 (phone/tablet only), 全屏 (not on a phone), 设置 ▸]; there
+   *     is no 最小化 / 主列表 / 关闭 any more (see the pcUi/phoneUi comment
+   *     above); 设置 owns the settings sub-fan (cursor switches, the info panel,
+   *     the phone's rotate switch);
    *   - 设置 sub-fan: settingsSubmenuEntries() — [本地光标, 远端光标]? (Sunshine),
    *     音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone) (no 返回 item; tapping the
    *     bubble or outside the menu closes the whole menu).
@@ -2264,16 +2518,17 @@ struct Remote {
     return index >= 0 && index < entries.length ? entries[index].id : '';
   }
 
-  private bubbleMenuDanger(index: number): boolean {
-    return this.bubbleMenuAction(index) === 'disconnect';
-  }
-
   /** Sub-fan switch state: ON buttons are highlighted (光标/音频/信息面板). */
   private bubbleMenuChecked(index: number): boolean {
+    const action = this.bubbleMenuAction(index);
+    // 键盘 is the main fan's one stateful button: ON = the system keyboard is
+    // attached. The remaining switches all live in the settings sub-fan.
+    if (action === 'keyboard') {
+      return this.softKeyboardOpen;
+    }
     if (this.bubbleMenuSubmenu !== 'settings') {
       return false;
     }
-    const action = this.bubbleMenuAction(index);
     if (action === 'local-cursor') {
       return this.sunshineLocalCursor;
     }
@@ -2292,8 +2547,9 @@ struct Remote {
 
   /**
    * Large fan geometry whenever ANY layer of the current form (main ring or the
-   * settings sub-fan) has four or more items: the 2-in-1 main ring, a tablet
-   * main ring, a Sunshine (or RDP) PC sub-fan and a phone's full Sunshine
+   * settings sub-fan) has four or more items. The main ring now tops out at
+   * three (keyboard / fullscreen / settings), so this only fires for a settings
+   * sub-fan of a Sunshine (or RDP) session, and for a phone's full Sunshine
    * sub-fan. Both layers share the same size; computeBubbleMenuAngles() may
    * then grow the radius further when a corner leaves too little free arc.
    */
@@ -2345,7 +2601,9 @@ struct Remote {
   }
 
   private bubbleMenuButtonY(index: number): number {
-    const h = this.bubbleAreaH;
+    // The fan is clamped against the usable bottom (the keyboard top while the
+    // keyboard is up), not the full picture.
+    const h = this.bubbleUsableBottom();
     if (index < 0 || index >= this.bubbleMenuAngles.length || h <= 0) {
       return this.bubbleCenterY();
     }
@@ -2459,12 +2717,14 @@ struct Remote {
    * apart on the shorter free arc; (2) only when no radius has such a layout,
    * the preferred radius accepts any fully-inside layout; (3) the narrowest
    * fan as the last-resort fallback, with the per-button clamp (fanButtonX/Y)
-   * as the final guard. The first button is always at the -end and 断开 at the
-   * +end, so 断开 keeps the outermost / right-top position.
+   * as the final guard. The first button is always at the -end and the last at
+   * the +end, so the last entry keeps the outermost / right-top position.
    */
   private computeBubbleMenuAngles(): number[] {
     const width = this.bubbleAreaW;
-    const height = this.bubbleAreaH;
+    // Every button must stay above the keyboard too, so the fan searches in the
+    // area the bubble itself may use.
+    const height = this.bubbleUsableBottom();
     const count = this.bubbleMenuCount();
     // The renderer reads this through bubbleMenuRadius(); it must be back to
     // the preferred radius before any return, including the empty one.
@@ -2548,65 +2808,14 @@ struct Remote {
       return;
     }
     this.closeBubbleMenu('action-' + action);
-    if (action === 'minimize') {
-      this.minimizeThisWindow();
-    } else if (action === 'main-list') {
-      this.returnToMainList();
+    if (action === 'keyboard') {
+      // The menu is already closed above ('action-keyboard'): attach / detach the
+      // system input method. Toggling off from the menu is the same path the
+      // IME's own hide key and the back key take.
+      this.toggleSoftKeyboard();
     } else if (action === 'fullscreen') {
       this.toggleFullscreen();
-    } else if (action === 'disconnect') {
-      this.disconnectThisSession();
     }
-  }
-
-  /**
-   * Phone/tablet "主列表": raise the connection list with this page's own
-   * UIAbilityContext. Deliberately does NOT minimise: on a phone the full-screen
-   * session window's minimize() backgrounds the whole app task and lands on the
-   * launcher. The session stays connected and its window stays behind the list;
-   * the list's existing 打开 path restores the window. A failed startAbility
-   * only logs and leaves the current state (no minimize fallback, which would
-   * show the launcher instead).
-   */
-  private returnToMainList(): void {
-    if (this.disposed) {
-      return;
-    }
-    const context = this.getUIContext().getHostContext();
-    if (context === undefined) {
-      hilog.warn(DOMAIN, TAG, 'remote bubble menu 主列表失败：拿不到 host context');
-      return;
-    }
-    const ability: common.UIAbilityContext = context as common.UIAbilityContext;
-    const listWant: Want = {
-      bundleName: ability.abilityInfo.bundleName,
-      abilityName: 'EntryAbility'
-    };
-    hilog.info(DOMAIN, TAG,
-      'remote bubble menu 回到主列表 session=%{public}s', this.sessionId);
-    try {
-      ability.startAbility(listWant).then((): void => {
-        hilog.info(DOMAIN, TAG,
-          'remote bubble menu 主列表已拉起 session=%{public}s', this.sessionId);
-      }).catch((error: Error): void => {
-        hilog.warn(DOMAIN, TAG,
-          'remote bubble menu 回到主列表失败：%{public}s', String(error));
-      });
-    } catch (error) {
-      hilog.warn(DOMAIN, TAG,
-        'remote bubble menu 回到主列表异常：%{public}s', String(error));
-    }
-  }
-
-  /** Minimises THIS session window (2-in-1 only; phone/tablet use the list). */
-  private minimizeThisWindow(): void {
-    const own = this.fullscreenWindow();
-    if (own === undefined) {
-      return;
-    }
-    own.minimize().catch((error: Error): void => {
-      hilog.warn(DOMAIN, TAG, 'remote bubble menu 最小化失败：%{public}s', String(error));
-    });
   }
 
   /**
@@ -3643,6 +3852,9 @@ struct Remote {
       // Nobody can see the frames, so stop fetching them; the 1 s status poll
       // keeps reconnects/trust prompts advancing.
       this.releaseAllInputs('page-hidden');
+      // A hidden window cannot own the input method client: detach it so the
+      // keyboard cannot stay attached to an invisible page (idempotent).
+      this.closeSoftKeyboard();
       // A gesture in flight must not survive the window going away.
       this.endGesture();
       if (USE_GL_RENDER) {
@@ -4223,6 +4435,9 @@ struct Remote {
     const wasConfirm = this.lastState === SESSION_STATE_CONFIRM_REQUIRED;
     if (wasConnected && status.state !== SESSION_STATE_CONNECTED) {
       this.releaseAllInputs('state-left-connected');
+      // The soft keyboard only makes sense while connected: leaving the state
+      // detaches the input method client (idempotent, no-op otherwise).
+      this.closeSoftKeyboard();
       // The black-picture hint belongs to a connected picture; leaving the
       // state (reconnect / failure / disconnect) hides it immediately.
       this.pictureBlackHintVisible = false;
@@ -5635,6 +5850,19 @@ struct Remote {
     this.lastTapY = y;
   }
 
+  /**
+   * Remembers where the last remote tap landed, in remote_area-local px, and
+   * when. Opening the soft keyboard uses it to bring that point above the
+   * keyboard; an old tap (KEYBOARD_SHIFT_TAP_WINDOW_MS) no longer counts.
+   */
+  private recordRemoteTap(localY: number): void {
+    if (localY < 0) {
+      return;
+    }
+    this.lastRemoteTapLocalYPx = this.getUIContext().vp2px(localY);
+    this.lastRemoteTapAtMs = Date.now();
+  }
+
   // Maps a view point (vp) to remote pixels; returns -1,-1 when outside the
   // picture. GL mode maps through the geometry the native renderer reported for
   // the frame on screen (contentLeft/contentTop/contentScale*), converted from
@@ -5716,6 +5944,14 @@ struct Remote {
   // The UIContext FocusController transfers synchronously, which is what a
   // click handler needs.
   private requestViewFocus(): void {
+    // The soft keyboard anchor owns the focus from attach() until detach(): the
+    // IME client is bound to this page's focused node, so moving the focus back
+    // to remote_area here (a picture touch, a window status change, page show)
+    // would detach or break the IME session and drop the keyboard. The picture
+    // still receives every pointer event — focus and hit testing are separate.
+    if (this.softKeyboardOpen) {
+      return;
+    }
     try {
       this.getUIContext().getFocusController().activate(true);
       this.getUIContext().getFocusController().requestFocus('remote_area');
@@ -6018,6 +6254,277 @@ struct Remote {
     });
   }
 
+  // -------------------------------------------------------------------------
+  // System soft keyboard (IME client).
+  //
+  // A phone / tablet has no physical keyboard, so the 键盘 menu entry makes the
+  // system input method this page's editor. The page renders no editable
+  // component at all: it becomes an IME CLIENT through @kit.IMEKit (API 26, no
+  // permission needed), the same contract a custom edit box uses —
+  //   1) a focusable, invisible, full-size anchor (id 'ime_anchor') takes the
+  //      focus, because attach() needs a focused client window;
+  //   2) the controller attaches with a plain TEXT config — that attach is what
+  //      shows the keyboard — and subscribes its events once it has resolved
+  //      (this platform rejects on() while the client is not attached);
+  //   3) everything the IME commits becomes remote input: text through
+  //      sendText() (the native side does the per-protocol splitting), deletions
+  //      and Enter through ordinary keysym press/release pairs;
+  //   4) the keyboard hiding (its own 收起 key, or the back gesture) detaches the
+  //      client and gives the focus back to the picture.
+  // A committed string is NEVER rendered, echoed or logged: it may be a
+  // password. Only a length and the native reply are ever diagnostic-visible.
+  // -------------------------------------------------------------------------
+
+  private toggleSoftKeyboard(): void {
+    if (this.softKeyboardOpen) {
+      this.closeSoftKeyboard();
+      return;
+    }
+    this.showSoftKeyboard();
+  }
+
+  /**
+   * 键盘 menu action: attach the system input method and show the keyboard.
+   * Only a connected session can take the input; anywhere else the keyboard
+   * would just cover the page, so the user gets a notice instead.
+   */
+  private showSoftKeyboard(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (!this.keyForwardingActive()) {
+      this.showCursorNotice('未连接，无法打开键盘');
+      return;
+    }
+    if (this.softKeyboardOpen || this.imeController !== undefined) {
+      return;
+    }
+    // Focus FIRST: attach() requires the client window to be focused, and the
+    // anchor must keep that focus for the whole IME session (requestViewFocus()
+    // returns early and remote_area stops taking focus on touch while
+    // softKeyboardOpen is true).
+    if (!this.focusImeAnchor()) {
+      hilog.warn(DOMAIN, TAG,
+        '软键盘启动失败：输入法锚点未获焦 session=%{public}s', this.sessionId);
+      this.showCursorNotice('软键盘启动失败');
+      return;
+    }
+    let controller: inputMethod.InputMethodController | undefined = undefined;
+    try {
+      controller = inputMethod.getController();
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG,
+        '软键盘启动失败：获取输入法控制器异常：%{public}s session=%{public}s',
+        String(error), this.sessionId);
+      this.showCursorNotice('软键盘启动失败');
+      return;
+    }
+    const client: inputMethod.InputMethodController = controller;
+    this.imeController = client;
+    // Set before the (async) attach resolves: the focus rules must already be in
+    // force, and a rejection resets it below.
+    this.softKeyboardOpen = true;
+    const config: inputMethod.TextConfig = {
+      inputAttribute: {
+        textInputType: inputMethod.TextInputType.TEXT,
+        enterKeyType: inputMethod.EnterKeyType.DONE
+      }
+    };
+    client.attach(true, config).then((): void => {
+      // Closed while attach() was in flight (back key, page teardown): detach()
+      // already ran, so there is nothing left to subscribe on.
+      if (this.imeController !== client) {
+        return;
+      }
+      // Subscribe only AFTER attach() has resolved. The client is not attached
+      // for the whole attach call, and every on() issued before it is rejected
+      // with 12800009 "input method client detached. need to be attached
+      // first!" — and one rejection used to skip the remaining subscriptions,
+      // which left the IME silent (no commit ever reached the page). Nothing
+      // can be typed before this attach has shown the keyboard, so subscribing
+      // here loses no commit.
+      if (!this.subscribeIme(client)) {
+        // The client IS attached now: closeSoftKeyboard() detaches it, which is
+        // also what drops the subscriptions that did register.
+        this.closeSoftKeyboard();
+        this.showCursorNotice('软键盘启动失败');
+        return;
+      }
+      hilog.info(DOMAIN, TAG, '软键盘已弹出 session=%{public}s', this.sessionId);
+    }).catch((error: Error): void => {
+      // Unsubscribe + detach + drop the state + give the focus back:
+      // closeSoftKeyboard() is the one place that does that, and it is idempotent.
+      this.closeSoftKeyboard();
+      hilog.warn(DOMAIN, TAG,
+        '软键盘启动失败：attach 异常：%{public}s session=%{public}s',
+        String(error), this.sessionId);
+      this.showCursorNotice('软键盘启动失败');
+    });
+  }
+
+  /**
+   * Puts the focus on the invisible IME anchor. FocusController.requestFocus()
+   * returns void (no verdict) and a throw is the only failure observable here;
+   * whether the anchor really holds the focus is proven by attach().
+   */
+  private focusImeAnchor(): boolean {
+    try {
+      const focus = this.getUIContext().getFocusController();
+      focus.activate(true);
+      focus.requestFocus('ime_anchor');
+      return true;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '输入法锚点获焦失败：%{public}s', String(error));
+      return false;
+    }
+  }
+
+  /**
+   * Subscribes the IME events this page uses. It is called AFTER attach() has
+   * resolved (see showSoftKeyboard()): a subscription before that point is
+   * rejected on this platform with 12800009 "input method client detached",
+   * and one rejection skips the subscriptions after it. Returns false if the
+   * platform rejected a subscription; the caller then closes the keyboard.
+   * Signatures are the SDK's (@ohos.inputMethod.d.ts, InputMethodController):
+   * insertText(text: string), deleteLeft / deleteRight(length: number),
+   * sendFunctionKey(functionKey: FunctionKey), sendKeyboardStatus(status:
+   * KeyboardStatus). selectByRange / selectByMovement / moveCursor /
+   * handleExtendAction and the preview-text events are deliberately NOT
+   * subscribed: this page has no text box to select, move in or preview.
+   */
+  private subscribeIme(controller: inputMethod.InputMethodController): boolean {
+    try {
+      controller.on('insertText', (text: string): void => {
+        this.sendImeCommitted(text);
+      });
+      controller.on('deleteLeft', (length: number): void => {
+        this.sendImeDelete(IME_KEYSYM_BACKSPACE, length);
+      });
+      controller.on('deleteRight', (length: number): void => {
+        this.sendImeDelete(IME_KEYSYM_DELETE, length);
+      });
+      controller.on('sendFunctionKey', (_functionKey: inputMethod.FunctionKey): void => {
+        // TextConfig asks for EnterKeyType.DONE, i.e. every function key is an
+        // enter-type key; the remote gets a real Enter.
+        this.sendSyntheticKey(IME_KEYSYM_RETURN);
+      });
+      controller.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus): void => {
+        this.onImeKeyboardStatus(status);
+      });
+      return true;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '订阅输入法事件失败：%{public}s', String(error));
+      return false;
+    }
+  }
+
+  /**
+   * Unsubscribes by event type only: this page owns this controller instance, so
+   * there is no other subscriber whose callback must be preserved.
+   */
+  private unsubscribeIme(controller: inputMethod.InputMethodController): void {
+    try {
+      controller.off('insertText');
+      controller.off('deleteLeft');
+      controller.off('deleteRight');
+      controller.off('sendFunctionKey');
+      controller.off('sendKeyboardStatus');
+    } catch (error) {
+      // 12800009 (client already detached) lands here; detach() then drops the
+      // callbacks together with the session.
+      hilog.warn(DOMAIN, TAG, '退订输入法事件失败：%{public}s', String(error));
+    }
+  }
+
+  /**
+   * One committed insertion, forwarded as typing. The string is split on '\n':
+   * a line break inside a commit must be a Return on the remote (a text run that
+   * carried '\n' would be a paste, not typing), so every non-empty segment is
+   * sent as text and each '\n' becomes one Enter press between the segments.
+   */
+  private sendImeCommitted(text: string): void {
+    if (!this.keyForwardingActive()) {
+      hilog.warn(DOMAIN, TAG,
+        '输入法文本未转发：会话已不可输入 session=%{public}s', this.sessionId);
+      return;
+    }
+    const segments = text.split('\n');
+    for (let i = 0; i < segments.length; i++) {
+      if (i > 0) {
+        this.sendSyntheticKey(IME_KEYSYM_RETURN);
+      }
+      const segment = segments[i];
+      if (segment.length > 0) {
+        this.sendImeText(segment);
+      }
+    }
+  }
+
+  /** Sends one text run; never logs the run itself (it can be a password). */
+  private sendImeText(text: string): void {
+    const reply = sendText(this.sessionId, text);
+    if (reply === 'QUEUED') {
+      return;
+    }
+    // Length (UTF-16 code units) and the native reply only — never the text.
+    hilog.warn(DOMAIN, TAG,
+      '输入法文本未入队 字符=%{public}d 返回=%{public}s session=%{public}s',
+      text.length, reply, this.sessionId);
+  }
+
+  /** deleteLeft / deleteRight: one key press per deleted character, at least one. */
+  private sendImeDelete(keysym: number, length: number): void {
+    const count = length > 1 ? Math.trunc(length) : 1;
+    for (let i = 0; i < count; i++) {
+      this.sendSyntheticKey(keysym);
+    }
+  }
+
+  /** Press + release of one key, exactly as the physical keyboard path sends it. */
+  private sendSyntheticKey(keysym: number): void {
+    this.sendForwardedKey(keysym, 1);
+    this.sendForwardedKey(keysym, 0);
+  }
+
+  /**
+   * The IME reports the keyboard's own hide key / the back gesture folding it
+   * away. That leaves exactly the state closeSoftKeyboard() produces, so it is
+   * the one authority: no attached client is ever left behind an invisible
+   * keyboard.
+   */
+  private onImeKeyboardStatus(status: inputMethod.KeyboardStatus): void {
+    if (status === inputMethod.KeyboardStatus.HIDE) {
+      this.closeSoftKeyboard();
+    }
+  }
+
+  /**
+   * Detach the input method and give the focus back to the picture. Idempotent:
+   * every cleanup path (teardown, page hidden, leaving "connected", back key,
+   * the menu toggle, the IME's own hide key, a failed attach) calls it and only
+   * the first call does anything.
+   */
+  private closeSoftKeyboard(): void {
+    const controller = this.imeController;
+    const wasOpen = this.softKeyboardOpen;
+    this.imeController = undefined;
+    this.softKeyboardOpen = false;
+    if (controller === undefined) {
+      if (wasOpen) {
+        this.requestViewFocus();
+      }
+      return;
+    }
+    this.unsubscribeIme(controller);
+    controller.detach().then((): void => {
+      hilog.info(DOMAIN, TAG, '软键盘已收起 session=%{public}s', this.sessionId);
+    }).catch((error: Error): void => {
+      hilog.warn(DOMAIN, TAG, '软键盘 detach 失败：%{public}s session=%{public}s',
+        String(error), this.sessionId);
+    });
+    this.requestViewFocus();
+  }
+
   // The single keyboard entry point: bound on the page root's onKeyPreIme, so
   // it runs before the input method sees the key. Returning true declares the
   // key handled: no local default action, no IME handling and no second
@@ -6060,6 +6567,14 @@ struct Remote {
           return true;
         }
       }
+    }
+    if (this.softKeyboardOpen) {
+      // The system input method owns the keyboard while its session is up: the
+      // soft keyboard produces key events of its own, and forwarding those as
+      // physical keys on top of the IME's insertText would send every character
+      // twice. The system navigation keys above already kept their platform
+      // behaviour, so the back key still reaches onBackPress.
+      return false;
     }
     if (!this.keyForwardingActive()) {
       return false;
@@ -6432,7 +6947,7 @@ struct Remote {
    * A Remote page is the main page of its own UIAbility window, so
    * window.destroyWindow() is not supported for it and router.back() has no
    * previous page to go back to (that combination made 返回连接列表 look dead).
-   * The one path verified on a real device is the bubble menu's 断开:
+   * The one path verified on a real device is disconnectThisSession()'s:
    * terminateSelf() ends exactly this ability instance, RemoteAbility.onDestroy
    * calls closeSessionById() for the session bound to this window (if any), and
    * the list + tray observers get their normal update. On phone/tablet the
@@ -6461,6 +6976,13 @@ struct Remote {
    * whose own close did not complete.
    */
   onBackPress(): boolean {
+    // The soft keyboard is up: the back key means "fold the keyboard away", not
+    // "end the session". Swallowing it here is what makes the second back press
+    // the one that disconnects.
+    if (this.softKeyboardOpen) {
+      this.closeSoftKeyboard();
+      return true;
+    }
     if (this.sessionId.length === 0) {
       // Nothing was ever bound to this window: just leave.
       this.leavePage();
@@ -6682,11 +7204,8 @@ struct Remote {
    */
   @Builder
   private bubbleMenuGlyph(index: number) {
-    if (this.bubbleMenuSymbol(index) === 'minus') {
-      SymbolGlyph($r('sys.symbol.minus'))
-        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
-    } else if (this.bubbleMenuSymbol(index) === 'list_bullet') {
-      SymbolGlyph($r('sys.symbol.list_bullet'))
+    if (this.bubbleMenuSymbol(index) === 'keyboard') {
+      SymbolGlyph($r('sys.symbol.keyboard'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else if (this.bubbleMenuSymbol(index) === 'fullscreen') {
       SymbolGlyph($r('sys.symbol.fullscreen'))
@@ -6735,13 +7254,12 @@ struct Remote {
     .width(this.bubbleMenuButtonSize())
     .height(this.bubbleMenuButtonSize())
     .borderRadius(this.bubbleMenuButtonRadius())
-    .backgroundColor(this.bubbleMenuDanger(index) ? '#CC7F1D1D' : '#CC202124')
-    // The ON state of a cursor switch is a brand-coloured ring: the button keeps
-    // the main ring's fill/size, so it does not look larger than the main items.
+    .backgroundColor('#CC202124')
+    // The ON state of a switch is a brand-coloured ring: the button keeps the
+    // main ring's fill/size, so it does not look larger than the other items.
     .border({
       width: this.bubbleMenuChecked(index) ? 2 : 1,
-      color: this.bubbleMenuDanger(index) ? '#66FF8A80' :
-        (this.bubbleMenuChecked(index) ? $r('app.color.brand') : '#40FFFFFF')
+      color: this.bubbleMenuChecked(index) ? $r('app.color.brand') : '#40FFFFFF'
     })
     .shadow({ radius: 6, color: '#66000000', offsetY: 2 })
     // The fan point is the final position; the appear / disappear transition
@@ -6970,13 +7488,27 @@ struct Remote {
           .id('remote_area')
           .key('remote_area')
           .draggable(false)
+          // Keyboard focus belongs to the IME anchor while the soft keyboard is
+          // up (focusOnTouch would pull it off the anchor and break the IME
+          // session). Hit testing is unaffected, so a tap still reaches the
+          // remote picture exactly as before.
           .focusable(true)
-          .focusOnTouch(true)
+          .focusOnTouch(!this.softKeyboardOpen)
           .defaultFocus(true)
           .tabIndex(0)
           .onAreaChange((oldValue: Area, newValue: Area) => {
             const width = Number(newValue.width);
             const height = Number(newValue.height);
+            // The keyboard top is a screen coordinate; this origin converts it
+            // to the Stack-local px the bubble clamp / shift formula use.
+            try {
+              const originY = this.getUIContext().vp2px(Number(newValue.globalPosition.y));
+              if (originY >= 0) {
+                this.remoteAreaOriginYPx = originY;
+              }
+            } catch (error) {
+              // Keep the last known origin.
+            }
             this.viewWidth = width;
             this.viewHeight = height;
             // A pure window move also fires onAreaChange; a real size change
@@ -6997,6 +7529,11 @@ struct Remote {
               // normalised position for the new size (edge snapping preserved)
               // and clamps the bubble back inside the picture.
               this.closeBubbleMenu('area-resize');
+              if (this.keyboardHeightPx > 0) {
+                // Rotation / resize while the keyboard is up moves its top
+                // edge too: re-derive the shift before re-placing the bubble.
+                this.computeKeyboardShift();
+              }
               this.layoutBubble();
               this.redrawAfterResize();
               if (USE_GL_RENDER) {
@@ -7183,6 +7720,10 @@ struct Remote {
                 this.cancelLongPress('tap');
                 this.pointerDown(this.lastTouchX, this.lastTouchY, 1);
                 this.pointerUp(this.lastTouchX, this.lastTouchY, true);
+                // Only a completed single-finger tap is what the soft keyboard
+                // shift follows; a drag, long press or two-finger gesture is
+                // not recorded.
+                this.recordRemoteTap(this.lastTouchY);
               } else if (this.pressSent) {
                 this.pointerUp(this.lastTouchX, this.lastTouchY, true);
               }
@@ -7498,6 +8039,22 @@ struct Remote {
           if (this.infoPanelVisible) {
             this.infoPanel()
           }
+          // ---- System soft keyboard anchor ----------------------------------
+          // The IME client needs a focused node, and this page has no editable
+          // component, so this invisible full-size node stands in for one: it
+          // never paints, never takes a hit (HitTestMode.None), never takes the
+          // default focus, and is the only focusable sibling below the bubble
+          // and its menu (which stay on top and keep the pointer). It sits
+          // after the picture and the overlays so the existing layer order is
+          // untouched.
+          Stack() {
+          }
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(true)
+          .defaultFocus(false)
+          .id('ime_anchor')
           // ---- Floating bubble and radial menu ----------------------------
           // Everything below is a SIBLING of remote_area inside this Stack, so
           // its mouse/touch events are hit-tested here and never enter the
@@ -7569,10 +8126,11 @@ struct Remote {
           }
           if (this.bubbleMenuVisible && this.bubbleMenuAngles.length > 0) {
             // The fan is computed so every button circle stays fully inside the
-            // picture. 关闭 (red) is the +end of the arc. Main ring: [最小化/
-            // 主列表, 全屏?, 设置 ▸, 关闭]. The 设置 sub-fan is a separate
-            // if-branch (same anchor, main ring hidden), so switching fans plays
-            // the same 200 ms retract/pop-out transition as open/close.
+            // picture. Main ring: [键盘?, 全屏?, 设置 ▸] — at most three entries
+            // (model/BubbleMenu.ets), so three slots. The 设置 sub-fan is a
+            // separate if-branch (same anchor, main ring hidden), so switching
+            // fans plays the same 200 ms retract/pop-out transition as
+            // open/close; it is the only layer with up to five entries.
             if (this.bubbleMenuSubmenu === '') {
               this.bubbleMenuButton(0)
               if (this.bubbleMenuAngles.length > 1) {
@@ -7580,9 +8138,6 @@ struct Remote {
               }
               if (this.bubbleMenuAngles.length > 2) {
                 this.bubbleMenuButton(2)
-              }
-              if (this.bubbleMenuAngles.length > 3) {
-                this.bubbleMenuButton(3)
               }
             } else {
               // Sub-fan: icons only, no text labels (2026-11-29 user request);
@@ -7605,6 +8160,12 @@ struct Remote {
         }
         .width('100%')
         .layoutWeight(1)
+        // The soft keyboard does not resize this page, so the picture (with the
+        // overlays, bubble and fan inside this Stack) is translated up by the
+        // shift computed for the last tap. translate is a render transform: it
+        // does not re-layout the picture or trigger the onAreaChange resize
+        // follow. On a PC keyboardShiftPx stays 0, so this is a no-op.
+        .translate({ y: -this.keyboardShiftVp() })
       } else {
         Column({ space: 12 }) {
           LoadingProgress().width(36).height(36)

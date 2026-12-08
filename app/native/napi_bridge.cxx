@@ -261,6 +261,27 @@ napi_value SendKey(napi_env env, napi_callback_info info) {
   }
   return MakeString(env, "FAIL key: need keysym, pressed");
 }
+napi_value SendText(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+      argc < 2)
+    return MakeString(env, "FAIL text: invalid arguments");
+  std::string id;
+  if (!GetStringArg(env, argv[0], 256, id))
+    return MakeString(env, "FAIL text: invalid arguments");
+  // 64 KiB is the contract limit; reject instead of silently truncating. Probe
+  // the UTF-8 length first so an over-limit string and a non-string argument
+  // get different results.
+  size_t textLength = 0;
+  if (napi_get_value_string_utf8(env, argv[1], nullptr, 0, &textLength) != napi_ok)
+    return MakeString(env, "FAIL text: invalid arguments");
+  if (textLength > 65536) return MakeString(env, "FAIL text: too large");
+  std::string text;
+  if (!GetStringArg(env, argv[1], 65536, text))
+    return MakeString(env, "FAIL text: invalid arguments");
+  return MakeString(env, tianguan::sendText(id, text));
+}
 napi_value RequestFullFrame(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -656,6 +677,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"sessionStatus", nullptr, SessionStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendPointer", nullptr, SendPointer, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendKey", nullptr, SendKey, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"sendText", nullptr, SendText, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"requestFullFrame", nullptr, RequestFullFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"requestDesktopSize", nullptr, RequestDesktopSize, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"pauseSunshineStream", nullptr, PauseSunshineStream, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -686,7 +708,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 36, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 37, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

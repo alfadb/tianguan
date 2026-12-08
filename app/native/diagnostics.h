@@ -130,6 +130,15 @@ FrameGrabStatus takeFrameStruct(const std::string& sessionId, void* dst,
 size_t copyCursorFor(const std::string& sessionId, void* dst, size_t capacity);
 std::string sendPointer(const std::string& sessionId, int x, int y, int mask);
 std::string sendKey(const std::string& sessionId, int keysym, int pressed);
+// Sends a whole already-composed UTF-8 string (the result of the phone IME
+// committing a composition) as keyboard input. NUL bytes are filtered, the
+// text must be valid UTF-8, and the filtered byte length is capped at 64 KiB.
+// It is enqueued like a key event and forwarded by the session thread: VNC
+// sends one Unicode keysym press/release per code point, RDP one Unicode
+// keyboard event per UTF-16 code unit, Sunshine one LiSendUtf8TextEvent.
+// releaseSessionInput() and reconnect drop it exactly like key input. Returns
+// "QUEUED", "INVALID_SESSION", "NOT_CONNECTED" or "FAIL text: ...".
+std::string sendText(const std::string& sessionId, const std::string& text);
 // RDP only: set the remote CapsLock/NumLock state to the given absolute values
 // with the RDP Client Synchronize Event (Sync PDU). The page calls this when its
 // local lock state changes; the CapsLock/NumLock key events themselves are not
@@ -138,13 +147,14 @@ std::string sendKey(const std::string& sessionId, int keysym, int pressed);
 // "INVALID_SESSION" for an unknown session.
 std::string syncRemoteLockState(const std::string& sessionId, bool capsLock,
                                 bool numLock);
-// Releases the buttons/keys this session pressed and drops queued pointer/key
+// Releases the buttons/keys this session pressed and drops queued pointer/key/text
 // input. Queued clipboard text is deliberately KEPT: it was already reported to
 // the caller as delivered and is unrelated to releasing input, so dropping it
 // would lose that text without any retry.
 std::string releaseSessionInput(const std::string& sessionId);
 // True when a queued input with this kind survives releaseSessionInput().
-// kind matches the native input queue (0 = pointer, 1 = key, 2 = clipboard).
+// kind matches the native input queue (0 = pointer, 1 = key, 2 = clipboard,
+// 3 = composed text). Composed text is key-like input, so it is dropped too.
 // Inline so the host self-check can assert the retained-kind policy without a
 // live session.
 inline bool keepQueuedInputOnRelease(int kind) {

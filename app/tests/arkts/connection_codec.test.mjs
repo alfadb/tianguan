@@ -836,7 +836,7 @@ test('local-cursor mode keeps the system pointer visible even on the picture', (
 
 // ---------------------------------------------------------------------------
 
-test('4-item main fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
+test('4-item fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
   const { bubbleMenuAnglesFor, bubbleMenuSpanFor } = bubbleMenu;
   assert.equal(bubbleMenuSpanFor(4, false), 118);
   const angles = bubbleMenuAnglesFor(4, 0, 118)
@@ -888,23 +888,20 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
   assert.equal(subPhoneVnc.length, 2);
 
-  // Sunshine PC main fan: [最小化, 全屏, 设置 ▸, 关闭]; 关闭 stays at the +end.
+  // Sunshine PC main fan: [全屏, 设置 ▸] (no 键盘 on the 2in1, no 关闭).
   const pcSun = mainBubbleMenuEntries(true, false, true, true);
-  assert.deepEqual(pcSun.map((entry) => entry.id),
-    ['minimize', 'fullscreen', 'settings', 'disconnect']);
-  assert.deepEqual(pcSun.map((entry) => entry.label),
-    ['最小化', '全屏', '设置 ▸', '关闭']);
-  assert.deepEqual(pcSun[2].children.map((entry) => entry.id),
+  assert.deepEqual(pcSun.map((entry) => entry.id), ['fullscreen', 'settings']);
+  assert.deepEqual(pcSun.map((entry) => entry.label), ['全屏', '设置 ▸']);
+  assert.deepEqual(pcSun[1].children.map((entry) => entry.id),
     ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
   // VNC PC: same main fan, but the sub-fan holds only the info panel.
   const pcVnc = mainBubbleMenuEntries(true, false, false, false);
-  assert.deepEqual(pcVnc.map((entry) => entry.id),
-    ['minimize', 'fullscreen', 'settings', 'disconnect']);
-  assert.deepEqual(pcVnc[2].children.map((entry) => entry.id), ['info-panel']);
-  // Phone (Sunshine): no 全屏, and 横竖屏 joins the sub-fan.
+  assert.deepEqual(pcVnc.map((entry) => entry.id), ['fullscreen', 'settings']);
+  assert.deepEqual(pcVnc[1].children.map((entry) => entry.id), ['info-panel']);
+  // Phone (Sunshine): 键盘 + 设置, no 全屏, and 横竖屏 joins the sub-fan.
   const phoneSun = mainBubbleMenuEntries(false, true, true, true);
-  assert.deepEqual(phoneSun.map((entry) => entry.id),
-    ['main-list', 'settings', 'disconnect']);
+  assert.deepEqual(phoneSun.map((entry) => entry.id), ['keyboard', 'settings']);
+  assert.deepEqual(phoneSun.map((entry) => entry.label), ['键盘', '设置 ▸']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.id),
     ['local-cursor', 'remote-cursor', 'audio', 'info-panel', 'rotate']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.label),
@@ -912,12 +909,21 @@ test('settings submenu list and the main entry that owns it', () => {
   // Phone VNC: sub-fan is the info panel + 横竖屏.
   assert.deepEqual(mainBubbleMenuEntries(false, true, false, false)[1].children
     .map((entry) => entry.id), ['info-panel', 'rotate']);
-  // Tablet (neither PC nor phone UI) keeps 全屏, like the PC.
+  // Tablet (neither PC nor phone UI): 键盘 + 全屏 + 设置.
   const tabletSun = mainBubbleMenuEntries(false, false, true, true);
   assert.deepEqual(tabletSun.map((entry) => entry.id),
-    ['main-list', 'fullscreen', 'settings', 'disconnect']);
+    ['keyboard', 'fullscreen', 'settings']);
+  assert.deepEqual(tabletSun.map((entry) => entry.label),
+    ['键盘', '全屏', '设置 ▸']);
   assert.deepEqual(tabletSun[2].children.map((entry) => entry.id),
     ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
+  // 最小化 / 主列表 / 关闭 are gone from every main fan: the phone disconnects
+  // with the system back key, the PC uses its title bar and 全屏.
+  for (const mainFan of [pcSun, pcVnc, phoneSun, tabletSun]) {
+    for (const removed of ['minimize', 'main-list', 'disconnect']) {
+      assert.equal(mainFan.some((entry) => entry.id === removed), false, removed);
+    }
+  }
 });
 
 test('5-item Sunshine phone sub-fan: 118 deg, 29.5 deg steps, no overlap', () => {
@@ -971,20 +977,22 @@ test('menu symbols map to existing sys.symbol names', () => {
 
   // The chosen mapping (semantic substitutions where the ideal name is absent).
   const expected = {
-    'minimize': 'minus',
-    'main-list': 'list_bullet',
+    'keyboard': 'keyboard',
     'settings': 'gearshape',
     'info-panel': 'info_circle',
     'rotate': 'rectangle_portrait_rotate',
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
-    'audio': 'speaker_wave_2',
-    'disconnect': 'xmark'
+    'audio': 'speaker_wave_2'
   };
   for (const [action, name] of Object.entries(expected)) {
     assert.equal(menuSymbolName(action, false), name, action);
     assert.equal(MENU_SYMBOL_NAMES[action], name, action);
     assert.ok(names.has(name), `sys.symbol.${name} missing from sysResource.js`);
+  }
+  // The removed main-fan actions no longer carry an icon of their own.
+  for (const removed of ['minimize', 'main-list', 'disconnect']) {
+    assert.equal(MENU_SYMBOL_NAMES[removed], undefined, removed);
   }
   // 全屏 toggles between the two fullscreen symbols.
   assert.equal(menuSymbolName('fullscreen', false), 'fullscreen');

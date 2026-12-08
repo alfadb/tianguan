@@ -311,11 +311,13 @@ copyCursor(sessionId: string, buffer: ArrayBuffer): string
 ```
 sendPointer(sessionId: string, x: number, y: number, mask: number): string
 sendKey(sessionId: string, keysym: number, pressed: number): string
+sendText(sessionId: string, text: string): string
 releaseSessionInput(sessionId: string): string   // 释放按键/按钮并清指针与按键队列；剪贴板待发项保留
 ```
 
 - 返回 `QUEUED`、`COALESCED`、`NOT_CONNECTED`、`NOT_READY`、`INVALID_SESSION`。
 - 纯移动（`mask == 0`）可合并为最新位置；按下/抬起/滚轮不得静默丢弃。
+- `sendText`：把已组好的文本（手机输入法上屏的结果）按按键输入发往远端。VNC 逐码点发 Unicode keysym 按下并立即抬起；RDP 逐 UTF-16 码元发 Unicode 键盘事件；Sunshine 整串发一次 UTF-8 文本事件。返回 `QUEUED` / `INVALID_SESSION` / `NOT_CONNECTED` / `FAIL text: …`（空文本、超过 64 KiB、非法 UTF-8）。入队前过滤 NUL 字节；`releaseSessionInput` 与重连时与按键同样丢弃。文本内容不会写入任何日志。
 ### 主机光标（本地光标模式）
 
 ```

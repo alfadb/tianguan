@@ -69,6 +69,9 @@ struct RdpInputSink {
   void* ctx = nullptr;
   void (*pointer)(void* ctx, int x, int y, int mask) = nullptr;
   void (*key)(void* ctx, int keysym, int pressed) = nullptr;
+  // Already-validated UTF-8 composed text (sendText): the backend sends one
+  // Unicode keyboard event per UTF-16 code unit. The string is never logged.
+  void (*text)(void* ctx, const std::string& text) = nullptr;
   // releaseSessionInput() moved the release epoch: release every key/button
   // this attempt pressed, exactly like the VNC session loop does.
   void (*release)(void* ctx) = nullptr;

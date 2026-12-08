@@ -114,4 +114,14 @@ else()
   enable_testing()
   add_executable(tianguan_geometry_test tests/view_geometry_test.cxx)
   add_test(NAME tianguan_geometry_test COMMAND tianguan_geometry_test)
+
+  # Pure-logic host unit test for the strict UTF-8 -> code point / UTF-16
+  # helpers used by the text-input path (sendText). Same constraints as the
+  # geometry test: standard library only, no device.
+  add_executable(tianguan_text_input_test tests/text_input_test.cxx)
+  add_test(NAME tianguan_text_input_test COMMAND tianguan_text_input_test)
+  # scripts/test.sh builds only the tianguan_geometry_test target before it
+  # runs ctest, so make that build also produce this binary; otherwise ctest
+  # would report the new test as unbuilt/Not Run.
+  add_dependencies(tianguan_geometry_test tianguan_text_input_test)
 endif()

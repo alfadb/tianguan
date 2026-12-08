@@ -32,15 +32,13 @@ export interface BubbleMenuEntry {
 
 /** Action -> system symbol name (without the sys.symbol. prefix). */
 export const MENU_SYMBOL_NAMES: Record<string, string> = {
-  'minimize': 'minus',
-  'main-list': 'list_bullet',
+  'keyboard': 'keyboard',         // 键盘 (phone / tablet; the PC 2in1 has a physical keyboard)
   'settings': 'gearshape',        // 设置 ▸ (opens the settings sub-fan)
   'info-panel': 'info_circle',    // the session stats / info panel toggle
   'rotate': 'rectangle_portrait_rotate', // the phone's 横竖屏 switch
   'local-cursor': 'arrow_up_left', // the client's own pointer
   'remote-cursor': 'mouse_fill',   // the cursor the host draws into the video
-  'audio': 'speaker_wave_2',       // 音频: ON is speaker_wave_2, muted is speaker_slash
-  'disconnect': 'xmark'
+  'audio': 'speaker_wave_2'        // 音频: ON is speaker_wave_2, muted is speaker_slash
 };
 
 /**
@@ -87,25 +85,24 @@ export function settingsSubmenuEntries(sunshine: boolean,
 }
 
 /**
- * The main fan. VNC/RDP keep the historical set (phone: 主列表 + 关闭;
- * PC/tablet: 主列表/最小化 + 全屏 + 关闭). A Sunshine session's cursor switches
- * moved into the settings sub-fan, which every session gets, and a phone adds
- * 横竖屏 there too. 关闭 stays at the +end of the arc.
+ * The main fan. There is no 最小化 / 主列表 / 关闭 item: a phone disconnects with
+ * the system back key and switches windows with the system task cards, the PC
+ * uses its title bar and the 全屏 toggle. Phone and tablet get 键盘 (the
+ * on-screen keyboard switch); the PC (2in1) has a physical keyboard and shows
+ * only 全屏. 设置 ▸ owns the settings sub-fan every session gets, and a phone
+ * adds 横竖屏 there too.
  */
 export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   sunshine: boolean, audio: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
-  if (pcUi) {
-    entries.push({ id: 'minimize', label: '最小化' });
-  } else {
-    entries.push({ id: 'main-list', label: '主列表' });
+  if (!pcUi) {
+    entries.push({ id: 'keyboard', label: '键盘' });
   }
   if (!phoneUi) {
     entries.push({ id: 'fullscreen', label: '全屏' });
   }
   entries.push({ id: 'settings', label: '设置 ▸',
     children: settingsSubmenuEntries(sunshine, audio, phoneUi) });
-  entries.push({ id: 'disconnect', label: '关闭' });
   return entries;
 }
 
@@ -131,7 +128,7 @@ export function bubbleMenuAnglesFor(count: number, centerDeg: number,
 }
 
 /**
- * Preferred fan span. VNC/RDP keep the historical 110°; a four-item main fan
+ * Preferred fan span. VNC/RDP keep the historical 110°; a four-item fan
  * widens to 118° so the larger buttons keep their spacing, and a sub-fan with
  * at most two items uses 90° so its two switches sit 90° apart (±45°). Larger
  * sub-fans take the main-fan spans.

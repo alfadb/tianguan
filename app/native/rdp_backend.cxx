@@ -24,6 +24,7 @@
 // frames/cursor through the RdpHost bridge, and every write is gated on
 // stop/generation so a superseded attempt can never touch the current mirror.
 #include "rdp_backend.h"
+#include "text_input.h"
 
 #include <freerdp/addin.h>
 #include <freerdp/channels/channels.h>
@@ -2183,6 +2184,16 @@ BOOL preConnect(freerdp* instance) {
       !freerdp_settings_set_bool(settings, FreeRDP_SupportHeartbeatPdu, FALSE) ||
       !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE))
     return FALSE;
+  // sendText() sends RDP Unicode keyboard events, and
+  // freerdp_input_send_unicode_keyboard_event() refuses to send anything while
+  // FreeRDP_UnicodeInput is FALSE (libfreerdp/core/input.c:168-172). That
+  // setting also controls whether the client announces INPUT_FLAG_UNICODE in
+  // its input capability set (capabilities.c:1482); without the announcement
+  // the server never offers the capability back, and the client-side
+  // negotiation would leave it FALSE (capabilities.c:1440). Enable it before
+  // the capability exchange so text input is available for the whole attempt.
+  if (!freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
+    return FALSE;
   // Dynamic resolution (MS-RDPEDISP). This is exactly what the reference
   // clients' /dynamic-resolution sets (client/common/cmdline.c):
   // SupportDisplayControl makes client-common's freerdp_client_load_addins()
@@ -2659,6 +2670,24 @@ void sinkKey(void* context, int keysym, int pressed) {
   }
 }
 
+void sinkText(void* context, const std::string& text) {
+  InputBridge* bridge = static_cast<InputBridge*>(context);
+  if (bridge == nullptr || bridge->attempt == nullptr) return;
+  rdpInput* input = bridge->attempt->common.context.input;
+  if (input == nullptr) return;
+  // The text was validated by sendText(); decode again here into the UTF-16
+  // units the RDP Unicode keyboard event carries. A failure is impossible, but
+  // bail out without a partial send if it ever happens.
+  std::vector<uint16_t> units;
+  if (!tianguan::utf8ToUtf16Units(text, units)) return;
+  // Down and up are adjacent per unit; the server assembles the unit from the
+  // pair. Never log the text itself (it may be a password).
+  for (size_t i = 0; i < units.size(); ++i) {
+    freerdp_input_send_unicode_keyboard_event(input, 0, units[i]);
+    freerdp_input_send_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, units[i]);
+  }
+}
+
 void sinkRelease(void* context) {
   InputBridge* bridge = static_cast<InputBridge*>(context);
   if (bridge == nullptr || bridge->attempt == nullptr) return;
@@ -3007,6 +3036,7 @@ struct Attempt {
     sink.ctx = &bridge;
     sink.pointer = sinkPointer;
     sink.key = sinkKey;
+    sink.text = sinkText;
     sink.release = sinkRelease;
     sink.clipboard = sinkClipboard;
 

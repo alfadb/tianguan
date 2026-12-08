@@ -120,6 +120,10 @@ export function sendPointer(x: number, y: number, mask: number): string;
 export function sendPointer(sessionId: string, x: number, y: number, mask: number): string;
 export function sendKey(keysym: number, pressed: number): string;
 export function sendKey(sessionId: string, keysym: number, pressed: number): string;
+// 把手机输入法已上屏的整段文本当作按键输入发往远端（VNC=Unicode keysym 逐码点、
+// RDP=Unicode 键盘事件逐 UTF-16 码元、Sunshine=UTF-8 文本事件）。返回 "QUEUED"、
+// "INVALID_SESSION"、"NOT_CONNECTED" 或 "FAIL text: ..."；文本上限 64 KiB。
+export function sendText(sessionId: string, text: string): string;
 export const releaseSessionInput: (sessionId: string) => string;
 export const setClipboard: (sessionId: string, text: string) => string;
 export const takeClipboard: (sessionId: string) => string;

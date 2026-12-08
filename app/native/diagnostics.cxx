@@ -4,6 +4,7 @@
 // Keep upstream copyright/license files and the build-time OHOS Thread patch
 // with corresponding source when distributing the linked binary.
 #include "diagnostics.h"
+#include "text_input.h"
 #if defined(TIANGUAN_WITH_RDP)
 // RDP backend bridge. Only the OHOS target builds FreeRDP; the host target
 // defines nothing, so this include (and every RDP reference below) is absent.
@@ -882,6 +883,10 @@ namespace {
 // Clipboard text is capped so a hostile or buggy server cannot make one session
 // consume arbitrary memory. The contract allows 1 MiB of plain text.
 const size_t kClipboardLimit = 1024 * 1024;
+// One composed-text event (sendText) carries at most 64 KiB of UTF-8. This is
+// far above any IME commit, and bounds both the queued string and the number of
+// protocol events one call can produce.
+const size_t kTextInputLimit = 64 * 1024;
 const size_t kMaxQueuedInputs = 4096;
 // Clipboard text that has not reached the server yet is already reported to the
 // UI as delivered, so it must survive a connection that is not writable yet.
@@ -943,8 +948,8 @@ inline unsigned long long inputNowUs() {
 
 struct QueuedInput {
   // 0 = pointer (a=x, b=y, c=mask), 1 = key (a=keysym, b=pressed),
-  // 2 = clipboard text (text).
-  enum Kind { PointerKind = 0, KeyKind = 1, ClipboardKind = 2 };
+  // 2 = clipboard text (text), 3 = composed text (text, a=code point count).
+  enum Kind { PointerKind = 0, KeyKind = 1, ClipboardKind = 2, TextKind = 3 };
   Kind kind;
   int a;
   int b;
@@ -2225,7 +2230,7 @@ void trimQueuedClipboardItemsLocked(SessionState& state) {
 
 // A new connection must start with no keys held, but clipboard text is not
 // tied to the old socket: it stays queued until the new connection reaches
-// RFBSTATE_NORMAL. Pointer/key items from the old connection are dropped.
+// RFBSTATE_NORMAL. Pointer/key/text items from the old connection are dropped.
 void clearQueuedInputForReconnect(SessionState& state) {
   std::lock_guard<std::mutex> lock(state.input);
   std::deque<QueuedInput> kept;
@@ -2240,7 +2245,7 @@ void clearQueuedInputForReconnect(SessionState& state) {
 
 // Put the clipboard items swapped out by drainSessionInput() back at the front
 // of the queue (relative order preserved) so the next connection sends them.
-// Pointer/key items are intentionally not requeued: sending them on a
+// Pointer/key/text items are intentionally not requeued: sending them on a
 // connection that is not writable yet would be meaningless.
 void requeueClipboardInput(SessionState& state, std::deque<QueuedInput>& pending) {
   std::deque<QueuedInput> kept;
@@ -2268,7 +2273,7 @@ void drainSessionInput(SessionState& state, LiveClient& client) {
   // The session pointer member hides CConnection::state(), so qualify the call.
   if (static_cast<rfb::CConnection&>(client).state() != rfb::CConnection::RFBSTATE_NORMAL ||
       client.writer() == nullptr || client.getOutStream() == nullptr) {
-    // Not writable yet (handshake or reconnect). Pointer/key input would be
+    // Not writable yet (handshake or reconnect). Pointer/key/text input would be
     // meaningless now, but clipboard text was already reported to the caller as
     // delivered: keep it queued (bounded) so the next writable connection sends
     // it instead of losing it forever.
@@ -2292,6 +2297,23 @@ void drainSessionInput(SessionState& state, LiveClient& client) {
       } else {
         client.sendKeyRelease(it->a);
         state.pressedKeys.erase(it->a);
+      }
+    } else if (it->kind == QueuedInput::TextKind) {
+      // One keysym press/release pair per Unicode code point. keysymdef.h:82-84
+      // reserves 0x01000000 | U+XXXX for U+0100..U+10FFFF (so U+1F600 becomes
+      // 0x011F600); U+0000..U+00FF keep their legacy Latin-1 keysym, which is
+      // the code point itself (keysymdef.h:71-72,86-90). The server allocates a
+      // keycode for an unmatched keysym (vncInput.c:486-509) and matches the
+      // immediately following release by that same keysym (vncInput.c:409-421).
+      // Nothing is added to state.pressedKeys: every key is released at once.
+      std::vector<uint32_t> codePoints;
+      if (!tianguan::utf8ToCodePoints(it->text, codePoints)) continue;
+      for (size_t i = 0; i < codePoints.size(); ++i) {
+        const uint32_t keysym = codePoints[i] <= 0xFF
+                                    ? codePoints[i]
+                                    : (0x01000000u | codePoints[i]);
+        client.sendKeyPress(static_cast<int>(keysym), 0, keysym);
+        client.sendKeyRelease(static_cast<int>(keysym));
       }
     } else {
       // Announce before providing: an extended-clipboard server only accepts
@@ -2344,7 +2366,7 @@ void runVncSession(std::shared_ptr<SessionState> state) {
         client.initialiseProtocol();
         backoffMs = 1000;
         {
-          // Drop pointer/key input queued for the previous connection and start
+          // Drop pointer/key/text input queued for the previous connection and start
           // with no keys held: a press from the old socket must not leak into
           // this one. Clipboard text is connection-independent and was already
           // reported to the UI as delivered, so it stays queued for this
@@ -2770,7 +2792,7 @@ void rdpSetCursorPos(void* user, int generation, int x, int y) {
 
 unsigned rdpPrepareInput(void* user) {
   SessionState& state = *static_cast<SessionState*>(user);
-  // Same reset as a fresh VNC connection: drop pointer/key input from the
+  // Same reset as a fresh VNC connection: drop pointer/key/text input from the
   // previous connection, keep connection-independent clipboard text.
   clearQueuedInputForReconnect(state);
   return state.releaseEpoch.load();
@@ -2793,6 +2815,10 @@ void rdpDrainInput(void* user, const tianguan::RdpInputSink* sink,
       if (sink->pointer != nullptr) sink->pointer(sink->ctx, it->a, it->b, it->c);
     } else if (it->kind == QueuedInput::KeyKind) {
       if (sink->key != nullptr) sink->key(sink->ctx, it->a, it->b);
+    } else if (it->kind == QueuedInput::TextKind) {
+      // RDP Unicode keyboard events, one per UTF-16 code unit (the backend
+      // decodes the already-validated text). The text itself is never logged.
+      if (sink->text != nullptr) sink->text(sink->ctx, it->text);
     } else {
       // cliprdr: the backend stores the text as its local clipboard and
       // announces it to the server. It never logs the text itself.
@@ -3490,6 +3516,10 @@ void sunshineDrainInput(void* user, const tianguan::SunshineInputSink* sink,
       if (sink->pointer != nullptr) sink->pointer(sink->ctx, it->a, it->b, it->c);
     } else if (it->kind == QueuedInput::KeyKind) {
       if (sink->key != nullptr) sink->key(sink->ctx, it->a, it->b);
+    } else if (it->kind == QueuedInput::TextKind) {
+      // One LiSendUtf8TextEvent for the whole string; Moonlight's own sender
+      // thread splits it into packets. The text itself is never logged.
+      if (sink->text != nullptr) sink->text(sink->ctx, it->text);
     } else {
       if (sink->clipboard != nullptr) sink->clipboard(sink->ctx, it->text.c_str());
     }
@@ -4907,6 +4937,38 @@ std::string tianguan::sendKey(const std::string& sessionId, int keysym, int pres
   return "QUEUED";
 }
 
+std::string tianguan::sendText(const std::string& sessionId, const std::string& text) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return "INVALID_SESSION";
+  {
+    std::lock_guard<std::mutex> lock(state->meta);
+    if (!state->connected) return "NOT_CONNECTED";
+  }
+  // NUL has no key representation and would truncate C-string based protocol
+  // paths, so drop it before validating and queueing. The text itself is never
+  // logged (it may be a password); only byte / code point counts may be.
+  std::string filtered;
+  filtered.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i)
+    if (text[i] != '\0') filtered.push_back(text[i]);
+  if (filtered.empty()) return "FAIL text: empty";
+  if (filtered.size() > kTextInputLimit) return "FAIL text: too large";
+  std::vector<uint32_t> codePoints;
+  if (!tianguan::utf8ToCodePoints(filtered, codePoints))
+    return "FAIL text: invalid utf-8";
+  std::lock_guard<std::mutex> lock(state->input);
+  QueuedInput item;
+  item.kind = QueuedInput::TextKind;
+  item.a = static_cast<int>(codePoints.size());
+  item.b = 0;
+  item.c = 0;
+  item.queuedAtUs = inputNowUs();
+  item.boundary = false;
+  item.text = filtered;
+  state->inputs.push_back(item);
+  return "QUEUED";
+}
+
 std::string tianguan::syncRemoteLockState(const std::string& sessionId,
                                           bool capsLock, bool numLock) {
   const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
@@ -4927,7 +4989,7 @@ std::string tianguan::syncRemoteLockState(const std::string& sessionId,
 std::string tianguan::releaseSessionInput(const std::string& sessionId) {
   const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
   if (!state) return "INVALID_SESSION";
-  // Drop queued pointer/key input and flag the release. Queued clipboard text
+  // Drop queued pointer/key/text input and flag the release. Queued clipboard text
   // is kept: it is independent of releasing buttons and was already reported to
   // the caller as delivered, so clearing it would lose that text with no retry.
   // The session thread knows which keys it actually pressed, so it can
