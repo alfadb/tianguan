@@ -67,6 +67,15 @@ export function menuSymbolName(action: string, fullscreen: boolean,
  * the menu. The page shows the on/off state by highlighting the button (the
  * menu renders icons only — no text labels, 2026-11-29 user request).
  *
+ * showLocalCursor gates 本地光标 to the 2in1 form. That switch only hides /
+ * keeps visible the SYSTEM mouse pointer over the picture: a phone / tablet has
+ * no system pointer, and Sunshine never sends a cursor shape (the client-drawn
+ * cursor layer never mounts in a Sunshine session), so the switch changes no
+ * pixel there. It does take part in the cursor interlock though — turning
+ * 远端光标 off forces 本地光标 on, and 本地光标 then cannot be turned off — so on
+ * a touch form it would leave the picture with no pointer at all plus a switch
+ * that cannot be turned off. The page passes pcUi (the same rule as 全屏).
+ *
  * showRotate is the page's answer to "may this window rotate": it is true only
  * on a phone whose window is in a form where setPreferredOrientation() works
  * (full screen / maximized). A split-screen or floating window ignores that
@@ -74,10 +83,13 @@ export function menuSymbolName(action: string, fullscreen: boolean,
  * returns to full screen (the window's status is the authority, not the page).
  */
 export function settingsSubmenuEntries(sunshine: boolean,
-  audio: boolean, showRotate: boolean): BubbleMenuEntry[] {
+  showLocalCursor: boolean, audio: boolean,
+  showRotate: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (sunshine) {
-    entries.push({ id: 'local-cursor', label: '本地光标' });
+    if (showLocalCursor) {
+      entries.push({ id: 'local-cursor', label: '本地光标' });
+    }
     entries.push({ id: 'remote-cursor', label: '远端光标' });
   }
   if (audio) {
@@ -102,9 +114,14 @@ export function settingsSubmenuEntries(sunshine: boolean,
  * host-side unit test) keep the plain rule: a phone shows 横竖屏. The page
  * passes its window-derived flag explicitly; a split-screen / floating window
  * hides the entry there.
+ *
+ * showLocalCursor is optional the same way: it defaults to pcUi, so a caller
+ * that only describes the device form keeps the plain rule — only the 2in1 has
+ * a system pointer for 本地光标 to act on (see settingsSubmenuEntries).
  */
 export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
-  sunshine: boolean, audio: boolean, showRotate?: boolean): BubbleMenuEntry[] {
+  sunshine: boolean, audio: boolean, showRotate?: boolean,
+  showLocalCursor?: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (!pcUi) {
     entries.push({ id: 'keyboard', label: '键盘' });
@@ -114,8 +131,10 @@ export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   }
   // No explicit flag -> the device form alone decides (phone shows 横竖屏).
   const rotate = showRotate === undefined ? phoneUi : showRotate;
+  // Same rule as 全屏: only the 2in1 has the system pointer 本地光标 acts on.
+  const localCursor = showLocalCursor === undefined ? pcUi : showLocalCursor;
   entries.push({ id: 'settings', label: '设置 ▸',
-    children: settingsSubmenuEntries(sunshine, audio, rotate) });
+    children: settingsSubmenuEntries(sunshine, localCursor, audio, rotate) });
   return entries;
 }
 

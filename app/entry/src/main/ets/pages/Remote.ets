@@ -1405,7 +1405,11 @@ struct Remote {
       cursorEntry.sunshineHostCursorHidden === true;
     // The two cursor switches must never both be off: a legacy record or an
     // external host change may have left both off; keep the local pointer on.
-    if (this.sunshineProtocol && this.remoteCursorHidden && !this.sunshineLocalCursor) {
+    // Only the 2in1 has the 本地光标 entry (the switch hides the SYSTEM pointer,
+    // and a phone/tablet has none), so a touch form keeps the recorded value as
+    // an inert preference instead of forcing it on.
+    if (this.pcUi && this.sunshineProtocol && this.remoteCursorHidden &&
+        !this.sunshineLocalCursor) {
       this.sunshineLocalCursor = true;
       this.persistSunshineCursorState(true, true);
     }
@@ -2560,18 +2564,19 @@ struct Remote {
    *     is no 最小化 / 主列表 / 关闭 any more (see the pcUi/phoneUi comment
    *     above); 设置 owns the settings sub-fan (cursor switches, the info panel,
    *     the phone's rotate switch);
-   *   - 设置 sub-fan: settingsSubmenuEntries() — [本地光标, 远端光标]? (Sunshine),
-   *     音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone whose window allows
-   *     rotation) (no 返回 item; tapping the bubble or outside the menu closes
-   *     the whole menu).
+   *   - 设置 sub-fan: settingsSubmenuEntries() — 本地光标? (Sunshine on the 2in1
+   *     only: it hides the SYSTEM pointer, and a phone/tablet has none),
+   *     远端光标? (Sunshine), 音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone
+   *     whose window allows rotation) (no 返回 item; tapping the bubble or
+   *     outside the menu closes the whole menu).
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
     if (this.bubbleMenuSubmenu === 'settings') {
-      return settingsSubmenuEntries(this.sunshineProtocol, this.sessionHasAudio(),
-        this.showRotateEntry());
+      return settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
+        this.sessionHasAudio(), this.showRotateEntry());
     }
     return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol,
-      this.sessionHasAudio(), this.showRotateEntry());
+      this.sessionHasAudio(), this.showRotateEntry(), this.pcUi);
   }
 
   /**
@@ -2623,15 +2628,17 @@ struct Remote {
   /**
    * Large fan geometry whenever ANY layer of the current form (main ring or the
    * settings sub-fan) has four or more items. The main ring now tops out at
-   * three (keyboard / fullscreen / settings), so this only fires for a settings
-   * sub-fan of a Sunshine (or RDP) session, and for a phone's full Sunshine
-   * sub-fan. Both layers share the same size; computeBubbleMenuAngles() may
-   * then grow the radius further when a corner leaves too little free arc.
+   * three (keyboard / fullscreen / settings), so this only fires for a Sunshine
+   * settings sub-fan (on the 2in1 that is 本地光标 + 远端光标 + 音频 + 信息面板,
+   * on a phone 远端光标 + 音频 + 信息面板 + 横竖屏). Both layers share the same
+   * size; computeBubbleMenuAngles() may then grow the radius further when a
+   * corner leaves too little free arc.
    */
   private bubbleMenuLargeFan(): boolean {
     const mainCount = mainBubbleMenuEntries(this.pcUi, this.phoneUi,
-      this.sunshineProtocol, this.sessionHasAudio(), this.showRotateEntry()).length;
-    const subCount = settingsSubmenuEntries(this.sunshineProtocol,
+      this.sunshineProtocol, this.sessionHasAudio(), this.showRotateEntry(),
+      this.pcUi).length;
+    const subCount = settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
       this.sessionHasAudio(), this.showRotateEntry()).length;
     return mainCount >= 4 || subCount >= 4;
   }
@@ -3217,6 +3224,10 @@ struct Remote {
   // (the cursor the HOST draws into the video). Turning the host cursor off is
   // what makes the local arrow feel instant; the user decides each end. The host
   // state is host-wide and outlives this app, so it is recorded on the connection.
+  // 本地光标 only hides / keeps visible the SYSTEM pointer, so its entry (and the
+  // interlock below) exists on the 2in1 only: a phone/tablet has no system
+  // pointer, Sunshine sends no cursor shape, and the interlock would lock the
+  // switch on and leave a touch picture with no pointer at all.
 
   /**
    * Asks the backend to hide (true) / show (false) the host cursor and records
@@ -3247,8 +3258,10 @@ struct Remote {
     }
     this.remoteCursorHidden = hidden;
     // The two cursor switches must never both be off: hiding the host cursor
-    // while the local cursor is off turns the local pointer back on.
-    if (hidden && !this.sunshineLocalCursor) {
+    // while the local cursor is off turns the local pointer back on. Only the
+    // 2in1 shows 本地光标, so a touch form keeps its recorded value instead of
+    // being forced into a switch state it cannot see or undo.
+    if (this.pcUi && hidden && !this.sunshineLocalCursor) {
       this.sunshineLocalCursor = true;
     }
     this.persistSunshineCursorState(this.sunshineLocalCursor, hidden);
@@ -3303,7 +3316,8 @@ struct Remote {
   /**
    * 本地光标 radial-menu action: client-side only. It decides whether the system
    * pointer is shown as the cursor; the host cursor is owned by the independent
-   * 远端光标 switch.
+   * 远端光标 switch. Only the 2in1 renders the entry, so the interlock below is
+   * a 2in1 rule too (a touch form has no system pointer to keep).
    */
   private toggleSunshineLocalCursor(): void {
     if (!this.sunshineProtocol || this.sessionId.length === 0) {
@@ -3311,7 +3325,7 @@ struct Remote {
     }
     // With the host cursor hidden the local pointer is the only one on screen,
     // so the last cursor cannot be switched off.
-    if (this.sunshineLocalCursor && this.remoteCursorHidden) {
+    if (this.pcUi && this.sunshineLocalCursor && this.remoteCursorHidden) {
       this.showCursorNotice('远端光标已关闭，本地光标必须保留');
       this.refreshCursorVisibility(true);
       return;
@@ -4565,8 +4579,10 @@ struct Remote {
         this.remoteCursorHidden !== status.remoteCursorHidden) {
       this.remoteCursorHidden = status.remoteCursorHidden;
       // The host cursor going off must not leave the picture without a pointer:
-      // turn the local cursor on when it is the only one left.
-      if (status.remoteCursorHidden && !this.sunshineLocalCursor) {
+      // turn the local cursor on when it is the only one left. Only the 2in1
+      // has that pointer (本地光标), so a phone/tablet just adopts the host
+      // state and leaves its recorded local-cursor preference alone.
+      if (this.pcUi && status.remoteCursorHidden && !this.sunshineLocalCursor) {
         this.sunshineLocalCursor = true;
         this.refreshCursorVisibility(true);
       }
@@ -6003,6 +6019,8 @@ struct Remote {
     // 本地光标 switch (Sunshine): this client shows its own pointer as the
     // cursor, so the system pointer stays visible over the picture too. The
     // 远端光标 switch is independent and only affects what the host draws.
+    // The expression stays as-is on a phone/tablet: the recorded preference is
+    // still honoured, but with no system pointer there the rule has no effect.
     const localCursorMode = this.sunshineProtocol && this.sunshineLocalCursor;
     const hideSystemPointer = hidesSystemPointer(onPicture, localCursorMode);
     // The locally drawn remote cursor is the opposite of the system pointer: it

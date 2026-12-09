@@ -472,6 +472,11 @@ struct Index {
   @State private formPassword: string = '';
   @State private formSavePassword: boolean = false;
   @State private formNoPassword: boolean = false;
+  // 2in1 (PC) is the only device form with a system mouse pointer, so it is the
+  // only form whose 本地光标 switch has a visible effect (the switch only hides /
+  // shows the system pointer). The form hides the switch elsewhere and keeps the
+  // saved value untouched; the remote (host) cursor switch stays on every form.
+  private readonly pcUi: boolean = deviceInfo.deviceType === '2in1';
   // Move-group overlay state.
   @State private moveTargetId: string = '';
   @State private moveGroupText: string = '';
@@ -955,7 +960,9 @@ struct Index {
     this.formSunshineLocalCursor = entry.sunshineLocalCursor === true;
     this.formSunshineRemoteCursor = entry.sunshineHostCursorHidden !== true;
     // The two cursor switches must never both be off (legacy records may be).
-    if (!this.formSunshineLocalCursor && !this.formSunshineRemoteCursor) {
+    // Only the 2in1 edits 本地光标: elsewhere the form does not show it, so the
+    // loaded value is saved back unchanged instead of being forced on.
+    if (this.pcUi && !this.formSunshineLocalCursor && !this.formSunshineRemoteCursor) {
       this.formSunshineLocalCursor = true;
     }
     this.formSunshineFollowWindow = entry.sunshineFollowWindow !== false;
@@ -1128,8 +1135,14 @@ struct Index {
       sunshineFps: sunshineFps,
       sunshineBitrate: sunshineBitrate,
       sunshineCodec: sunshineCodec,
+      // 本地光标 is edited on the 2in1 only: the form hides it elsewhere, so a
+      // phone/tablet saves the previous record's value (false for a new record)
+      // instead of letting the hidden checkbox rewrite it.
       sunshineLocalCursor: sunshine
-        ? (this.formSunshineLocalCursor || !this.formSunshineRemoteCursor) : false,
+        ? (this.pcUi
+          ? (this.formSunshineLocalCursor || !this.formSunshineRemoteCursor)
+          : (previous === undefined ? false : previous.sunshineLocalCursor === true))
+        : false,
       // Remote cursor switch = the desired host cursor state (hidden is the
       // inverse). For non-Sunshine records the previous value is preserved.
       sunshineHostCursorHidden: sunshine ? !this.formSunshineRemoteCursor :
@@ -2266,32 +2279,40 @@ struct Index {
           .width('100%')
         // Two INDEPENDENT cursor switches: the client pointer and the cursor the
         // host draws into the video. The user decides each end separately, but
-        // the two switches must never both be off.
-        Row({ space: 8 }) {
-          Checkbox()
-            .select(this.formSunshineLocalCursor)
-            .onChange((checked: boolean) => {
-              if (!checked && !this.formSunshineRemoteCursor) {
-                this.showCursorNotice('远端光标已关闭，本地光标必须保留');
-                // The tap already unchecked the control visually; flip the
-                // bound state so the checkbox renders checked again.
-                this.formSunshineLocalCursor = false;
-                this.formSunshineLocalCursor = true;
-                return;
-              }
-              this.formSunshineLocalCursor = checked;
-            })
-          Text('本地光标（实验性：显示本地箭头，更跟手但光标形状固定）')
-            .fontSize(14)
-            .layoutWeight(1)
+        // the two switches must never both be off. 本地光标 only hides / keeps
+        // visible the SYSTEM pointer: a phone/tablet has none, and Sunshine sends
+        // no cursor shape, so the switch would change no pixel while its
+        // interlock (远端光标 off forces it on and locks it) could leave the
+        // picture without any pointer. It is therefore a 2in1-only row.
+        if (this.pcUi) {
+          Row({ space: 8 }) {
+            Checkbox()
+              .select(this.formSunshineLocalCursor)
+              .onChange((checked: boolean) => {
+                if (!checked && !this.formSunshineRemoteCursor) {
+                  this.showCursorNotice('远端光标已关闭，本地光标必须保留');
+                  // The tap already unchecked the control visually; flip the
+                  // bound state so the checkbox renders checked again.
+                  this.formSunshineLocalCursor = false;
+                  this.formSunshineLocalCursor = true;
+                  return;
+                }
+                this.formSunshineLocalCursor = checked;
+              })
+            Text('本地光标（实验性：显示本地箭头，更跟手但光标形状固定）')
+              .fontSize(14)
+              .layoutWeight(1)
+          }
         }
         Row({ space: 8 }) {
           Checkbox()
             .select(this.formSunshineRemoteCursor)
             .onChange((checked: boolean) => {
               this.formSunshineRemoteCursor = checked;
-              // Turning the host cursor off must leave a pointer on screen.
-              if (!checked && !this.formSunshineLocalCursor) {
+              // Turning the host cursor off must leave a pointer on screen. The
+              // guard is a 2in1 rule (only there does 本地光标 exist as a
+              // switch); a phone/tablet keeps its recorded value untouched.
+              if (this.pcUi && !checked && !this.formSunshineLocalCursor) {
                 this.formSunshineLocalCursor = true;
               }
             })
@@ -2299,11 +2320,15 @@ struct Index {
             .fontSize(14)
             .layoutWeight(1)
         }
-        Text('两端可分别开关，切换立即生效；两个光标不会同时关闭：关闭最后一个会自动保留/打开另一个')
+        Text(this.pcUi
+          ? '两端可分别开关，切换立即生效；两个光标不会同时关闭：关闭最后一个会自动保留/打开另一个'
+          : '开关主机画进画面的光标；手机/平板没有系统鼠标指针，不提供本地光标')
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
-        Text('同时开启会看到两个光标。远端光标状态是主机级的，会保留到下次会话；Sunshine 重启后恢复显示')
+        Text(this.pcUi
+          ? '同时开启会看到两个光标。远端光标状态是主机级的，会保留到下次会话；Sunshine 重启后恢复显示'
+          : '关闭后画面里将没有指针，触摸仍可正常点击')
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')

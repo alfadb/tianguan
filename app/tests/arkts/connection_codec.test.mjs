@@ -855,35 +855,37 @@ test('4-item fan: 118 deg, evenly spaced, narrow 2-item sub-fan', () => {
 test('settings submenu list and the main entry that owns it', () => {
   const { settingsSubmenuEntries, mainBubbleMenuEntries } = bubbleMenu;
   // 音频 sits between the cursor switches and 信息面板; only Sunshine and RDP
-  // sessions have audio, VNC never shows it. The six protocol x form layouts.
-  const subPcSun = settingsSubmenuEntries(true, true, false);
+  // sessions have audio, VNC never shows it. 本地光标 is a 2in1-only entry (the
+  // switch only hides the SYSTEM pointer, which a phone/tablet does not have), so
+  // the second argument is the page's pcUi flag. The six protocol x form layouts.
+  const subPcSun = settingsSubmenuEntries(true, true, true, false);
   assert.deepEqual(subPcSun.map((entry) => entry.id),
     ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
   assert.deepEqual(subPcSun.map((entry) => entry.label),
     ['本地光标', '远端光标', '音频', '信息面板']);
   assert.equal(subPcSun.length, 4);
-  const subPcRdp = settingsSubmenuEntries(false, true, false);
+  const subPcRdp = settingsSubmenuEntries(false, true, true, false);
   assert.deepEqual(subPcRdp.map((entry) => entry.id), ['audio', 'info-panel']);
   assert.deepEqual(subPcRdp.map((entry) => entry.label), ['音频', '信息面板']);
   assert.equal(subPcRdp.length, 2);
-  const subPcVnc = settingsSubmenuEntries(false, false, false);
+  const subPcVnc = settingsSubmenuEntries(false, true, false, false);
   assert.deepEqual(subPcVnc.map((entry) => entry.id), ['info-panel']);
   assert.deepEqual(subPcVnc.map((entry) => entry.label), ['信息面板']);
   assert.equal(subPcVnc.length, 1);
-  // A phone appends 横竖屏 after 信息面板.
-  const subPhoneSun = settingsSubmenuEntries(true, true, true);
+  // A phone appends 横竖屏 after 信息面板 and never gets 本地光标.
+  const subPhoneSun = settingsSubmenuEntries(true, false, true, true);
   assert.deepEqual(subPhoneSun.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'audio', 'info-panel', 'rotate']);
+    ['remote-cursor', 'audio', 'info-panel', 'rotate']);
   assert.deepEqual(subPhoneSun.map((entry) => entry.label),
-    ['本地光标', '远端光标', '音频', '信息面板', '横竖屏']);
-  assert.equal(subPhoneSun.length, 5);
-  const subPhoneRdp = settingsSubmenuEntries(false, true, true);
+    ['远端光标', '音频', '信息面板', '横竖屏']);
+  assert.equal(subPhoneSun.length, 4);
+  const subPhoneRdp = settingsSubmenuEntries(false, false, true, true);
   assert.deepEqual(subPhoneRdp.map((entry) => entry.id),
     ['audio', 'info-panel', 'rotate']);
   assert.deepEqual(subPhoneRdp.map((entry) => entry.label),
     ['音频', '信息面板', '横竖屏']);
   assert.equal(subPhoneRdp.length, 3);
-  const subPhoneVnc = settingsSubmenuEntries(false, false, true);
+  const subPhoneVnc = settingsSubmenuEntries(false, false, false, true);
   assert.deepEqual(subPhoneVnc.map((entry) => entry.id), ['info-panel', 'rotate']);
   assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
   assert.equal(subPhoneVnc.length, 2);
@@ -903,9 +905,9 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(phoneSun.map((entry) => entry.id), ['keyboard', 'settings']);
   assert.deepEqual(phoneSun.map((entry) => entry.label), ['键盘', '设置 ▸']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'audio', 'info-panel', 'rotate']);
+    ['remote-cursor', 'audio', 'info-panel', 'rotate']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.label),
-    ['本地光标', '远端光标', '音频', '信息面板', '横竖屏']);
+    ['远端光标', '音频', '信息面板', '横竖屏']);
   // Phone VNC: sub-fan is the info panel + 横竖屏.
   assert.deepEqual(mainBubbleMenuEntries(false, true, false, false)[1].children
     .map((entry) => entry.id), ['info-panel', 'rotate']);
@@ -916,7 +918,7 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(tabletSun.map((entry) => entry.label),
     ['键盘', '全屏', '设置 ▸']);
   assert.deepEqual(tabletSun[2].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
+    ['remote-cursor', 'audio', 'info-panel']);
   // 最小化 / 主列表 / 关闭 are gone from every main fan: the phone disconnects
   // with the system back key, the PC uses its title bar and 全屏.
   for (const mainFan of [pcSun, pcVnc, phoneSun, tabletSun]) {
@@ -926,27 +928,25 @@ test('settings submenu list and the main entry that owns it', () => {
   }
 });
 
-test('5-item Sunshine phone sub-fan: 118 deg, 29.5 deg steps, no overlap', () => {
+test('4-item Sunshine sub-fan (2in1: with 本地光标, phone: with 横竖屏): no overlap', () => {
   const { bubbleMenuAnglesFor, bubbleMenuSpanFor } = bubbleMenu;
   // Page geometry: Remote.ets BUBBLE_MENU_RADIUS_LARGE_VP /
-  // BUBBLE_MENU_BUTTON_LARGE_VP. The 5-item sub-fan takes the large fan.
+  // BUBBLE_MENU_BUTTON_LARGE_VP. The widest settings sub-fan is now four items
+  // (2in1 Sunshine: 本地光标 + 远端光标 + 音频 + 信息面板; phone Sunshine:
+  // 远端光标 + 音频 + 信息面板 + 横竖屏), which still takes the large fan.
   const BUBBLE_MENU_RADIUS_LARGE_VP = 112;
   const BUBBLE_MENU_BUTTON_LARGE_VP = 50;
-  assert.equal(bubbleMenuSpanFor(5, true), 118);
-  const angles = bubbleMenuAnglesFor(5, 0, 118)
+  assert.equal(bubbleMenuSpanFor(4, true), 118);
+  const angles = bubbleMenuAnglesFor(4, 0, 118)
     .map((angle) => Math.round(angle * 1000) / 1000);
-  assert.deepEqual(angles, [-59, -29.5, 0, 29.5, 59]);
-  for (let i = 1; i < angles.length; i++) {
-    assert.equal(Math.round((angles[i] - angles[i - 1]) * 1000) / 1000, 29.5);
-  }
+  assert.deepEqual(angles, [-59, -19.667, 19.667, 59]);
   // Adjacent button centres sit on a circle of radius 112 vp: chord =
-  // 2 * R * sin(step / 2) >= the 50 vp button diameter, so nothing overlaps.
-  for (let i = 1; i < angles.length; i++) {
-    const radians = (angles[i] - angles[i - 1]) * Math.PI / 180;
-    const distance = 2 * BUBBLE_MENU_RADIUS_LARGE_VP * Math.sin(radians / 2);
-    assert.ok(distance >= BUBBLE_MENU_BUTTON_LARGE_VP,
-      `buttons ${i - 1}/${i} overlap: ${distance} < ${BUBBLE_MENU_BUTTON_LARGE_VP}`);
-  }
+  // 2 * R * sin(step / 2), step = 118 / 3 >= the 50 vp button diameter, so
+  // neighbouring buttons never overlap.
+  const stepRadians = (118 / (angles.length - 1)) * Math.PI / 180;
+  const distance = 2 * BUBBLE_MENU_RADIUS_LARGE_VP * Math.sin(stepRadians / 2);
+  assert.ok(distance >= BUBBLE_MENU_BUTTON_LARGE_VP,
+    `adjacent buttons overlap: ${distance} < ${BUBBLE_MENU_BUTTON_LARGE_VP}`);
 });
 
 test('menu symbols map to existing sys.symbol names', () => {
