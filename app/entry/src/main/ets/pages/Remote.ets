@@ -116,7 +116,8 @@ import type { ConnectionEntry } from '../model/ConnectionStore';
 import { onRemoteClipboardVersion, clipboardRegisterSession,
   clipboardUnregisterSession, clipboardSetSessionVisible,
   clipboardRequestReadPermission } from '../clipboard/TianguanClipboard';
-import { closeRemoteWindow, remoteReopenKeyForSession, sessionKeyForWindow } from '../windows/RemoteWindows';
+import { closeRemoteWindow, rememberSessionOrientation, remoteReopenKeyForSession,
+  sessionKeyForWindow } from '../windows/RemoteWindows';
 import { selectSunshineMode } from '../model/SunshineResolutions';
 import { containGeometry, pointInPicture, remotePointInPicture, hidesSystemPointer } from '../model/PictureGeometry';
 import type { PictureGeometry } from '../model/PictureGeometry';
@@ -2893,10 +2894,14 @@ struct Remote {
   }
 
   /**
-   * 横竖屏 (phone only): flips the window's preferred orientation. The current
-   * direction comes from the presented picture shape; the request sticks until
-   * the next toggle (module.json5 still owns the initial auto-rotation). No
-   * third "back to auto" state this round.
+   * 横竖屏 (phone only): flips the window's preferred orientation. A session
+   * window does not follow the system rotation, so this button alone decides
+   * its direction, and that choice is remembered for the rest of the process
+   * (RemoteWindows): the next session window opens in the same direction
+   * instead of reading the display again. The current direction comes from the
+   * presented picture shape. The choice is recorded before the request is
+   * issued, so a refused call still leaves the next window consistent with the
+   * button the user pressed.
    */
   private toggleOrientation(): void {
     if (!this.phoneUi) {
@@ -2917,6 +2922,7 @@ struct Remote {
     }
     const landscape = this.viewWidth > this.viewHeight;
     const target = landscape ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE;
+    rememberSessionOrientation(target === window.Orientation.LANDSCAPE);
     try {
       // 2in1 上 setPreferredOrientation 不可用（旋转只在 phone/tablet 有定义）；
       // 入口已有 if (!this.phoneUi) return 门控，编译器不识别运行时门控，按官方注释方式抑制。

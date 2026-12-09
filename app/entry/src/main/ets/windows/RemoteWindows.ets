@@ -96,6 +96,22 @@ export function titleForSession(sessionId: string, displayName?: string): string
   return sessionId;
 }
 
+/**
+ * Orientation the next phone session window opens in, remembered for this
+ * process only (never written to disk). The user sets it with 横竖屏; a later
+ * window must open the same way instead of following the system rotation.
+ * undefined means "never chosen": the ability then falls back to the display.
+ */
+let sessionLandscape: boolean | undefined = undefined;
+
+export function rememberSessionOrientation(landscape: boolean): void {
+  sessionLandscape = landscape;
+}
+
+export function rememberedSessionOrientation(): boolean | undefined {
+  return sessionLandscape;
+}
+
 function log(action: string, detail: string): void {
   hilog.info(DOMAIN, TAG, 'remote-window %{public}s %{public}s', action, detail);
 }

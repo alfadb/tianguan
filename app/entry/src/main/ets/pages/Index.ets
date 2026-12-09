@@ -44,7 +44,9 @@ import {
 } from '../model/SessionRegistry';
 import type { RuntimeSession } from '../model/SessionRegistry';
 import { selectSunshineMode } from '../model/SunshineResolutions';
-import { closeRemoteWindow, openRemoteWindow } from '../windows/RemoteWindows';
+import {
+  closeRemoteWindow, openRemoteWindow, rememberedSessionOrientation
+} from '../windows/RemoteWindows';
 import {
   isPrivacyAccepted, loadPrivacyPolicy, readAppVersion, setPrivacyAccepted
 } from '../privacy/PrivacyStore';
@@ -1553,8 +1555,8 @@ struct Index {
 
   /**
    * Sunshine launch resolution for the first connect on a phone: the host mode
-   * that matches the current screen (current orientation), or [] when the
-   * display cannot be read and the caller must keep the preset tier.
+   * that matches the session window's direction, or [] when the display cannot
+   * be read and the caller must keep the preset tier.
    *
    * Why decide here, at connect time: the native backend starts the stream
    * (POST /launch, then the host launches the app for ~9-10 s) right after
@@ -1567,7 +1569,10 @@ struct Index {
    * width/height (short/long edge) plus the clockwise rotation; rotation 1 / 3
    * is 90° / 270°, i.e. landscape. The API may report the pair either in the
    * natural portrait order or already rotated, so rebuild the screen from the
-   * short/long edges instead of blindly swapping.
+   * short/long edges instead of blindly swapping. The direction itself no
+   * longer follows the screen: a session window keeps the direction chosen
+   * with 横竖屏 (remembered in RemoteWindows), so that choice wins and the
+   * display rotation only decides when nothing was chosen yet in this process.
    *
    * Remote.ets re-evaluates the mode once the session is connected and the real
    * picture area is known; that is the safety net for a rotation mid-connect,
@@ -1577,6 +1582,7 @@ struct Index {
    * change the quality the user picked.
    */
   private phoneSunshineLaunchMode(presetW: number, presetH: number): number[] {
+    const remembered: boolean | undefined = rememberedSessionOrientation();
     let displayW = 0;
     let displayH = 0;
     let rotation = 0;
@@ -1593,7 +1599,7 @@ struct Index {
     if (displayW <= 0 || displayH <= 0) {
       return [];
     }
-    const landscape = rotation === 1 || rotation === 3;
+    const landscape = remembered !== undefined ? remembered : (rotation === 1 || rotation === 3);
     const shortEdge = Math.min(displayW, displayH);
     const longEdge = Math.max(displayW, displayH);
     const screenW = landscape ? longEdge : shortEdge;
@@ -1603,8 +1609,10 @@ struct Index {
       return [];
     }
     hilog.info(DOMAIN, TAG,
-      'sunshine 手机首连按屏幕档位起流 %{public}dx%{public}d（display %{public}dx%{public}d rotation %{public}d，预设 %{public}dx%{public}d）',
-      mode.width, mode.height, displayW, displayH, rotation, presetW, presetH);
+      'sunshine 手机首连按会话窗方向起流 %{public}dx%{public}d（%{public}s，display %{public}dx%{public}d rotation %{public}d，预设 %{public}dx%{public}d）',
+      mode.width, mode.height,
+      remembered !== undefined ? '按记住的方向' : '按当前屏幕方向',
+      displayW, displayH, rotation, presetW, presetH);
     return [mode.width, mode.height];
   }
 

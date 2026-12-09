@@ -34,7 +34,8 @@ import { closeSessionById } from '../model/SessionRegistry';
 import {
   REMOTE_QUIT_KEY, clearRemoteWindowRegistry, remoteCloseKeyForSession,
   remoteWindowKeyForSession, sessionKeyForWindow, titleForSession,
-  registerRemoteAbilityContext, unregisterRemoteAbilityContext, remoteReopenKeyForSession
+  registerRemoteAbilityContext, unregisterRemoteAbilityContext, remoteReopenKeyForSession,
+  rememberedSessionOrientation
 } from '../windows/RemoteWindows';
 
 const DOMAIN: number = 0x0000;
@@ -178,6 +179,10 @@ export default class RemoteAbility extends UIAbility {
     // Go immersive before the page lays out for the first time, so the first
     // frame already uses the whole screen instead of being resized afterwards.
     this.applyImmersiveLayout(main);
+    // Pin the direction right here, before loadContent(): the phone session
+    // window must not follow the system rotation, and the first frame then
+    // already has the remembered direction.
+    this.applySessionOrientation(main);
     const title: string = this.sessionId.length > 0
       ? titleForSession(this.sessionId, this.wantTitle) : '天关';
     windowStage.loadContent('pages/Remote', (error) => {
@@ -411,6 +416,51 @@ export default class RemoteAbility extends UIAbility {
         error.code, error.message);
     });
     hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口按整屏布局并隐藏状态栏/导航条');
+  }
+
+  /**
+   * Pin the phone session window's direction instead of letting it follow the
+   * system rotation. The direction is the one the user chose with 横竖屏 in any
+   * earlier window of this process (module-level memory in RemoteWindows); the
+   * very first window of a process falls back to the current screen rotation
+   * (1 / 3 = landscape). A display read failure means portrait, and a refused
+   * call only logs: an otherwise usable session must never be broken by this.
+   *
+   * PC (2in1) and tablet keep the system's auto rotation behaviour unchanged.
+   */
+  private applySessionOrientation(main: window.Window | undefined): void {
+    if (main === undefined || !IS_PHONE_FORM) {
+      return;
+    }
+    const remembered: boolean | undefined = rememberedSessionOrientation();
+    let landscape: boolean = false;
+    if (remembered !== undefined) {
+      landscape = remembered;
+    } else {
+      try {
+        const rotation: number = display.getDefaultDisplaySync().rotation;
+        landscape = rotation === 1 || rotation === 3;
+      } catch (error) {
+        hilog.warn(DOMAIN, TAG, 'remote ability 读取屏幕方向失败，按竖屏继续：%{public}s',
+          String(error));
+      }
+    }
+    const target = landscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT;
+    try {
+      // 2in1 上 setPreferredOrientation 不可用（旋转只在 phone/tablet 有定义）；
+      // 本方法入口已有 IS_PHONE_FORM 门控，编译器不识别运行时门控，按官方注释方式抑制。
+      // @SuppressWarnings syscap
+      main.setPreferredOrientation(target).then((): void => {
+        hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口%{public}s（%{public}s）',
+          landscape ? '横屏' : '竖屏',
+          remembered !== undefined ? '按记住的方向' : '按当前屏幕方向');
+      }).catch((error: BusinessError): void => {
+        hilog.warn(DOMAIN, TAG, 'remote ability 设置会话窗口方向失败 code=%{public}d message=%{public}s',
+          error.code, error.message);
+      });
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'remote ability 设置会话窗口方向异常：%{public}s', String(error));
+    }
   }
 
   /**
