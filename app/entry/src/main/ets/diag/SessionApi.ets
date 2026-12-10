@@ -178,6 +178,29 @@ export interface SessionPerfInfo {
   captureToSwapMsP95?: number;
   receiveToSwapMsAvg?: number;
   latencySource?: number;
+  // Surface 零拷贝：显示端比解码端旧多少 / 显示帧从送进解码到上屏的耗时 /
+  // buffer 时间戳被当作系统单调时钟时显示缓冲的年龄（毫秒）。无样本时 avg/p95
+  // 为 0，样本数说明哪一组有效。
+  displayBehindMsAvg?: number;
+  displayBehindMsP95?: number;
+  displayBehindMsSamples?: number;
+  submitToShowMsAvg?: number;
+  submitToShowMsP95?: number;
+  submitToShowMsSamples?: number;
+  bufferAgeMsAvg?: number;
+  bufferAgeMsP95?: number;
+  bufferAgeMsSamples?: number;
+  tsUninterpreted?: number;
+  tsDiscarded?: number;
+  // 本 5 秒窗口内为追到最新帧而消费、但没有上屏的旧帧数（仅 Surface 零拷贝）。
+  // 一次醒来排空平台队列时，除最后一帧外都计入；Buffer 模式恒为 0。
+  displayDrainedFrames?: number;
+  // 主机/客户端时钟偏移估计值本身（毫秒，滑动最小值）与本窗口
+  // (receiveTimeUs - presentationTimeUs) 的新增样本均值（毫秒）。窗口没有
+  // 样本时省略。绝对值依赖主机以流开始为零点的时间戳，只有同一流内随时间
+  // 的变化有意义。
+  hostClockOffsetMs?: number;
+  rxMinusPtsMsAvg?: number;
   perfWindowMs?: number;
   // Sunshine network RTT estimate (milliseconds, sampled every 5 s).
   rttMsAvg?: number;

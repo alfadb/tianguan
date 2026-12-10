@@ -85,6 +85,21 @@ std::string renderStats(const std::string& sessionId);
 //                  presentationTimeUs 用客户端估计的主机/客户端时钟偏移换算到
 //                  客户端时钟）；主机 PTS 无效或结果异常时退化为 receiveToSwap
 //                  （swap 返回 - 首包接收时刻），latencySource 标明用的哪一个。
+//   displayBehindMs 仅 Surface 源：最近解码帧的 PTS 减去「刚显示的那一帧」的
+//                  PTS（µs → ms），即显示端比解码端旧多少；需要下面
+//                  submitToShow 的 PTS 回查成功才采样。
+//   submitToShowMs  仅 Surface 源：swap 返回时刻 - 显示帧送入解码器的时刻。
+//                  OH_NativeImage_GetTimestamp 返回的是输入 PTS（µs，真机核实，
+//                  见 render.cxx），按它回查推送记录；回查成功才采样。
+//   bufferAgeMs     仅 Surface 源：回查不到、但时间戳被识别为 steady_clock 微秒
+//                  （[现在-60s, 现在+1s]）时的回退口径：swap 返回时刻 - 时间戳
+//                  （即显示缓冲的年龄）。
+// 以上三组各自带 *Samples 样本数；窗口无样本时 avg/p95 为 0。tsUninterpreted
+// 是「时间戳没能解释成 PTS、走了 bufferAge 路径」的样本数，tsDiscarded 是
+// |值| > 2000 ms 或符号异常被丢弃的样本数。
+//   framesDroppedByDrain  仅 Surface 源：本 5 秒窗口内为追到最新帧而消费、但没有
+//                  上屏的旧帧数（一次醒来排空平台队列时，除最后一帧外都计入）。
+//                  正常情况下每批通常只多 0~1 帧；它持续增长说明滞后正在被排空。
 struct RenderFramePerf {
   RenderFramePerf()
       : outFps(0.0),
@@ -99,6 +114,18 @@ struct RenderFramePerf {
         receiveToSwapAvgMs(0.0),
         receiveToSwapP95Ms(0.0),
         latencySource(0),
+        displayBehindMsAvg(0.0),
+        displayBehindMsP95(0.0),
+        submitToShowMsAvg(0.0),
+        submitToShowMsP95(0.0),
+        bufferAgeMsAvg(0.0),
+        bufferAgeMsP95(0.0),
+        displayBehindSamples(0),
+        submitToShowSamples(0),
+        bufferAgeSamples(0),
+        tsUninterpreted(0),
+        tsDiscarded(0),
+        framesDroppedByDrain(0),
         windowMs(0) {}
   double outFps;
   double lagAvgMs;
@@ -112,6 +139,18 @@ struct RenderFramePerf {
   double receiveToSwapAvgMs;
   double receiveToSwapP95Ms;
   int latencySource;           // 0 = 无样本, 1 = presentationTimeUs, 2 = receiveTimeUs
+  double displayBehindMsAvg;
+  double displayBehindMsP95;
+  double submitToShowMsAvg;
+  double submitToShowMsP95;
+  double bufferAgeMsAvg;
+  double bufferAgeMsP95;
+  unsigned long long displayBehindSamples;
+  unsigned long long submitToShowSamples;
+  unsigned long long bufferAgeSamples;
+  unsigned long long tsUninterpreted;
+  unsigned long long tsDiscarded;
+  unsigned long long framesDroppedByDrain;  // 仅 Surface：本窗口跳到最新帧时跳过的旧帧
   unsigned long long windowMs;  // 0 = 还没有发布过
 };
 RenderFramePerf renderFramePerf();

@@ -175,7 +175,14 @@ struct PerfMetricWindow {
 class VideoPerfAggregator {
  public:
   VideoPerfAggregator()
-      : windowStartUs_(0), inFrames_(0), decFrames_(0), droppedUnits_(0) {}
+      : windowStartUs_(0),
+        inFrames_(0),
+        decFrames_(0),
+        droppedUnits_(0),
+        latestOffsetUs_(0),
+        latestOffsetValid_(false),
+        rxMinusPtsSumUs_(0),
+        rxMinusPtsSamples_(0) {}
 
   void reset() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -183,6 +190,10 @@ class VideoPerfAggregator {
     inFrames_ = 0;
     decFrames_ = 0;
     droppedUnits_ = 0;
+    latestOffsetUs_ = 0;
+    latestOffsetValid_ = false;
+    rxMinusPtsSumUs_ = 0;
+    rxMinusPtsSamples_ = 0;
     netToSubmit_.reset();
     submitToOutput_.reset();
     convert_.reset();
@@ -225,6 +236,20 @@ class VideoPerfAggregator {
     rotateLocked(monotonicMicros());
     commit_.add(us);
   }
+  // 主机/客户端时钟偏移估计值本身（不是用它换算出来的 captureToSwap）。每个
+  // 解码输出帧更新一次「当前值」；只有 PTS 与 receiveTimeUs 都有效时再把它作为
+  // 本窗口的一个新增样本累计。窗口结算时把当前值与本窗口样本均值发布出去。
+  void noteClockOffset(long long currentOffsetUs, bool offsetValid, long long sampleUs,
+                       bool haveSample) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rotateLocked(monotonicMicros());
+    latestOffsetUs_ = currentOffsetUs;
+    latestOffsetValid_ = offsetValid;
+    if (haveSample) {
+      rxMinusPtsSumUs_ += sampleUs;
+      ++rxMinusPtsSamples_;
+    }
+  }
 
   SunshineVideoPerf snapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -256,6 +281,15 @@ class VideoPerfAggregator {
     out.convertP95Ms = convert_.p95Ms();
     out.commitAvgMs = commit_.avgMs();
     out.commitP95Ms = commit_.p95Ms();
+    out.hostClockOffsetValid = latestOffsetValid_;
+    out.hostClockOffsetMs =
+        latestOffsetValid_ ? static_cast<double>(latestOffsetUs_) / 1000.0 : 0.0;
+    out.rxMinusPtsSamples = rxMinusPtsSamples_;
+    out.rxMinusPtsMsAvg =
+        rxMinusPtsSamples_ != 0
+            ? static_cast<double>(rxMinusPtsSumUs_) /
+                  static_cast<double>(rxMinusPtsSamples_) / 1000.0
+            : 0.0;
     last_ = out;
     windowStartUs_ = nowUs;
     inFrames_ = 0;
@@ -265,6 +299,8 @@ class VideoPerfAggregator {
     submitToOutput_.reset();
     convert_.reset();
     commit_.reset();
+    rxMinusPtsSumUs_ = 0;
+    rxMinusPtsSamples_ = 0;
   }
 
   std::mutex mutex_;
@@ -272,6 +308,10 @@ class VideoPerfAggregator {
   uint64_t inFrames_;
   uint64_t decFrames_;
   uint64_t droppedUnits_;
+  long long latestOffsetUs_;
+  bool latestOffsetValid_;
+  long long rxMinusPtsSumUs_;
+  uint64_t rxMinusPtsSamples_;
   PerfMetricWindow netToSubmit_;
   PerfMetricWindow submitToOutput_;
   PerfMetricWindow convert_;
@@ -295,6 +335,28 @@ std::mutex g_frameTimingMutex;
 SunshineFrameTiming g_latestFrameTiming;
 std::deque<long long> g_frameClockOffsets;  // receiveTimeUs - presentationTimeUs（可负）
 
+// 输入推送时刻的有界历史，供 sunshineSubmitTimeForPts() 按 PTS 查询。渲染线程
+// 拿到的是「已经显示出来的那一帧」的时间戳，而 pendingSubmits_ 在解码输出时就会
+// 把该帧的记录删掉（配对 submitToOutput），所以这里在推送处另记一份同样有界的
+// 历史（与 pendingSubmits_ 同上限，最旧的被覆盖），只多保留一个固定的窗口。
+// 与 g_frameTimingMutex 分开，查询方只拿这一把锁。
+const size_t kSubmitHistoryEntries = 240;
+std::mutex g_submitHistoryMutex;
+struct SubmitHistoryEntry {
+  SubmitHistoryEntry() : ptsUs(0), submitUs(0) {}
+  SubmitHistoryEntry(long long pts, long long submit) : ptsUs(pts), submitUs(submit) {}
+  long long ptsUs;
+  long long submitUs;
+};
+std::deque<SubmitHistoryEntry> g_submitHistory;
+
+void noteSubmitHistory(long long ptsUs, long long submitUs) {
+  if (ptsUs == 0) return;
+  std::lock_guard<std::mutex> lock(g_submitHistoryMutex);
+  g_submitHistory.push_back(SubmitHistoryEntry(ptsUs, submitUs));
+  while (g_submitHistory.size() > kSubmitHistoryEntries) g_submitHistory.pop_front();
+}
+
 void resetFrameTimingLocked() {
   g_frameClockOffsets.clear();
   g_latestFrameTiming = SunshineFrameTiming();
@@ -317,22 +379,32 @@ void noteFrameTiming(long long presentationTimeUs, long long receiveTimeUs) {
   timing.presentationTimeUs = presentationTimeUs;
   timing.receiveTimeUs = receiveTimeUs;
   timing.notedAtUs = static_cast<long long>(LiGetMicroseconds());
-  std::lock_guard<std::mutex> lock(g_frameTimingMutex);
-  if (presentationTimeUs != 0 && receiveTimeUs != 0) {
-    const long long candidate = receiveTimeUs - presentationTimeUs;
-    g_frameClockOffsets.push_back(candidate);
-    while (g_frameClockOffsets.size() > kFrameClockOffsetSamples)
-      g_frameClockOffsets.pop_front();
-    timing.hostToClientOffsetUs = currentClockOffsetLocked();
-    timing.offsetValid = true;
-    timing.valid = true;
-  } else {
-    // 主机 PTS 无效（0）：只留 receiveTimeUs，渲染线程会退化成 receiveToSwap。
-    timing.offsetValid = !g_frameClockOffsets.empty();
-    if (timing.offsetValid) timing.hostToClientOffsetUs = currentClockOffsetLocked();
-    timing.valid = receiveTimeUs != 0;
+  bool haveOffsetSample = false;
+  long long offsetSampleUs = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_frameTimingMutex);
+    if (presentationTimeUs != 0 && receiveTimeUs != 0) {
+      const long long candidate = receiveTimeUs - presentationTimeUs;
+      g_frameClockOffsets.push_back(candidate);
+      while (g_frameClockOffsets.size() > kFrameClockOffsetSamples)
+        g_frameClockOffsets.pop_front();
+      timing.hostToClientOffsetUs = currentClockOffsetLocked();
+      timing.offsetValid = true;
+      timing.valid = true;
+      haveOffsetSample = true;
+      offsetSampleUs = candidate;
+    } else {
+      // 主机 PTS 无效（0）：只留 receiveTimeUs，渲染线程会退化成 receiveToSwap。
+      timing.offsetValid = !g_frameClockOffsets.empty();
+      if (timing.offsetValid) timing.hostToClientOffsetUs = currentClockOffsetLocked();
+      timing.valid = receiveTimeUs != 0;
+    }
+    g_latestFrameTiming = timing;
   }
-  g_latestFrameTiming = timing;
+  // 偏移估计值本身也交给 5 秒窗口（hostClockOffsetMs / rxMinusPtsMsAvg）。
+  // 注意这里已经放开 g_frameTimingMutex，避免与聚合器锁形成反向嵌套。
+  g_videoPerf.noteClockOffset(timing.hostToClientOffsetUs, timing.offsetValid,
+                              offsetSampleUs, haveOffsetSample);
 }
 
 // 有界输入队列的深度：解码器自己还有若干在途 buffer，超过这个数再攒只会增加
@@ -533,6 +605,9 @@ class AvCodecVideoSink : public SunshineVideoSink {
     {
       std::lock_guard<std::mutex> lock(g_frameTimingMutex);
       resetFrameTimingLocked();
+      // 上一代连接的推送时刻对新的 PTS 时间基没有意义，一并清掉。
+      std::lock_guard<std::mutex> historyLock(g_submitHistoryMutex);
+      g_submitHistory.clear();
     }
     OH_AVErrCode result = OH_VideoDecoder_Start(codec);
     if (result != AV_ERR_OK) {
@@ -902,6 +977,9 @@ class AvCodecVideoSink : public SunshineVideoSink {
       pendingSubmits_.push_back(PendingSubmit(unit.ptsUs, submitUs, unit.receiveTimeUs));
       while (pendingSubmits_.size() > kMaxPendingSubmits) pendingSubmits_.pop_front();
     }
+    // 渲染线程解释「已显示帧」时间戳时要按 PTS 反查这一帧的推送时刻；输出回调
+    // 会删掉 pendingSubmits_ 里的配对记录，所以在推送处另记一份有界历史。
+    noteSubmitHistory(unit.ptsUs, static_cast<long long>(submitUs));
     return InputSlotResult::Submitted;
   }
 
@@ -1412,6 +1490,19 @@ SunshineVideoPerf sunshineVideoPerf() {
 SunshineFrameTiming sunshineLatestFrameTiming() {
   std::lock_guard<std::mutex> lock(g_frameTimingMutex);
   return g_latestFrameTiming;
+}
+
+bool sunshineSubmitTimeForPts(long long ptsUs, long long* submitTimeUs) {
+  if (ptsUs == 0 || submitTimeUs == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_submitHistoryMutex);
+  // 从最新往回找：同一 PTS 若在历史里重复出现，最近一次推送才是这一帧。
+  for (std::deque<SubmitHistoryEntry>::const_reverse_iterator it = g_submitHistory.rbegin();
+       it != g_submitHistory.rend(); ++it) {
+    if (it->ptsUs != ptsUs) continue;
+    *submitTimeUs = it->submitUs;
+    return true;
+  }
+  return false;
 }
 
 }  // namespace tianguan

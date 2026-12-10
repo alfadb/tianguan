@@ -4228,7 +4228,7 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   if (state->protocol == "sunshine" && phase == PhaseConnected) {
     const tianguan::SunshineVideoPerf video = tianguan::sunshineVideoPerf();
     const tianguan::RenderFramePerf render = tianguan::renderFramePerf();
-    char numbers[512];
+    char numbers[1024];
     std::snprintf(numbers, sizeof(numbers),
                   "\"inFps\":%.1f,\"decFps\":%.1f,\"outFps\":%.1f,"
                   "\"lagMsAvg\":%.2f,\"lagMsP95\":%.2f,"
@@ -4236,17 +4236,46 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
                   "\"netToSubmitMsAvg\":%.2f,\"submitToOutputMsAvg\":%.2f,"
                   "\"captureToSwapMsAvg\":%.2f,\"captureToSwapMsP95\":%.2f,"
                   "\"receiveToSwapMsAvg\":%.2f,\"latencySource\":%d,"
+                  "\"displayBehindMsAvg\":%.2f,\"displayBehindMsP95\":%.2f,"
+                  "\"displayBehindMsSamples\":%llu,"
+                  "\"submitToShowMsAvg\":%.2f,\"submitToShowMsP95\":%.2f,"
+                  "\"submitToShowMsSamples\":%llu,"
+                  "\"bufferAgeMsAvg\":%.2f,\"bufferAgeMsP95\":%.2f,"
+                  "\"bufferAgeMsSamples\":%llu,"
+                  "\"tsUninterpreted\":%llu,\"tsDiscarded\":%llu,"
+                  "\"displayDrainedFrames\":%llu,"
                   "\"perfWindowMs\":%llu",
                   video.inFps, video.decFps, render.outFps, render.lagAvgMs,
                   render.lagP95Ms, video.convertAvgMs, video.commitAvgMs,
                   video.netToSubmitAvgMs, video.submitToOutputAvgMs,
                   render.captureToSwapAvgMs, render.captureToSwapP95Ms,
-                  render.receiveToSwapAvgMs, render.latencySource, video.windowMs);
+                  render.receiveToSwapAvgMs, render.latencySource,
+                  render.displayBehindMsAvg, render.displayBehindMsP95,
+                  render.displayBehindSamples, render.submitToShowMsAvg,
+                  render.submitToShowMsP95, render.submitToShowSamples,
+                  render.bufferAgeMsAvg, render.bufferAgeMsP95,
+                  render.bufferAgeSamples, render.tsUninterpreted,
+                  render.tsDiscarded, render.framesDroppedByDrain, video.windowMs);
     // 网络 RTT（common-c ENet 统计，后端输入线程每 5 秒采样）：和视频链路分段
     // 耗时放在同一个 perf 对象里，便于区分「鼠标传递延迟」与「画面延迟」。
     unsigned int rttAvg = 0;
     unsigned int rttMin = 0;
     perfExtra = std::string(numbers);
+    // 主机/客户端时钟偏移估计值本身与本窗口 (receiveTimeUs - presentationTimeUs)
+    // 的新增样本均值：窗口还没有样本时整段省略（可选字段）。绝对值没有意义，
+    // 只有同一条流内随时间的变化有意义（主机时间戳以流开始为零点）。
+    if (video.hostClockOffsetValid) {
+      char offsetNumbers[96];
+      std::snprintf(offsetNumbers, sizeof(offsetNumbers),
+                    ",\"hostClockOffsetMs\":%.1f", video.hostClockOffsetMs);
+      perfExtra += offsetNumbers;
+    }
+    if (video.rxMinusPtsSamples != 0) {
+      char rxPtsNumbers[96];
+      std::snprintf(rxPtsNumbers, sizeof(rxPtsNumbers),
+                    ",\"rxMinusPtsMsAvg\":%.1f", video.rxMinusPtsMsAvg);
+      perfExtra += rxPtsNumbers;
+    }
     if (tianguan::sunshineRttStatus(&rttAvg, &rttMin)) {
       char rttNumbers[96];
       std::snprintf(rttNumbers, sizeof(rttNumbers),

@@ -113,7 +113,11 @@ struct SunshineVideoPerf {
         convertAvgMs(0.0),
         convertP95Ms(0.0),
         commitAvgMs(0.0),
-        commitP95Ms(0.0) {}
+        commitP95Ms(0.0),
+        hostClockOffsetMs(0.0),
+        hostClockOffsetValid(false),
+        rxMinusPtsMsAvg(0.0),
+        rxMinusPtsSamples(0) {}
   unsigned long long windowMs;      // 窗口实际长度（0 = 还没有完整窗口）
   unsigned long long inFrames;      // 窗口内 submitDecodeUnit 调用数
   unsigned long long decFrames;     // 窗口内解码输出并提交给宿主的帧数
@@ -124,6 +128,16 @@ struct SunshineVideoPerf {
   double submitToOutputAvgMs, submitToOutputP95Ms;
   double convertAvgMs, convertP95Ms;
   double commitAvgMs, commitP95Ms;
+  // 主机/客户端时钟偏移估计值本身：hostToClientOffsetUs 在窗口结算时的值
+  // （毫秒）。它取最近 240 帧 (receiveTimeUs - presentationTimeUs) 的滑动最小值；
+  // 这个最小值会把整条链路上均匀增大的延迟抵消掉，所以单独暴露它，用来看它是否
+  // 随会话时间变大。hostClockOffsetValid=false 表示还没有任何配对样本。
+  double hostClockOffsetMs;
+  bool hostClockOffsetValid;
+  // 本窗口新增的 (receiveTimeUs - presentationTimeUs) 样本均值（毫秒），窗口结算
+  // 后清零；rxMinusPtsSamples 是本窗口的样本数（0 时均值无意义）。
+  double rxMinusPtsMsAvg;
+  unsigned long long rxMinusPtsSamples;
 };
 
 // 最近一个完整 5 秒窗口的耗时快照；没有连接或还没到 5 秒时全 0。
@@ -163,5 +177,13 @@ struct SunshineFrameTiming {
   bool valid;        // presentationTimeUs 与 receiveTimeUs 都非 0
 };
 SunshineFrameTiming sunshineLatestFrameTiming();
+
+// 按 PTS（µs）查该帧送进解码器的客户端单调时钟时刻（microseconds，
+// LiGetMicroseconds() 同源）。线程安全、只读，供渲染线程在 Surface 零拷贝模式下
+// 解释 OH_NativeImage_GetTimestamp 拿到的「已显示 buffer」时间戳：能查到就说明时间戳
+// 是输入 PTS，查不到才考虑它是不是系统单调时钟。查询复用输入下发的有界记录（与
+// pendingSubmits_ 同一个上限，最旧的被覆盖），不会无界增长。查不到返回 false，
+// *submitTimeUs 保持原值。
+bool sunshineSubmitTimeForPts(long long ptsUs, long long* submitTimeUs);
 
 }  // namespace tianguan

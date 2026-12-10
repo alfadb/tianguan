@@ -151,6 +151,13 @@ const USE_GL_RENDER: boolean = true;
 // renderer pulls frames itself), so it only watches status/cursor/clipboard;
 // the Canvas path keeps its historical 30 ms frame cadence.
 const POLL_INTERVAL_MS: number = USE_GL_RENDER ? 250 : 30;
+// UI input-lag probe (diagnostics only): mouse delivery latency, summarised in
+// one WARN line per 5 s window (see Remote.probeInputLag). Nothing is logged
+// per event and no pointer handling depends on it.
+const UI_LAG_WINDOW_MS: number = 5000;
+// p95 uses at most this many samples per window (the first ones); avg, min,
+// max and the sample count use every event. Bounded so the array never grows.
+const UI_LAG_P95_SAMPLES: number = 200;
 // Minimum baseline age (ms) for the info panel's byte-rate differencing window:
 // rates refresh on the first status poll at least this far past the baseline.
 const PERF_RATE_WINDOW_MS: number = 1000;
@@ -958,6 +965,12 @@ struct Remote {
   @State private infoPanelRttMs: number = 0;
   @State private infoPanelVideoSeen: boolean = false;
   @State private infoPanelRttSeen: boolean = false;
+  // 「画面延迟」: 抓屏到上屏（captureToSwapMsAvg）+ 显示端落后量
+  // （displayBehindMsAvg，Buffer 回退没有，按 0 计）四舍五入后的整数毫秒。
+  // displaySeen mirrors perf.captureToSwapMsAvg of the LATEST status: the row
+  // renders only while it is a number, so VNC / RDP keeps its original rows.
+  @State private infoPanelDisplayMs: number = 0;
+  @State private infoPanelDisplaySeen: boolean = false;
   // Differencing baseline for the rates above (plain fields: writes here are
   // invisible to the UI). perfBaseVideoBytes < 0 = no baseline yet; a byte
   // regression (a reconnect zeroes the Sunshine counters) only re-arms it.
@@ -1132,6 +1145,16 @@ struct Remote {
   private lastMouseEventMs: number = 0;
   private lastMouseX: number = -1;
   private lastMouseY: number = -1;
+  // --- UI input-lag probe (diagnostics only) ------------------------------
+  // Mouse delivery latency: event.timestamp (ns since system start) against
+  // systemDateTime.getUptime(ACTIVE, true) (ns, same monotonic boot clock).
+  // One WARN line per 5 s window; no string is built per event.
+  private uiLagWindowStartMs: number = 0;
+  private uiLagCount: number = 0;
+  private uiLagSumMs: number = 0;
+  private uiLagMinMs: number = 0;
+  private uiLagMaxMs: number = 0;
+  private uiLagSamples: number[] = [];
   // --- Rendering timings -------------------------------------------------
   // Rolling accumulators (microseconds / counts). A summary is logged every
   // 2 s; nothing is allocated per frame and no timing call changes behaviour.
@@ -4944,6 +4967,9 @@ struct Remote {
       this.perfOnceMax = onceUs;
     }
     this.maybeLogPerf();
+    // The UI-lag window must also close while no mouse event arrives; the
+    // guard inside keeps the page hidden / detached session silent.
+    this.flushUiLagIfDue();
   }
 
   private pollOnce(): void {
@@ -5097,6 +5123,102 @@ struct Remote {
     this.perfApplyingSkips = 0;
     this.perfAppliedFrames = 0;
     this.perfFullFrames = 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // UI input-lag probe (diagnostics only).
+  //
+  // Blind spot: the native queue stamps queuedAtUs, so the "system produced the
+  // event -> ArkTS handler ran" part of a pointer event was never measured.
+  // event.timestamp is the event's own stamp in ns since system start
+  // (BaseEvent.timestamp, common.d.ts) and
+  // systemDateTime.getUptime(TimeType.ACTIVE, true) is the same monotonic boot
+  // clock in ns (the repo already times frame segments with it, see nowUs()),
+  // so their difference is that delay. Per event: one syscall, a few arithmetic
+  // operations and one array push; the string is built only when a window
+  // closes, so the pointer path itself stays allocation-free.
+  // -------------------------------------------------------------------------
+  private probeInputLag(event: MouseEvent): void {
+    const stampNs = event.timestamp;
+    // Hidden page / dead session: no sampling, no output. Dropping the open
+    // window stops a later resume from reporting one that spans the gap.
+    if (!this.pageVisible || this.disposed ||
+        this.lastState !== SESSION_STATE_CONNECTED || !(stampNs > 0)) {
+      this.resetUiLagWindow();
+      return;
+    }
+    let lagMs = 0;
+    try {
+      const nowNs = systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true);
+      lagMs = (nowNs - stampNs) / 1e6;
+    } catch (error) {
+      // Timing must never break the pointer path: drop this sample instead.
+      return;
+    }
+    if (!(lagMs >= 0)) {
+      // A stamp on a different clock base would show as a negative lag; never
+      // let that poison min/avg.
+      return;
+    }
+    const nowMs = Date.now();
+    if (this.uiLagWindowStartMs === 0) {
+      this.uiLagWindowStartMs = nowMs;
+    }
+    this.uiLagCount += 1;
+    this.uiLagSumMs += lagMs;
+    if (this.uiLagCount === 1 || lagMs < this.uiLagMinMs) {
+      this.uiLagMinMs = lagMs;
+    }
+    if (lagMs > this.uiLagMaxMs) {
+      this.uiLagMaxMs = lagMs;
+    }
+    if (this.uiLagSamples.length < UI_LAG_P95_SAMPLES) {
+      this.uiLagSamples.push(lagMs);
+    }
+    this.flushUiLagIfDue();
+  }
+
+  private resetUiLagWindow(): void {
+    this.uiLagWindowStartMs = 0;
+    this.uiLagCount = 0;
+    this.uiLagSumMs = 0;
+    this.uiLagMinMs = 0;
+    this.uiLagMaxMs = 0;
+    if (this.uiLagSamples.length > 0) {
+      this.uiLagSamples = [];
+    }
+  }
+
+  /**
+   * Closes the 5 s window (when due) and logs one WARN line. Called from the
+   * pointer handler and from poll(), so the line still appears after the mouse
+   * stops moving and its cadence matches the native "sunshine perf" lines.
+   */
+  private flushUiLagIfDue(): void {
+    const count = this.uiLagCount;
+    if (count === 0 || this.uiLagWindowStartMs === 0) {
+      return;
+    }
+    if (Date.now() - this.uiLagWindowStartMs < UI_LAG_WINDOW_MS) {
+      return;
+    }
+    if (this.pageVisible && !this.disposed &&
+        this.lastState === SESSION_STATE_CONNECTED) {
+      const samples = this.uiLagSamples;
+      samples.sort((a: number, b: number): number => a - b);
+      let p95 = 0;
+      if (samples.length > 0) {
+        const index = Math.min(samples.length - 1, Math.ceil(samples.length * 0.95) - 1);
+        p95 = samples[index];
+      }
+      const line = 'sunshine ui: uiLag=' + (this.uiLagSumMs / count).toFixed(1) +
+        '/' + p95.toFixed(1) +
+        ' (min=' + this.uiLagMinMs.toFixed(1) +
+        ' max=' + this.uiLagMaxMs.toFixed(1) +
+        ') ms samples=' + count;
+      hilog.warn(DOMAIN, TAG, '%{public}s', line);
+    }
+    this.resetUiLagWindow();
   }
 
   // -------------------------------------------------------------------------
@@ -7152,11 +7274,20 @@ struct Remote {
   private sampleInfoPanelPerf(perf: SessionPerfInfo | undefined): void {
     this.infoPanelVideoSeen = perf !== undefined && perf.videoBytes !== undefined;
     this.infoPanelRttSeen = perf !== undefined && perf.rttMsAvg !== undefined;
+    this.infoPanelDisplaySeen = perf !== undefined && perf.captureToSwapMsAvg !== undefined;
     if (perf === undefined) {
       return;
     }
     if (perf.rttMsAvg !== undefined) {
       this.infoPanelRttMs = Math.round(perf.rttMsAvg);
+    }
+    // 「画面延迟」: 抓屏到上屏 + 显示端落后量。displayBehindMsAvg only exists in
+    // the Surface zero-copy path, so the Buffer fallback counts it as 0.
+    const captureToSwapMs = perf.captureToSwapMsAvg;
+    if (captureToSwapMs !== undefined) {
+      const displayBehindMs = perf.displayBehindMsAvg;
+      this.infoPanelDisplayMs = Math.round(captureToSwapMs +
+        (displayBehindMs !== undefined ? displayBehindMs : 0));
     }
     const videoBytes = perf.videoBytes;
     if (videoBytes === undefined) {
@@ -7226,6 +7357,11 @@ struct Remote {
     if (this.infoPanelRttSeen) {
       lines.push(label('延迟') + this.infoPanelRttText());
     }
+    // 「画面延迟」: only while the latest perf carried captureToSwapMsAvg
+    // (Sunshine + connected), so VNC / RDP never gets the row.
+    if (this.infoPanelDisplaySeen) {
+      lines.push(label('画面延迟') + this.infoPanelDisplayText());
+    }
     return lines.join('\n');
   }
 
@@ -7241,6 +7377,10 @@ struct Remote {
 
   private infoPanelRttText(): string {
     return String(this.infoPanelRttMs) + ' ms';
+  }
+
+  private infoPanelDisplayText(): string {
+    return String(this.infoPanelDisplayMs) + ' ms';
   }
 
   private infoPanelLocalText(): string {
@@ -7832,6 +7972,10 @@ struct Remote {
             }
           })
           .onMouse((event: MouseEvent) => {
+            // UI-lag probe: read the event's own stamp first. It only counts
+            // (and closes a window at most every 5 s); the pointer path below
+            // is untouched.
+            this.probeInputLag(event);
             // Raw gamepad probe: mouse press / release only (prefix mouse).
             this.logGamepadMouse(event);
             if (!this.hasMouse) {

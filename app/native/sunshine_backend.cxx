@@ -95,6 +95,12 @@ void logDebug(const std::string& line) {
 #endif
 }
 
+// common-c 里少数「已经在掉帧/积压」的提示（单帧耗时超过 10 ms、队列满）默认
+// 只是 DEBUG，按默认日志级别看不到；把它们升成 WARN，但每秒最多一条，避免长
+// 会话里刷屏。其余消息保持原来的 DEBUG。
+std::mutex g_moonlightWarnMutex;
+unsigned long long g_moonlightWarnLastMs = 0;
+
 std::string formatText(const char* format, ...) {
   char buffer[512];
   va_list args;
@@ -936,7 +942,23 @@ void logMessageCallback(const char* format, ...) {
   std::string line(message);
   while (!line.empty() && (line[line.size() - 1] == '\n' || line[line.size() - 1] == '\r'))
     line.resize(line.size() - 1);
-  if (!line.empty()) logDebug("moonlight: " + line);
+  if (line.empty()) return;
+  const bool noteworthy = line.find("took over 10 ms") != std::string::npos ||
+                          line.find("queue reached maximum") != std::string::npos;
+  if (!noteworthy) {
+    logDebug("moonlight: " + line);
+    return;
+  }
+  const unsigned long long now = monotonicMillis();
+  bool allowed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_moonlightWarnMutex);
+    if (g_moonlightWarnLastMs == 0 || now - g_moonlightWarnLastMs >= 1000) {
+      g_moonlightWarnLastMs = now;
+      allowed = true;
+    }
+  }
+  if (allowed) logWarn("moonlight: " + line);
 }
 
 void setHdrModeCallback(bool hdrEnabled) {
@@ -2401,14 +2423,43 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
           // 两边都是进程级只读快照，读它不阻塞解码或渲染线程。
           const SunshineVideoPerf videoPerf = sunshineVideoPerf();
           const RenderFramePerf renderPerf = renderFramePerf();
+          // 主机/客户端时钟偏移估计值本身：滑动最小值会把整条链路上均匀增大的
+          // 延迟抵消掉（captureToSwap 因此可能一直很小），所以把它和本窗口
+          // (receiveTimeUs - presentationTimeUs) 的新增样本均值单独打出来，
+          // 看它是否随会话时间变大。绝对值没有意义（主机时间戳以流开始为零点），
+          // 只有同一条流内随时间的变化有意义。
+          const std::string offsetText =
+              videoPerf.hostClockOffsetValid
+                  ? formatText("%.1f", videoPerf.hostClockOffsetMs)
+                  : std::string("n/a");
+          const std::string rxPtsText =
+              videoPerf.rxMinusPtsSamples != 0
+                  ? formatText("%.1f", videoPerf.rxMinusPtsMsAvg)
+                  : std::string("n/a");
+          // 显示帧年龄：有 PTS 回查样本时打 behind/submitToShow，只有单调时钟
+          // 解释时打 bufAge；都没有写 n/a。
+          std::string displayAgeText;
+          if (renderPerf.submitToShowSamples != 0) {
+            displayAgeText = formatText(
+                "behind=%.1f/%.1f submitToShow=%.1f/%.1f",
+                renderPerf.displayBehindMsAvg, renderPerf.displayBehindMsP95,
+                renderPerf.submitToShowMsAvg, renderPerf.submitToShowMsP95);
+          } else if (renderPerf.bufferAgeSamples != 0) {
+            displayAgeText =
+                formatText("bufAge=%.1f/%.1f", renderPerf.bufferAgeMsAvg,
+                           renderPerf.bufferAgeMsP95);
+          } else {
+            displayAgeText = "n/a";
+          }
           logWarn(formatText(
               "sunshine perf: rtt=%s inputLag=%.2f/%.2f "
               "in=%.1ffps dec=%.1ffps out=%.1ffps "
               "netToSubmit=%.1f/%.1f submitToOutput=%.1f/%.1f convert=%.1f/%.1f "
               "commit=%.1f/%.1f lag=%.1f/%.1f swap=%.1f/%.1f surface=%.1f/%.1f "
               "captureToSwap=%.1f/%.1f receiveToSwap=%.1f/%.1f "
+              "offset=%s rxPts=%s %s "
               "(avg/p95 ms, latency=%s, window=%llums, dropped=%llu, "
-              "sendCalls=%llu sendFail=%llu%s)",
+              "drained=%llu, sendCalls=%llu sendFail=%llu%s)",
               rttText.c_str(), inputStats.avgMs, inputStats.p95Ms,
               videoPerf.inFps, videoPerf.decFps, renderPerf.outFps,
               videoPerf.netToSubmitAvgMs, videoPerf.netToSubmitP95Ms,
@@ -2421,9 +2472,11 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
               renderPerf.frameAvailableToSwapP95Ms, renderPerf.captureToSwapAvgMs,
               renderPerf.captureToSwapP95Ms, renderPerf.receiveToSwapAvgMs,
               renderPerf.receiveToSwapP95Ms,
+              offsetText.c_str(), rxPtsText.c_str(), displayAgeText.c_str(),
               renderPerf.latencySource == 1 ? "pts"
               : (renderPerf.latencySource == 2 ? "recv" : "none"),
-              videoPerf.windowMs, videoPerf.droppedUnits, inputStats.sendCalls,
+              videoPerf.windowMs, videoPerf.droppedUnits,
+              renderPerf.framesDroppedByDrain, inputStats.sendCalls,
               inputStats.sendFail,
               rttOk ? "" : ", rtt unavailable (ENet stats not ready yet)"));
           // 鼠标按键窗口汇总：真实按下/抬起、releaseEpoch/失焦合成的抬起、纯移动

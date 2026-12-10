@@ -46,6 +46,12 @@ const int kIdlePollMs = 4;
 // Present errors are retried a few times (a resize can transiently fail a
 // swap) before the thread gives up; ArkTS re-attaches when that happens.
 const int kMaxSwapFailures = 8;
+// 帧可用计数封顶：信号只需要知道「还有多少帧待取」，超过上限继续累加没有意义，
+// 还可能在长时间挂起后溢出。合并回调后最多 64 帧，够覆盖任何正常积压。
+const int kMaxPendingFrames = 64;
+// 一次醒来最多排空这么多帧：追上最新一帧的批量上限；超出部分放回计数，下一轮循环
+// 立即继续，避免异常积压时在单个循环里长时间占住渲染线程。
+const int kMaxDrainFramesPerWake = 8;
 // A surface that reports no usable geometry for this many polls (~1 s at the
 // idle cadence) is treated as dead; the renderer fails and ArkTS re-attaches.
 const int kMaxSurfaceQueryFailures = 250;
@@ -144,6 +150,10 @@ void LogLine(const char* line) {
   OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag, "%{public}s", line);
 }
 
+void LogWarn(const char* line) {
+  OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag, "%{public}s", line);
+}
+
 // Diagnostic summaries use DEBUG: they are periodic timings, not errors, and
 // must not spam the default log level. One-shot and error lines stay WARN.
 void LogDebug(const char* line) {
@@ -193,18 +203,28 @@ EGLDisplay AcquireSharedDisplay() {
 // OH_NativeImage owns a producer OHNativeWindow that the video decoder renders
 // into, and the consumer side that turns the newest buffer into an OES
 // external texture. Its frame-available callback runs on an internal thread:
-// it may only record the arrival time, flip a flag and wake the render thread
-// (calling GL or NativeImage from that callback is forbidden). The signal is
-// shared_ptr-owned by the Renderer and marked dead before the NativeImage is
-// destroyed, so a late callback can never touch a freed renderer.
+// it may only record the arrival time, bump a pending-frame counter and wake
+// the render thread (calling GL or NativeImage from that callback is
+// forbidden). The signal is shared_ptr-owned by the Renderer and marked dead
+// before the NativeImage is destroyed, so a late callback can never touch a
+// freed renderer.
+//
+// 滞后累积的机制：平台把已经到达的 buffer 按先进先出顺序交给
+// UpdateSurfaceImage，每调用一次只前进一帧；帧可用回调却是每帧一次。如果用一个
+// 布尔标志合并回调，两次回调只会消费一帧，旧帧就一直留在平台队列里；此后每来一帧
+// 仍然只消费一帧，滞后帧数只增不减（卡顿、帧突发、帧率切换都会加一帧），只有重建
+// 串流才清零。这就是「连得越久延迟越高，重连后恢复」。所以信号改成计数
+// （pendingFrames），渲染线程一次醒来把排队的帧全部取到最新，只绘制最后一帧。
 struct Renderer;  // forward declaration for the weak_ptr below
 
 struct ExternalFrameSignal {
-  ExternalFrameSignal() : alive(true), frameAvailable(false), lastFrameUs(0) {}
+  ExternalFrameSignal() : alive(true), lastFrameUs(0) {}
   std::mutex mutex;               // guards alive + owner
   bool alive;
   std::weak_ptr<Renderer> owner;  // set once the shared_ptr exists
-  std::atomic<bool> frameAvailable;
+  // 已到达但还没被 UpdateSurfaceImage 消费的帧数（封顶 kMaxPendingFrames）。
+  // 回调每帧 +1；渲染线程一次醒来整体取走，把「有没有帧」变成「还有多少帧」。
+  std::atomic<int> pendingFrames{0};
   std::atomic<long long> lastFrameUs;  // NowUs() at the callback
 };
 
@@ -370,14 +390,21 @@ void OnExternalFrameAvailable(void* context) {
   ExternalFrameSignal* signal = static_cast<ExternalFrameSignal*>(context);
   if (signal == nullptr) return;
   signal->lastFrameUs.store(NowUs());
-  signal->frameAvailable.store(true);
+  // 记「还有多少帧待取」而不是布尔值：平台队列是先进先出，每次
+  // UpdateSurfaceImage 只前进一帧，布尔会把连续回调合并成一次消费。CAS 循环在
+  // 封顶（kMaxPendingFrames）以内 +1，失败时 pending 已被更新为当前值。
+  int pending = signal->pendingFrames.load(std::memory_order_relaxed);
+  while (pending < kMaxPendingFrames &&
+         !signal->pendingFrames.compare_exchange_weak(
+             pending, pending + 1, std::memory_order_relaxed)) {
+  }
   std::shared_ptr<Renderer> owner;
   {
     std::lock_guard<std::mutex> lock(signal->mutex);
     if (!signal->alive) return;
     owner = signal->owner.lock();
   }
-  // notify_all does not need the renderer mutex; the loop re-checks the flag.
+  // notify_all does not need the renderer mutex; the loop re-checks the count.
   if (owner) owner->wake.notify_all();
 }
 
@@ -612,10 +639,21 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
   long long lastExternalLogMs = 0;
   long long externalPerfWindowStartUs = NowUs();
   long long externalPerfSwaps = 0;
+  // 本窗口内为追到最新帧而消费、但没有上屏的旧帧数（Surface 排空专用）。
+  long long externalDrainedFrames = 0;
   const std::shared_ptr<ExternalFrameSignal> frameSignal = renderer->frameSignal;
   FramePerfHistogram externalLag;          // 帧可用 -> UpdateSurfaceImage 完成
   FramePerfHistogram externalPickupSwap;   // UpdateSurfaceImage 完成 -> swap 返回
   FramePerfHistogram externalFrameToSwap;  // 帧可用 -> swap 返回
+  // 显示帧年龄（仅 Surface 源）：OH_NativeImage_GetTimestamp 给出刚消费的 buffer
+  // 的时间戳，swap 返回后再解释它。三种口径见 render.h 的 RenderFramePerf。
+  FramePerfHistogram externalDisplayBehind;
+  FramePerfHistogram externalSubmitToShow;
+  FramePerfHistogram externalBufferAge;
+  long long externalTsUninterpreted = 0;
+  long long externalAgeDiscarded = 0;
+  int externalTsWarnLines = 0;  // 每条流最开始的 3 帧各打一行 WARN 原始时间戳
+  int64_t shownBufferTsUs = 0;  // 本帧 UpdateSurfaceImage 成功后的 buffer 时间戳（PTS µs）
   // 端到端延迟（每次 swap 返回采样一次；VNC/RDP 没有新鲜的 Sunshine 帧时间戳，
   // 因此不会被计入）。captureToSwap 用主机抓屏时刻，拿不到时退化 receiveToSwap。
   FramePerfHistogram latencyCaptureToSwap;
@@ -1071,6 +1109,82 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
       if (receiveToSwap <= 2000000) latencyReceiveToSwap.add(receiveToSwap);
     }
   };
+  // 显示帧年龄采样（仅 Surface 零拷贝）：UpdateSurfaceImage 成功后
+  // OH_NativeImage_GetTimestamp 返回刚消费的那块 buffer 的时间戳。真机原始值
+  // 与 OHOS AVCodec 源码（multimedia_av_codec 的
+  // HDecoder::NotifySurfaceToRenderOutputBuffer 把 BufferFlushConfig.timestamp
+  // 直接设为解码单元的 pts；native_avbuffer_info.h 里 pts 的单位是微秒）一致：
+  // 它是**输入 PTS，单位微秒**，不是纳秒，也不是系统单调时钟。
+  //   a) 在输入推送记录里按这个 PTS 回查 → submitToShow = swap 返回 - 该帧推入
+  //      解码器的时刻（同一 steady_clock 微秒）；displayBehind = 最近解码帧 PTS -
+  //      刚显示帧 PTS（同一主机 RTP 时基的流内相对量，不需要主机/客户端偏移）。
+  //   b) 回查不到、但值落在 steady_clock 微秒的 [现在-60s, 现在+1s] → 该设备
+  //      给的是系统单调时钟；bufferAge = swap 返回 - 时间戳，作为回退口径保留。
+  // 两者都进与现有指标相同的 5 秒窗口 / 1 ms 直方图；|值| > 2000 ms 丢弃计数。
+  // 每条流前 3 帧把原始值、最新解码 PTS 与 GetTimestamp 可用性打到 WARN，默认
+  // 日志级别下也能诊断，不再需要临时开 DEBUG。
+  auto noteDisplayedFrameAge = [&](int64_t bufferTimestampUs) {
+    const long long swapUs = NowUs();
+    const long long tsUs = static_cast<long long>(bufferTimestampUs);
+    const tianguan::SunshineFrameTiming timing = tianguan::sunshineLatestFrameTiming();
+    bool submitKnown = false;
+#if defined(TIANGUAN_WITH_SUNSHINE)
+    // timing.notedAtUs 用的是 common-c 的 LiGetMicroseconds()（进程启动偏移的
+    // 单调时钟），不能和 steady_clock 的 swapUs 相减；新鲜度判断必须用同一时钟。
+    const long long commonNowUs = static_cast<long long>(LiGetMicroseconds());
+    long long submitUs = 0;
+    submitKnown =
+        bufferTimestampUs > 0 && tianguan::sunshineSubmitTimeForPts(tsUs, &submitUs);
+#endif
+    if (externalTsWarnLines < 3) {
+      ++externalTsWarnLines;
+      char line[448];
+      std::snprintf(line, sizeof(line),
+                    "session=%s displayed frame #%d: getTimestamp=%lld (us) "
+                    "getTimestampOk=%d submitLookup=%d latestDecodedPts=%lldus "
+                    "(offsetValid=%d)",
+                    renderer->sessionId.c_str(), externalTsWarnLines,
+                    static_cast<long long>(bufferTimestampUs),
+                    bufferTimestampUs > 0 ? 1 : 0, submitKnown ? 1 : 0,
+                    static_cast<long long>(timing.presentationTimeUs),
+                    timing.offsetValid ? 1 : 0);
+      LogWarn(line);
+    }
+    if (bufferTimestampUs <= 0) return;
+#if defined(TIANGUAN_WITH_SUNSHINE)
+    if (submitKnown) {
+      const long long submitToShowUs = swapUs - submitUs;
+      if (submitToShowUs < -2000000 || submitToShowUs > 2000000) {
+        ++externalAgeDiscarded;
+      } else {
+        externalSubmitToShow.add(submitToShowUs > 0 ? submitToShowUs : 0);
+      }
+      // 最近解码帧的 PTS 与显示帧 PTS 的差。快照超过 1 s 视为过期（别的会话/
+      // 上一代连接），不计样本；显示帧比最新解码还新（负值）属异常，丢弃计数。
+      if (timing.valid && timing.presentationTimeUs != 0 && timing.notedAtUs != 0 &&
+          commonNowUs >= timing.notedAtUs &&
+          commonNowUs - timing.notedAtUs <= 1000000) {
+        const long long behindUs = timing.presentationTimeUs - tsUs;
+        if (behindUs < 0 || behindUs > 2000000) {
+          ++externalAgeDiscarded;
+        } else {
+          externalDisplayBehind.add(behindUs);
+        }
+      }
+    } else if (tsUs >= swapUs - 60000000 && tsUs <= swapUs + 1000000) {
+      // 时间戳是 steady_clock 微秒：它表示这块 buffer 被生产（显示）的时刻。
+      ++externalTsUninterpreted;
+      const long long bufferAgeUs = swapUs - tsUs;
+      if (bufferAgeUs < -2000000 || bufferAgeUs > 2000000) {
+        ++externalAgeDiscarded;
+      } else {
+        externalBufferAge.add(bufferAgeUs > 0 ? bufferAgeUs : 0);
+      }
+    } else {
+      ++externalAgeDiscarded;
+    }
+#endif
+  };
   auto fillLatencyPerf = [&](tianguan::RenderFramePerf* perf) {
     perf->captureToSwapAvgMs = latencyCaptureToSwap.avgMs();
     perf->captureToSwapP95Ms = latencyCaptureToSwap.p95Ms();
@@ -1079,10 +1193,31 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
     perf->latencySource = latencyCaptureToSwap.count != 0
                               ? 1
                               : (latencyReceiveToSwap.count != 0 ? 2 : 0);
+    perf->displayBehindMsAvg = externalDisplayBehind.avgMs();
+    perf->displayBehindMsP95 = externalDisplayBehind.p95Ms();
+    perf->submitToShowMsAvg = externalSubmitToShow.avgMs();
+    perf->submitToShowMsP95 = externalSubmitToShow.p95Ms();
+    perf->bufferAgeMsAvg = externalBufferAge.avgMs();
+    perf->bufferAgeMsP95 = externalBufferAge.p95Ms();
+    perf->displayBehindSamples =
+        static_cast<unsigned long long>(externalDisplayBehind.count);
+    perf->submitToShowSamples =
+        static_cast<unsigned long long>(externalSubmitToShow.count);
+    perf->bufferAgeSamples = static_cast<unsigned long long>(externalBufferAge.count);
+    perf->tsUninterpreted = static_cast<unsigned long long>(externalTsUninterpreted);
+    perf->tsDiscarded = static_cast<unsigned long long>(externalAgeDiscarded);
+    perf->framesDroppedByDrain =
+        static_cast<unsigned long long>(externalDrainedFrames);
   };
   auto resetLatencyWindow = [&]() {
     latencyCaptureToSwap.reset();
     latencyReceiveToSwap.reset();
+    externalDisplayBehind.reset();
+    externalSubmitToShow.reset();
+    externalBufferAge.reset();
+    externalTsUninterpreted = 0;
+    externalAgeDiscarded = 0;
+    externalDrainedFrames = 0;
   };
   // Surface 模式的 5 秒窗口：发布 RenderFramePerf（后端 5 秒汇总行与 statusJson.perf
   // 读它），并打一条带 src=surface 的统计行。
@@ -1115,11 +1250,13 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
     resetLatencyWindow();
     externalPerfSwaps = 0;
     externalPerfWindowStartUs = NowUs();
-    char line[768];
+    char line[1024];
     std::snprintf(line, sizeof(line),
                   "session=%s src=surface frames=%lld fps=%.1f size=%dx%d tex=%dx%d "
                   "lag=%.1f/%.1fms pickupSwap=%.1f/%.1fms frameToSwap=%.1f/%.1fms "
                   "captureToSwap=%.1f/%.1fms receiveToSwap=%.1f/%.1fms latencySrc=%s "
+                  "displayBehind=%.1f/%.1fms submitToShow=%.1f/%.1fms "
+                  "bufAge=%.1f/%.1fms tsUninterp=%lld tsDiscard=%lld drained=%lld "
                   "swapInterval=%d",
                   renderer->sessionId.c_str(), frames, perf.outFps, surfaceWidth,
                   surfaceHeight, texWidth, texHeight, perf.lagAvgMs, perf.lagP95Ms,
@@ -1129,6 +1266,12 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
                   perf.receiveToSwapAvgMs, perf.receiveToSwapP95Ms,
                   perf.latencySource == 1 ? "pts"
                   : (perf.latencySource == 2 ? "recv" : "none"),
+                  perf.displayBehindMsAvg, perf.displayBehindMsP95,
+                  perf.submitToShowMsAvg, perf.submitToShowMsP95, perf.bufferAgeMsAvg,
+                  perf.bufferAgeMsP95,
+                  static_cast<long long>(perf.tsUninterpreted),
+                  static_cast<long long>(perf.tsDiscarded),
+                  static_cast<long long>(perf.framesDroppedByDrain),
                   renderer->swapInterval.load());
     LogDebug(line);
   };
@@ -1142,7 +1285,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
       std::lock_guard<std::mutex> lock(frameSignal->mutex);
       frameSignal->alive = false;
       frameSignal->owner.reset();
-      frameSignal->frameAvailable.store(false);
+      frameSignal->pendingFrames.store(0);
     }
     if (nativeImage != nullptr) {
       OH_NativeImage_UnsetOnFrameAvailableListener(nativeImage);
@@ -1161,6 +1304,8 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
       externalProgram = 0;
     }
     externalActive = false;
+    shownBufferTsUs = 0;
+    externalTsWarnLines = 0;
     renderer->externalSourceActive.store(false);
     {
       // 源已经销毁：本线程不再持有外部源，之后的 detach/attach 回到原有逻辑。
@@ -1320,7 +1465,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
             std::lock_guard<std::mutex> lock(frameSignal->mutex);
             frameSignal->alive = true;
             frameSignal->owner = renderer;
-            frameSignal->frameAvailable.store(false);
+            frameSignal->pendingFrames.store(0);
           }
           OH_OnFrameAvailableListener listener;
           listener.context = frameSignal.get();
@@ -1359,6 +1504,15 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
             } else {
               externalActive = true;
               renderer->externalSourceActive.store(true);
+              // 新的一条流（源重建）：显示帧年龄统计从零开始。上一条流
+              // OH_NativeImage_GetTimestamp 给的是它的输入 PTS，与这条流刚解码帧的
+              // PTS 相减会得出 behind=193ms 这类假值（真机 /resume 后第一个统计窗口）。
+              // 只清这一组，延迟/丢帧等其它窗口不受影响。
+              externalDisplayBehind.reset();
+              externalSubmitToShow.reset();
+              externalBufferAge.reset();
+              externalTsUninterpreted = 0;
+              externalAgeDiscarded = 0;
               loggedTransform = false;  // 新源头：第一帧重新打一次矩阵
               bool abandonedNow = false;
               bool published = false;
@@ -2373,13 +2527,44 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
                         renderer->sessionId.c_str(), texWidth, texHeight);
           LogLine(line);
         }
-        if (frameSignal->frameAvailable.exchange(false) && nativeImage != nullptr) {
-          // 帧可用回调只置标志并唤醒；UpdateSurfaceImage / 查询矩阵 / 绘制都必须
-          // 在这条线程（GL 上下文当前）做。
+        const int requested = frameSignal->pendingFrames.exchange(0);
+        if (requested > 0 && nativeImage != nullptr) {
+          // 帧可用回调只增加待取帧数并唤醒；UpdateSurfaceImage / 查询矩阵 / 绘制
+          // 都必须在这条线程（GL 上下文当前）做。平台队列是先进先出，每次调用只
+          // 前进一帧，所以一次醒来把排队的帧全部取到最新、只绘制最后一帧——否则
+          // 两次回调只消费一帧，旧帧一直留在平台队列里，显示滞后只增不减。
           const long long arrivedUs = frameSignal->lastFrameUs.load();
-          const int32_t updateResult = OH_NativeImage_UpdateSurfaceImage(nativeImage);
-          if (updateResult == 0) {
-            const long long pickedUpUs = NowUs();
+          int toTake = requested;
+          if (toTake > kMaxDrainFramesPerWake) {
+            toTake = kMaxDrainFramesPerWake;
+            // 单轮上限之外的不丢：放回计数，下一次循环看到 pendingFrames != 0
+            // 会立即继续排空。
+            frameSignal->pendingFrames.fetch_add(requested - toTake);
+          }
+          int taken = 0;
+          int32_t firstUpdateResult = 0;
+          long long pickedUpUs = 0;
+          for (int i = 0; i < toTake; ++i) {
+            const int32_t updateResult = OH_NativeImage_UpdateSurfaceImage(nativeImage);
+            if (updateResult != 0) {
+              if (taken == 0) firstUpdateResult = updateResult;
+              // 第一次就失败沿用原来的失败分支（限频日志、等待新流）；排空到没有
+              // 更多缓冲之后的失败只表示取完了，静默结束循环。
+              break;
+            }
+            // 时间戳属于「最近一次 UpdateSurfaceImage 设置的纹理」：更新成功后再
+            // 读，才是刚取到这一帧自己的时间戳（真机核实是输入 PTS，µs）。
+            const int64_t timestampUs = OH_NativeImage_GetTimestamp(nativeImage);
+            if (taken > 0 && timestampUs == shownBufferTsUs) {
+              // 平台没有前进（计数虚高，缓冲已被消费）：不是新帧，停止排空。
+              break;
+            }
+            if (taken > 0) ++externalDrainedFrames;  // 上一帧被这一帧取代，不会上屏
+            shownBufferTsUs = timestampUs;
+            pickedUpUs = NowUs();
+            ++taken;
+          }
+          if (taken > 0) {
             if (arrivedUs > 0 && pickedUpUs >= arrivedUs)
               externalLag.add(pickedUpUs - arrivedUs);
             const int32_t matrixResult =
@@ -2429,6 +2614,8 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
                 externalFrameToSwap.add(NowUs() - arrivedUs);
               // 端到端：swap 已返回，用最近一帧的主机抓屏时刻算 captureToSwap。
               noteEndToEndLatency();
+              // 显示帧年龄：swap 已返回，用最后一帧 buffer 的时间戳反查/解释。
+              noteDisplayedFrameAge(shownBufferTsUs);
               const long long nowMs = NowMs();
               if (lastLumaProbeMs == 0 || nowMs - lastLumaProbeMs >= 500) {
                 lastLumaProbeMs = nowMs;
@@ -2448,8 +2635,9 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
               setFailure(EglErrorText("eglSwapBuffers (repeated)", lastEglError));
               break;
             }
-          } else if (lastSurfaceFailLogMs == 0 ||
-                     NowMs() - lastSurfaceFailLogMs >= 1000) {
+          } else if (firstUpdateResult != 0 &&
+                     (lastSurfaceFailLogMs == 0 ||
+                      NowMs() - lastSurfaceFailLogMs >= 1000)) {
             lastSurfaceFailLogMs = NowMs();
             // 窗口失效（surface 被销毁后重建）时 UpdateSurfaceImage 会失败。限频
             // 记一条日志并继续按 4ms 轮询；真正恢复需要重新建立串流（见 render.h
@@ -2458,7 +2646,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
             std::snprintf(line, sizeof(line),
                           "session=%s UpdateSurfaceImage failed (%d); waiting for a new "
                           "stream to re-acquire the source",
-                          renderer->sessionId.c_str(), updateResult);
+                          renderer->sessionId.c_str(), firstUpdateResult);
             LogLine(line);
           }
           publishStatsIfDue("running");
@@ -2489,7 +2677,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
           std::unique_lock<std::mutex> lock(renderer->mutex);
           renderer->wake.wait_for(lock, std::chrono::milliseconds(kIdlePollMs), [&]() {
             return renderer->stopRequested || renderer->suspended ||
-                   frameSignal->frameAvailable.load() || hasPendingTask();
+                   frameSignal->pendingFrames.load() != 0 || hasPendingTask();
           });
         }
         continue;
@@ -2723,7 +2911,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
     std::lock_guard<std::mutex> lock(frameSignal->mutex);
     frameSignal->alive = false;
     frameSignal->owner.reset();
-    frameSignal->frameAvailable.store(false);
+    frameSignal->pendingFrames.store(0);
   }
   if (nativeImage != nullptr) {
     OH_NativeImage_UnsetOnFrameAvailableListener(nativeImage);
