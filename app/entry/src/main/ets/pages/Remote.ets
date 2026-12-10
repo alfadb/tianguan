@@ -7333,6 +7333,31 @@ struct Remote {
   }
 
   /**
+   * Display width of a label in monospace cells: full-width / CJK characters
+   * occupy two cells, everything else one. padEnd() counts UTF-16 units, so
+   * '画面延迟' (4 characters, 8 cells) used to get 6 instead of 4 spaces and
+   * pushed its value two columns right of the 2-character labels.
+   */
+  private static infoPanelLabelWidth(text: string): number {
+    let width = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      const wide = code >= 0x1100 && (
+        code <= 0x115F ||
+        code === 0x2329 || code === 0x232A ||
+        (code >= 0x2E80 && code <= 0xA4CF && code !== 0x303F) ||
+        (code >= 0xAC00 && code <= 0xD7A3) ||
+        (code >= 0xF900 && code <= 0xFAFF) ||
+        (code >= 0xFE30 && code <= 0xFE6F) ||
+        (code >= 0xFF00 && code <= 0xFF60) ||
+        (code >= 0xFFE0 && code <= 0xFFE6) ||
+        (code >= 0x20000 && code <= 0x3FFFD));
+      width += wide ? 2 : 1;
+    }
+    return width;
+  }
+
+  /**
    * Builds the whole panel body as one multi-line monospace string. The panel
    * is a single Text(this.infoPanelText()); ArkUI refreshes that Text through
    * its direct dependency on the underlying @State fields, which a @Builder
@@ -7340,7 +7365,10 @@ struct Remote {
    * Label column is padded so every value starts at the same x.
    */
   private infoPanelText(): string {
-    const label = (text: string): string => text.padEnd(10, ' ');
+    // Pad by display width: padEnd() takes a UTF-16 target length, so add the
+    // 12-column deficit in code units (same output for 1-/2-char labels).
+    const label = (text: string): string =>
+      text.padEnd(text.length + 12 - Remote.infoPanelLabelWidth(text), ' ');
     const lines: string[] = [
       label('本地 W×H') + this.infoPanelLocalText(),
       label('远程 W×H') + this.infoPanelRemoteText(),
