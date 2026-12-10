@@ -790,8 +790,12 @@ struct Remote {
   private regionBuffer: ArrayBuffer = new ArrayBuffer(0);
   @State private frameWidth: number = 0;
   @State private frameHeight: number = 0;
-  private viewWidth: number = 0;
-  private viewHeight: number = 0;
+  // @State so the info panel's 本地 W×H value Text (which reads them through
+  // infoPanelLocalText()) refreshes on resize. The resize / bubble / canvas
+  // code reaches them through callbacks; the only other build-time reader is
+  // the bubble menu's button Y (bubbleUsableBottom() reads viewHeight).
+  @State private viewWidth: number = 0;
+  @State private viewHeight: number = 0;
   // Last size reported by onAreaChange. A pure window move also fires the
   // callback; only a changed width/height loses the Canvas and needs a full
   // frame.
@@ -1068,8 +1072,11 @@ struct Remote {
   private resizePending: boolean = false;
   private resizePendingSinceMs: number = 0;
   // Remote size reported by sessionStatus() at request time / right now.
-  private remoteDesktopW: number = 0;
-  private remoteDesktopH: number = 0;
+  // @State so the info panel's 远程 W×H value Text (which reads them through
+  // infoPanelRemoteText()) refreshes when the remote resolution changes; the
+  // rest of this pipeline only reads them from callbacks, not from build().
+  @State private remoteDesktopW: number = 0;
+  @State private remoteDesktopH: number = 0;
   private resizeBaselineW: number = 0;
   private resizeBaselineH: number = 0;
   // Picture area in physical px at the latest computed target, and the same
@@ -7332,67 +7339,6 @@ struct Remote {
     return String(Math.round(bitsPerSec / 1000)) + ' kbps';
   }
 
-  /**
-   * Display width of a label in monospace cells: full-width / CJK characters
-   * occupy two cells, everything else one. padEnd() counts UTF-16 units, so
-   * '画面延迟' (4 characters, 8 cells) used to get 6 instead of 4 spaces and
-   * pushed its value two columns right of the 2-character labels.
-   */
-  private static infoPanelLabelWidth(text: string): number {
-    let width = 0;
-    for (let i = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      const wide = code >= 0x1100 && (
-        code <= 0x115F ||
-        code === 0x2329 || code === 0x232A ||
-        (code >= 0x2E80 && code <= 0xA4CF && code !== 0x303F) ||
-        (code >= 0xAC00 && code <= 0xD7A3) ||
-        (code >= 0xF900 && code <= 0xFAFF) ||
-        (code >= 0xFE30 && code <= 0xFE6F) ||
-        (code >= 0xFF00 && code <= 0xFF60) ||
-        (code >= 0xFFE0 && code <= 0xFFE6) ||
-        (code >= 0x20000 && code <= 0x3FFFD));
-      width += wide ? 2 : 1;
-    }
-    return width;
-  }
-
-  /**
-   * Builds the whole panel body as one multi-line monospace string. The panel
-   * is a single Text(this.infoPanelText()); ArkUI refreshes that Text through
-   * its direct dependency on the underlying @State fields, which a @Builder
-   * fed with per-row object parameters did not do on this build (values froze).
-   * Label column is padded so every value starts at the same x.
-   */
-  private infoPanelText(): string {
-    // Pad by display width: padEnd() takes a UTF-16 target length, so add the
-    // 12-column deficit in code units (same output for 1-/2-char labels).
-    const label = (text: string): string =>
-      text.padEnd(text.length + 12 - Remote.infoPanelLabelWidth(text), ' ');
-    const lines: string[] = [
-      label('本地 W×H') + this.infoPanelLocalText(),
-      label('远程 W×H') + this.infoPanelRemoteText(),
-      label('帧率') + this.infoPanelFpsText(),
-    ];
-    // Sunshine-only rows: rendered while the latest status.perf carried the
-    // source key (bitrate / network watch videoBytes, latency rttMsAvg), so
-    // VNC / RDP keeps the three rows above. '—' until the first ≥1 s
-    // differencing window completes (see sampleInfoPanelPerf).
-    if (this.infoPanelVideoSeen) {
-      lines.push(label('码率') + this.infoPanelBitrateText());
-      lines.push(label('网速') + this.infoPanelNetworkText());
-    }
-    if (this.infoPanelRttSeen) {
-      lines.push(label('延迟') + this.infoPanelRttText());
-    }
-    // 「画面延迟」: only while the latest perf carried captureToSwapMsAvg
-    // (Sunshine + connected), so VNC / RDP never gets the row.
-    if (this.infoPanelDisplaySeen) {
-      lines.push(label('画面延迟') + this.infoPanelDisplayText());
-    }
-    return lines.join('\n');
-  }
-
   private infoPanelBitrateText(): string {
     return this.infoPanelRateValid ?
       Remote.infoPanelBitrateString(this.infoPanelVideoBps * 8) : '—';
@@ -7434,18 +7380,154 @@ struct Remote {
 
   @Builder
   private infoPanel() {
-    // The whole body is one Text so refresh goes through ArkUI's property-level
-    // dependency tracking on the @State fields read inside infoPanelText().
-    // HitTestMode.None on EVERY node (container and the Text itself): it only
-    // disables the node it is attached to, so without it on the Text the text
+    // Two columns, one Row per line: a fixed-width label Text, then the value
+    // Text, so every value starts on the same vertical line. The label column
+    // is '66fp' = 6 CJK characters at the 11fp body font (the old 12-display-
+    // cell padEnd target), in fp so it scales with the system font size like
+    // fontSize does; the widest label 「本地 W×H」 is about 4.5 CJK wide, so it
+    // still leaves a gap. Space padding can never align this panel: in this
+    // font the space / Latin advance is only ~0.63 of a CJK glyph.
+    //
+    // Each value Text reads its @State fields directly (this.infoPanelXxx, or
+    // a method that does), which is what ArkUI's property-level dependency
+    // tracking refreshes; a @Builder fed with per-row object parameters froze
+    // on this build.
+    //
+    // HitTestMode.None on EVERY node (Column, every Row, every Text): it only
+    // disables the node it is attached to, so without it on the Texts the panel
     // still swallowed taps / drags meant for the remote picture.
     Column() {
-      Text(this.infoPanelText())
-        .fontSize(11)
-        .fontColor('#F2F2F2')
-        .fontFamily('monospace')
+      Row() {
+        Text('本地 W×H')
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .width('66fp')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+        Text(this.infoPanelLocalText())
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .focusable(false)
+      .hitTestBehavior(HitTestMode.None)
+      Row() {
+        Text('远程 W×H')
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .width('66fp')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+        Text(this.infoPanelRemoteText())
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .focusable(false)
+      .hitTestBehavior(HitTestMode.None)
+      Row() {
+        Text('帧率')
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .width('66fp')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+        Text(this.infoPanelFpsText())
+          .fontSize(11)
+          .fontColor('#F2F2F2')
+          .fontFamily('monospace')
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .focusable(false)
+      .hitTestBehavior(HitTestMode.None)
+      // Sunshine-only rows: rendered while the latest status.perf carried the
+      // source key (bitrate / network watch videoBytes, latency rttMsAvg), so
+      // VNC / RDP keeps the three rows above. '—' until the first ≥1 s
+      // differencing window completes (see sampleInfoPanelPerf).
+      if (this.infoPanelVideoSeen) {
+        Row() {
+          Text('码率')
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .width('66fp')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+          Text(this.infoPanelBitrateText())
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+        }
         .focusable(false)
         .hitTestBehavior(HitTestMode.None)
+        Row() {
+          Text('网速')
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .width('66fp')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+          Text(this.infoPanelNetworkText())
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .focusable(false)
+        .hitTestBehavior(HitTestMode.None)
+      }
+      if (this.infoPanelRttSeen) {
+        Row() {
+          Text('延迟')
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .width('66fp')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+          Text(this.infoPanelRttText())
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .focusable(false)
+        .hitTestBehavior(HitTestMode.None)
+      }
+      // 「画面延迟」: only while the latest perf carried captureToSwapMsAvg
+      // (Sunshine + connected), so VNC / RDP never gets the row.
+      if (this.infoPanelDisplaySeen) {
+        Row() {
+          Text('画面延迟')
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .width('66fp')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+          Text(this.infoPanelDisplayText())
+            .fontSize(11)
+            .fontColor('#F2F2F2')
+            .fontFamily('monospace')
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .focusable(false)
+        .hitTestBehavior(HitTestMode.None)
+      }
     }
     .alignItems(HorizontalAlign.Start)
     .padding({ left: 10, right: 10, top: 8, bottom: 8 })
