@@ -181,7 +181,7 @@ function entry(overrides) {
     sunshineFps: 60, sunshineBitrate: 20, sunshineCodec: 'auto',
     sunshineLocalCursor: false, sunshineHostCursorHidden: false,
     sunshineFollowWindow: true, sunshineVsync: true, rdpTouchMode: true,
-    audioMuted: false, infoPanelVisible: false
+    audioMuted: false, infoPanelVisible: false, orientation: undefined
   }, overrides || {});
 }
 
@@ -556,6 +556,49 @@ test('non-RDP records never gain rdpTouchMode on save', () => {
   assert.equal(written[2].rdpTouchMode, false);
   // Idempotent: a second write is byte-identical.
   const once = serializeConnectionRecords(parsed);
+  const twice = serializeConnectionRecords(parseConnectionRecords(once));
+  assert.equal(twice, once);
+});
+
+test('orientation: only portrait/landscape survive; illegal values are dropped', () => {
+  const parsed = parseConnectionRecords(JSON.stringify([
+    { id: 'c1', host: 'a', orientation: 'portrait' },
+    { id: 'c2', host: 'b', orientation: 'landscape' },
+    { id: 'c3', host: 'c', orientation: 'horizontal' },
+    { id: 'c4', host: 'd', orientation: 'PORTRAIT' },
+    { id: 'c5', host: 'e', orientation: 1 },
+    { id: 'c6', host: 'f', orientation: null },
+    { id: 'c7', host: 'g' }
+  ]));
+  assert.deepEqual(parsed.map((record) => record.orientation),
+    ['portrait', 'landscape', undefined, undefined, undefined, undefined, undefined]);
+  // Illegal / absent values are not echoed back: the written record must not
+  // grow an orientation field just because it was parsed.
+  const written = JSON.parse(serializeConnectionRecords(parsed));
+  assert.equal(written[0].orientation, 'portrait');
+  assert.equal(written[1].orientation, 'landscape');
+  for (let i = 2; i < written.length; i++) {
+    assert.equal(Object.prototype.hasOwnProperty.call(written[i], 'orientation'), false);
+  }
+});
+
+test('orientation round-trips on the connection; never chosen stays absent', () => {
+  const expected = [
+    entry({ id: 'corient-p', host: '10.0.0.9', orientation: 'portrait' }),
+    entry({ id: 'corient-l', host: '10.0.0.10', orientation: 'landscape' }),
+    entry({ id: 'corient-none', host: '10.0.0.11' })
+  ];
+  const text = serializeConnectionRecords(expected);
+  assert.deepEqual(parseConnectionRecords(text), expected);
+  assert.deepEqual(parseConnectionRecords(serializeConnectionRecords(parseConnectionRecords(text))),
+    expected);
+  // The never-chosen record keeps the field off disk; the chosen ones keep it.
+  const raw = JSON.parse(text);
+  assert.equal(raw[0].orientation, 'portrait');
+  assert.equal(raw[1].orientation, 'landscape');
+  assert.equal(Object.prototype.hasOwnProperty.call(raw[2], 'orientation'), false);
+  // Idempotent: a second write is byte-identical.
+  const once = serializeConnectionRecords(parseConnectionRecords(text));
   const twice = serializeConnectionRecords(parseConnectionRecords(once));
   assert.equal(twice, once);
 });

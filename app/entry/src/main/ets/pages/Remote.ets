@@ -111,7 +111,8 @@ import {
 } from '../model/SessionRegistry';
 import type { SessionsChangeListener } from '../model/SessionRegistry';
 import {
-  findConnection, pinKeyFor, readTrustedFingerprint, trustFingerprint, upsertConnection
+  findConnection, pinKeyFor, readTrustedFingerprint, trustFingerprint, upsertConnection,
+  ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT
 } from '../model/ConnectionStore';
 import type { ConnectionEntry } from '../model/ConnectionStore';
 import { onRemoteClipboardVersion, clipboardRegisterSession,
@@ -3016,12 +3017,15 @@ struct Remote {
   /**
    * 横竖屏 (phone only): flips the window's preferred orientation. A session
    * window does not follow the system rotation, so this button alone decides
-   * its direction, and that choice is remembered for the rest of the process
-   * (RemoteWindows): the next session window opens in the same direction
-   * instead of reading the display again. The current direction comes from the
-   * presented picture shape. The choice is recorded before the request is
-   * issued, so a refused call still leaves the next window consistent with the
-   * button the user pressed.
+   * its direction. The choice is saved on the current connection record (the
+   * session window's source of truth), so reopening the window, killing the
+   * process or restarting the app keeps opening this connection in the same
+   * direction; a connection never chosen follows the screen at open time. The
+   * process-local memory is written as well, but only as the fallback for a
+   * session that is not bound to a connection record. The current direction
+   * comes from the presented picture shape. The choice is recorded before the
+   * request is issued, so a refused call still leaves the next window
+   * consistent with the button the user pressed.
    */
   private toggleOrientation(): void {
     if (!this.phoneUi) {
@@ -3043,6 +3047,9 @@ struct Remote {
     const landscape = this.viewWidth > this.viewHeight;
     const target = landscape ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE;
     rememberSessionOrientation(target === window.Orientation.LANDSCAPE);
+    // Persist on the connection as well: connection record first, process
+    // memory only when the session has no connection record (see the doc above).
+    this.persistSessionOrientation(target === window.Orientation.LANDSCAPE);
     try {
       // 2in1 上 setPreferredOrientation 不可用（旋转只在 phone/tablet 有定义）；
       // 入口已有 if (!this.phoneUi) return 门控，编译器不识别运行时门控，按官方注释方式抑制。
@@ -3055,6 +3062,26 @@ struct Remote {
       hilog.warn(DOMAIN, TAG, 'remote 横竖屏切换异常：%{public}s', String(error));
       this.showCursorNotice('横竖屏切换失败');
     }
+  }
+
+  /**
+   * Records the 横竖屏 choice on the saved connection, same pattern as the
+   * other per-connection switches: the live record is updated and
+   * upsertConnection() persists a normalized copy, so no other field is lost.
+   * An orphan session (no connection record) is skipped; the process-local
+   * memory still covers the next window in this process.
+   */
+  private persistSessionOrientation(landscape: boolean): void {
+    const entry = this.connectionEntry();
+    if (entry === undefined) {
+      return;
+    }
+    const orientation = landscape ? ORIENTATION_LANDSCAPE : ORIENTATION_PORTRAIT;
+    if (entry.orientation === orientation) {
+      return;
+    }
+    entry.orientation = orientation;
+    upsertConnection(entry);
   }
 
   /**

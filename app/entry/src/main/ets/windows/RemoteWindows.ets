@@ -31,6 +31,8 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { common, Want } from '@kit.AbilityKit';
 import { closeSessionById, findSession } from '../model/SessionRegistry';
+import { findConnection } from '../model/ConnectionStore';
+import type { SessionOrientation } from '../model/ConnectionStore';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
@@ -97,9 +99,12 @@ export function titleForSession(sessionId: string, displayName?: string): string
 }
 
 /**
- * Orientation the next phone session window opens in, remembered for this
- * process only (never written to disk). The user sets it with 横竖屏; a later
- * window must open the same way instead of following the system rotation.
+ * Process-local fallback direction for a phone session window whose owning
+ * connection cannot be resolved (the session is not bound to a saved
+ * connection yet, or that record is gone). A connection's own `orientation`
+ * field is the source of truth and survives process death / app restarts; this
+ * memory is only the safety net when no record is available at all, so the
+ * next window can still reuse the last button press in this process.
  * undefined means "never chosen": the ability then falls back to the display.
  */
 let sessionLandscape: boolean | undefined = undefined;
@@ -110,6 +115,39 @@ export function rememberSessionOrientation(landscape: boolean): void {
 
 export function rememberedSessionOrientation(): boolean | undefined {
   return sessionLandscape;
+}
+
+/**
+ * Direction recorded on the saved connection that owns this session, plus
+ * whether a connection record was found at all.
+ *
+ * The two facts must stay separate: a resolved connection with no orientation
+ * means "the user never chose one for THIS connection" and the window follows
+ * the screen, while an unresolved connection is the only case where the
+ * process-local fallback above may apply. Collapsing both into one undefined
+ * would let a choice made for one connection leak into another.
+ */
+export interface SessionOrientationHint {
+  /** True when the session is bound to a saved connection record. */
+  connectionKnown: boolean;
+  /** That connection's recorded direction; undefined when never chosen. */
+  orientation: SessionOrientation | undefined;
+}
+
+export function sessionOrientationHint(sessionId: string): SessionOrientationHint {
+  const unknown: SessionOrientationHint = { connectionKnown: false, orientation: undefined };
+  if (sessionId.length === 0) {
+    return unknown;
+  }
+  const session = findSession(sessionId);
+  if (session === undefined || session.connectionId.length === 0) {
+    return unknown;
+  }
+  const entry = findConnection(session.connectionId);
+  if (entry === undefined) {
+    return unknown;
+  }
+  return { connectionKnown: true, orientation: entry.orientation };
 }
 
 function log(action: string, detail: string): void {

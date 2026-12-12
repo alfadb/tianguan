@@ -28,13 +28,15 @@ import { util } from '@kit.ArkTS';
 // re-exported here so existing imports from ConnectionStore keep working.
 import {
   defaultPortFor, newConnectionId, normalizeSunshineQuality, parseConnectionRecords,
-  passwordAliasFor, serializeConnectionRecords, sunshineFormatsFor, sunshinePresetFor
+  passwordAliasFor, serializeConnectionRecords, sunshineFormatsFor, sunshinePresetFor,
+  ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT
 } from './ConnectionCodec';
-import type { ConnectionEntry } from './ConnectionCodec';
+import type { ConnectionEntry, SessionOrientation } from './ConnectionCodec';
 
 export {
   defaultPortFor, newConnectionId, normalizeSunshineQuality, parseConnectionRecords,
-  passwordAliasFor, serializeConnectionRecords, sunshineFormatsFor, sunshinePresetFor
+  passwordAliasFor, serializeConnectionRecords, sunshineFormatsFor, sunshinePresetFor,
+  ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT
 };
 export { DEFAULT_PORT, DEFAULT_RDP_PORT, DEFAULT_SUNSHINE_PORT, UNGROUPED, connectionIdOf,
   pinKeyFor } from './ConnectionCodec';
@@ -43,7 +45,7 @@ export { SUNSHINE_CODEC_AUTO, SUNSHINE_CODEC_H264, SUNSHINE_CODEC_HEVC,
   SUNSHINE_PRESET_SMOOTH, SUNSHINE_PRESET_UHD, SUNSHINE_PRESETS,
   isSunshineCodec, isSunshinePreset, isValidSunshineBitrateMbps, isValidSunshineFps,
   isValidSunshineSize } from './ConnectionCodec';
-export type { ConnectionEntry, SunshinePreset, SunshineQuality } from './ConnectionCodec';
+export type { ConnectionEntry, SessionOrientation, SunshinePreset, SunshineQuality } from './ConnectionCodec';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
@@ -54,6 +56,16 @@ let connections: ConnectionEntry[] = [];
 export function initConnectionStore(abilityContext: common.UIAbilityContext): void {
   context = abilityContext;
   connections = loadConnections();
+}
+
+/**
+ * True once initConnectionStore() has loaded the list. Normally EntryAbility
+ * does that; a session window restored from the task switcher in a fresh
+ * process can be the only ability the system creates, so RemoteAbility checks
+ * this before reading a connection's saved orientation.
+ */
+export function connectionStoreReady(): boolean {
+  return context !== undefined;
 }
 
 export function savedConnections(): ConnectionEntry[] {
@@ -130,7 +142,8 @@ function sameConnection(a: ConnectionEntry, b: ConnectionEntry): boolean {
     // the expected shape, so comparing it would report a spurious mismatch.
     (a.protocol !== 'rdp' || a.rdpTouchMode === b.rdpTouchMode) &&
     a.audioMuted === b.audioMuted &&
-    a.infoPanelVisible === b.infoPanelVisible;
+    a.infoPanelVisible === b.infoPanelVisible &&
+    a.orientation === b.orientation;
 }
 
 function connectionsRoundTripEqual(expected: ConnectionEntry[],
@@ -214,6 +227,12 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
   // only an explicit true enables them.
   const audioMuted = entry.audioMuted === true;
   const infoPanelVisible = entry.infoPanelVisible === true;
+  // Session direction is kept only when it is one of the two known literals.
+  // An absent value stays absent, so saving an unrelated connection never adds
+  // a direction choice to the record.
+  const orientation: SessionOrientation | undefined =
+    entry.orientation === ORIENTATION_PORTRAIT || entry.orientation === ORIENTATION_LANDSCAPE ?
+      entry.orientation : undefined;
   const normalized: ConnectionEntry = {
     id: id,
     name: entry.name.trim().length > 0 ? entry.name.trim() : host,
@@ -239,7 +258,8 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
     sunshineVsync: sunshineVsync,
     rdpTouchMode: rdpTouchMode,
     audioMuted: audioMuted,
-    infoPanelVisible: infoPanelVisible
+    infoPanelVisible: infoPanelVisible,
+    orientation: orientation
   };
   const kept: ConnectionEntry[] = [];
   let replaced = false;

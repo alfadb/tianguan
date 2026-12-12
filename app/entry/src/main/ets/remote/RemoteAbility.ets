@@ -32,11 +32,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { closeSessionById } from '../model/SessionRegistry';
 import {
+  connectionStoreReady, initConnectionStore, ORIENTATION_LANDSCAPE
+} from '../model/ConnectionStore';
+import {
   REMOTE_QUIT_KEY, clearRemoteWindowRegistry, remoteCloseKeyForSession,
   remoteWindowKeyForSession, sessionKeyForWindow, titleForSession,
   registerRemoteAbilityContext, unregisterRemoteAbilityContext, remoteReopenKeyForSession,
-  rememberedSessionOrientation
+  rememberedSessionOrientation, sessionOrientationHint
 } from '../windows/RemoteWindows';
+import type { SessionOrientationHint } from '../windows/RemoteWindows';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
@@ -179,6 +183,15 @@ export default class RemoteAbility extends UIAbility {
     // Go immersive before the page lays out for the first time, so the first
     // frame already uses the whole screen instead of being resized afterwards.
     this.applyImmersiveLayout(main);
+    // A session window restored from the task switcher after the process was
+    // killed can be the only ability the system creates; the saved connection
+    // list is normally loaded by EntryAbility. Load it here when that has not
+    // happened yet, or the connection's saved direction would be unreadable and
+    // the window would fall back to the screen. No-op in the normal case.
+    if (!connectionStoreReady()) {
+      initConnectionStore(this.context);
+      hilog.info(DOMAIN, TAG, 'remote ability 补加载连接列表，供会话方向读取');
+    }
     // Pin the direction right here, before loadContent(): the phone session
     // window must not follow the system rotation, and the first frame then
     // already has the remembered direction.
@@ -420,11 +433,19 @@ export default class RemoteAbility extends UIAbility {
 
   /**
    * Pin the phone session window's direction instead of letting it follow the
-   * system rotation. The direction is the one the user chose with 横竖屏 in any
-   * earlier window of this process (module-level memory in RemoteWindows); the
-   * very first window of a process falls back to the current screen rotation
-   * (1 / 3 = landscape). A display read failure means portrait, and a refused
-   * call only logs: an otherwise usable session must never be broken by this.
+   * system rotation.
+   *
+   * The saved connection's `orientation` is the source of truth (the user sets
+   * it with 横竖屏 in a session window), so the direction survives the process
+   * being killed, the session window being reopened and an application restart.
+   * Only when the session is not bound to a connection record at all does the
+   * process-local memory in RemoteWindows apply; when it is bound but the user
+   * never chose a direction for it, the window follows the current screen
+   * rotation (1 / 3 = landscape). That separation is what keeps one
+   * connection's choice from leaking into another.
+   *
+   * A display read failure means portrait, and a refused call only logs: an
+   * otherwise usable session must never be broken by this.
    *
    * PC (2in1) and tablet keep the system's auto rotation behaviour unchanged.
    */
@@ -432,17 +453,26 @@ export default class RemoteAbility extends UIAbility {
     if (main === undefined || !IS_PHONE_FORM) {
       return;
     }
-    const remembered: boolean | undefined = rememberedSessionOrientation();
+    const hint: SessionOrientationHint = sessionOrientationHint(this.sessionId);
     let landscape: boolean = false;
-    if (remembered !== undefined) {
-      landscape = remembered;
+    let source: string = '按当前屏幕方向';
+    if (hint.connectionKnown) {
+      // The connection's record is authoritative: with no recorded choice the
+      // window follows the screen (the process memory must not leak here).
+      if (hint.orientation !== undefined) {
+        landscape = hint.orientation === ORIENTATION_LANDSCAPE;
+        source = '按该连接记住的方向';
+      } else {
+        landscape = this.screenLandscape();
+      }
     } else {
-      try {
-        const rotation: number = display.getDefaultDisplaySync().rotation;
-        landscape = rotation === 1 || rotation === 3;
-      } catch (error) {
-        hilog.warn(DOMAIN, TAG, 'remote ability 读取屏幕方向失败，按竖屏继续：%{public}s',
-          String(error));
+      // No connection record to read (rare: the session is not bound yet).
+      const remembered: boolean | undefined = rememberedSessionOrientation();
+      if (remembered !== undefined) {
+        landscape = remembered;
+        source = '按进程内记住的方向';
+      } else {
+        landscape = this.screenLandscape();
       }
     }
     const target = landscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT;
@@ -452,14 +482,25 @@ export default class RemoteAbility extends UIAbility {
       // @SuppressWarnings syscap
       main.setPreferredOrientation(target).then((): void => {
         hilog.info(DOMAIN, TAG, 'remote ability 手机会话窗口%{public}s（%{public}s）',
-          landscape ? '横屏' : '竖屏',
-          remembered !== undefined ? '按记住的方向' : '按当前屏幕方向');
+          landscape ? '横屏' : '竖屏', source);
       }).catch((error: BusinessError): void => {
         hilog.warn(DOMAIN, TAG, 'remote ability 设置会话窗口方向失败 code=%{public}d message=%{public}s',
           error.code, error.message);
       });
     } catch (error) {
       hilog.warn(DOMAIN, TAG, 'remote ability 设置会话窗口方向异常：%{public}s', String(error));
+    }
+  }
+
+  /** Current screen direction; a display read failure means portrait. */
+  private screenLandscape(): boolean {
+    try {
+      const rotation: number = display.getDefaultDisplaySync().rotation;
+      return rotation === 1 || rotation === 3;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, 'remote ability 读取屏幕方向失败，按竖屏继续：%{public}s',
+        String(error));
+      return false;
     }
   }
 

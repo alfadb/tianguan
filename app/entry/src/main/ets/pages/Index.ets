@@ -35,18 +35,17 @@ import {
   normalizeSunshineQuality, sunshineFormatsFor, sunshinePresetFor, isSunshineCodec,
   isSunshinePreset, isValidSunshineBitrateMbps, isValidSunshineFps, isValidSunshineSize,
   SUNSHINE_CODEC_AUTO, SUNSHINE_CODEC_H264, SUNSHINE_CODEC_HEVC,
-  SUNSHINE_PRESET_BALANCED, SUNSHINE_PRESET_CUSTOM, SUNSHINE_PRESETS
+  SUNSHINE_PRESET_BALANCED, SUNSHINE_PRESET_CUSTOM, SUNSHINE_PRESETS,
+  ORIENTATION_LANDSCAPE
 } from '../model/ConnectionStore';
-import type { ConnectionEntry, SunshinePreset } from '../model/ConnectionStore';
+import type { ConnectionEntry, SessionOrientation, SunshinePreset } from '../model/ConnectionStore';
 import {
   addSessionsListener, removeSessionsListener, sessionsForConnection, allSessions, findSession,
   registerSession, closeSessionById, reconnectById
 } from '../model/SessionRegistry';
 import type { RuntimeSession } from '../model/SessionRegistry';
 import { selectSunshineMode } from '../model/SunshineResolutions';
-import {
-  closeRemoteWindow, openRemoteWindow, rememberedSessionOrientation
-} from '../windows/RemoteWindows';
+import { closeRemoteWindow, openRemoteWindow } from '../windows/RemoteWindows';
 import {
   isPrivacyAccepted, loadPrivacyPolicy, readAppVersion, setPrivacyAccepted
 } from '../privacy/PrivacyStore';
@@ -1173,7 +1172,10 @@ struct Index {
       // Audio / the info panel are not edited in the form, so the previous
       // record's value is kept (false for a brand-new record).
       audioMuted: previous === undefined ? false : previous.audioMuted === true,
-      infoPanelVisible: previous === undefined ? false : previous.infoPanelVisible === true
+      infoPanelVisible: previous === undefined ? false : previous.infoPanelVisible === true,
+      // 方向 is set only from a session window (横竖屏), never in this form, so
+      // editing a connection keeps the recorded value instead of dropping it.
+      orientation: previous === undefined ? undefined : previous.orientation
     };
     return entry;
   }
@@ -1231,7 +1233,8 @@ struct Index {
       sunshineVsync: entry.sunshineVsync,
       rdpTouchMode: entry.rdpTouchMode,
       audioMuted: entry.audioMuted,
-      infoPanelVisible: entry.infoPanelVisible
+      infoPanelVisible: entry.infoPanelVisible,
+      orientation: entry.orientation
     };
     upsertConnection(copy);
     this.connections = savedConnections();
@@ -1605,9 +1608,13 @@ struct Index {
    * is 90° / 270°, i.e. landscape. The API may report the pair either in the
    * natural portrait order or already rotated, so rebuild the screen from the
    * short/long edges instead of blindly swapping. The direction itself no
-   * longer follows the screen: a session window keeps the direction chosen
-   * with 横竖屏 (remembered in RemoteWindows), so that choice wins and the
-   * display rotation only decides when nothing was chosen yet in this process.
+   * longer follows the screen: the session window keeps the direction saved on
+   * this connection by 横竖屏 (or follows the screen when this connection was
+   * never chosen), so the connection's recorded orientation wins and the
+   * display rotation only decides when the record carries none. The
+   * process-local fallback is deliberately NOT consulted here: the connection
+   * is known at connect time, and another connection's choice must not decide
+   * this one's launch mode.
    *
    * Remote.ets re-evaluates the mode once the session is connected and the real
    * picture area is known; that is the safety net for a rotation mid-connect,
@@ -1616,8 +1623,9 @@ struct Index {
    * because the bitrate is tuned per tier and silently scaling it here would
    * change the quality the user picked.
    */
-  private phoneSunshineLaunchMode(presetW: number, presetH: number): number[] {
-    const remembered: boolean | undefined = rememberedSessionOrientation();
+  private phoneSunshineLaunchMode(entry: ConnectionEntry, presetW: number,
+    presetH: number): number[] {
+    const recorded: SessionOrientation | undefined = entry.orientation;
     let displayW = 0;
     let displayH = 0;
     let rotation = 0;
@@ -1634,7 +1642,8 @@ struct Index {
     if (displayW <= 0 || displayH <= 0) {
       return [];
     }
-    const landscape = remembered !== undefined ? remembered : (rotation === 1 || rotation === 3);
+    const landscape = recorded !== undefined ?
+      recorded === ORIENTATION_LANDSCAPE : (rotation === 1 || rotation === 3);
     const shortEdge = Math.min(displayW, displayH);
     const longEdge = Math.max(displayW, displayH);
     const screenW = landscape ? longEdge : shortEdge;
@@ -1646,7 +1655,7 @@ struct Index {
     hilog.info(DOMAIN, TAG,
       'sunshine 手机首连按会话窗方向起流 %{public}dx%{public}d（%{public}s，display %{public}dx%{public}d rotation %{public}d，预设 %{public}dx%{public}d）',
       mode.width, mode.height,
-      remembered !== undefined ? '按记住的方向' : '按当前屏幕方向',
+      recorded !== undefined ? '按该连接记住的方向' : '按当前屏幕方向',
       displayW, displayH, rotation, presetW, presetH);
     return [mode.width, mode.height];
   }
@@ -1782,7 +1791,7 @@ struct Index {
         // fallback (rotation mid-connect / immersive layout failure).
         if (!custom && entry.sunshineFollowWindow !== false &&
             deviceInfo.deviceType === 'phone') {
-          const launchMode = this.phoneSunshineLaunchMode(options.sunshineWidth,
+          const launchMode = this.phoneSunshineLaunchMode(entry, options.sunshineWidth,
             options.sunshineHeight);
           if (launchMode.length === 2) {
             options.sunshineWidth = launchMode[0];

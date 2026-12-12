@@ -38,7 +38,18 @@ interface StoredConnection {
   rdpTouchMode?: boolean;
   audioMuted?: boolean;
   infoPanelVisible?: boolean;
+  orientation?: string;
 }
+
+/**
+ * Session-window direction the user pinned with 横竖屏. It is stored on the
+ * connection, so it survives the process being killed, the session window being
+ * reopened and an application restart. Absent means "never chosen for this
+ * connection": the session window then opens in the current screen direction.
+ */
+export type SessionOrientation = 'portrait' | 'landscape';
+export const ORIENTATION_PORTRAIT: SessionOrientation = 'portrait';
+export const ORIENTATION_LANDSCAPE: SessionOrientation = 'landscape';
 
 /**
  * A saved connection. id is opaque (see ConnectionStore.ets); "host:port" is
@@ -132,6 +143,13 @@ export interface ConnectionEntry {
    * setting existed.
    */
   infoPanelVisible?: boolean;
+  /**
+   * Per-connection session-window direction set by 横竖屏 in a phone session.
+   * Only the two literals are ever kept; absent (never chosen, or a record
+   * written before this setting existed) means the window follows the screen
+   * direction at open time. See SessionOrientation.
+   */
+  orientation?: SessionOrientation;
 }
 
 /**
@@ -296,6 +314,18 @@ function storedPort(item: StoredConnection): string {
 }
 
 /**
+ * Keeps a recorded session direction only when it is one of the two known
+ * literals. Anything else (unknown string, number, absent) reads as "never
+ * chosen" so a corrupt value can never pin a window to a meaningless direction.
+ */
+function parseOrientation(value: string | undefined): SessionOrientation | undefined {
+  if (value === ORIENTATION_PORTRAIT || value === ORIENTATION_LANDSCAPE) {
+    return value;
+  }
+  return undefined;
+}
+
+/**
  * Parses connections.json. A record carrying "id" is new format: group and
  * lastConnectedAt are kept when legal, missing fields fall back to defaults.
  * Legacy records (no id, written by the single-session UI) are migrated:
@@ -367,6 +397,11 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
     // false (audio on, panel hidden).
     const audioMuted = item.audioMuted === true;
     const infoPanelVisible = item.infoPanelVisible === true;
+    // Session direction: only an exact 'portrait' / 'landscape' is kept. It is
+    // not defaulted here — an absent value is what makes the session window
+    // follow the screen at open time, and adding a default would turn every
+    // unrelated save into a direction choice.
+    const orientation = parseOrientation(item.orientation);
     const entry: ConnectionEntry = {
       id: id,
       name: name,
@@ -392,7 +427,8 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
       sunshineVsync: sunshineVsync,
       rdpTouchMode: rdpTouchMode,
       audioMuted: audioMuted,
-      infoPanelVisible: infoPanelVisible
+      infoPanelVisible: infoPanelVisible,
+      orientation: orientation
     };
     result.push(entry);
   }
