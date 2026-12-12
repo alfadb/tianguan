@@ -405,6 +405,26 @@ GL 模式下远程画面支持双指手势：两指捏合缩放、两指拖动�
 - **三指及以上屏蔽**：从第三指落下到全部抬起，本页不响应捏合/平移、不发任何远端指针事件，zoom/pan 冻结在进入时的值，抬起后不漂移（三/四指属于系统手势）。屏蔽由两条独立路径把关：`onTouch` 维护手指数，手势回调再用 `event.fingerList` 二次判断，任一条数到 ≥3 指都会触发，因此不依赖触摸事件是否被鼠标去重丢掉。
 - **手机实测（PLA-AL10）**：74 段双指手势区间内远端 press/release 为 0；单指点击 press/release 各 26 次 1:1；12 次三指手势前后 zoom/pan 完全一致（如 1.896→1.896）；双击与单指拖动正常；缩放实测 1.0→4.0。
 
+## RDP 触控屏模式（2026-12-12）
+
+RDP 会话可以把**单指**当作真实触摸发给远端（Windows 10 及以上把触摸屏事件交给应用），双指仍是本机缩放 / 平移，不再用「手指模拟鼠标」。开关按连接保存在 `connections.json` 的 `rdpTouchMode` 字段，默认值按设备：手机 / 平板缺省 **开**，2in1（鸿蒙 PC，带触摸屏）缺省 **关**；记录里显式的 `true` / `false` 优先于设备默认值。
+
+- **协议与补丁**：走 MS-RDPEI（`Microsoft::Windows::RDS::Input` 动态通道）。原生 `preConnect` 设 `FreeRDP_MultiTouchInput=TRUE`，client-common 据此加载 `rdpei` 通道；本客户端不经过 `freerdp_client_OnChannelConnectedEventHandler`，所以通道接口在 `rdpeiChannelConnected` 里保存、`rdpeiChannelDisconnected` 里清空，`sendTouch` 直接用 `RdpeiClientContext::TouchBegin/TouchUpdate/TouchEnd/TouchCancel`。依赖侧对 FreeRDP 3.9.0 应用上游补丁 `scripts/patches/freerdp-3.9.0-rdpei-11955.patch`（上游 PR #11955 + 0c87a5dd 回移）：原版 `rdpei_add_contact()` 会在 20 ms 合帧窗口里把 DOWN 或 UP 前的那次 UPDATE 覆盖掉，Windows 会因此取消触摸；补丁改成在触点状态变化时先把待发帧 flush 出去。`scripts/build-rdp-deps.sh` 在构建依赖时应用该补丁（已应用则跳过）。
+- **手势归属**：单指 = 远端触摸；双指 = 本机缩放 / 平移（与鼠标模式一致）；三指及以上仍按原规则被本页屏蔽。单指 Down 有 **70 ms** 判定窗口：窗口内第二指落下则这一手势整体归本地，不发任何触摸事件；窗口内抬起按「快速轻点」连发 Down+Up；到期才发 Down。已经注入的手指被本地手势抢占（双指落下）或开关关闭时补发 `phase=3`（TouchCancel），远端不会把它读成一次完整单击；正常抬手发 `phase=2`。
+- **入口与默认值**：所有 RDP 会话都提供该开关——连接编辑表单新增「触控屏模式」勾选，会话内悬浮球「设置」二级新增「触控屏」开关，高亮 = 开，点击切换并立即写回连接。默认值按设备：手机 / 平板缺省勾选（手指是唯一指针），2in1 缺省不勾选；编辑已有记录时按记录里的显式值显示（2in1 上记录显式写 `true` 也显示为勾选并原样保存）。VNC / Sunshine 不显示该开关，保存这些条目时沿用原值。
+- **PC 鼠标与手指并存（2in1）**：鼠标永远走 `onMouse` → `sendPointer`，与开关无关；开关只决定触摸事件走远端 RDPEI 还是本机鼠标模拟。PC 上一次物理鼠标动作会同时产生 MouseEvent 与一条合成 TouchEvent：触控屏模式的分支在既有的 150 ms / 10 vp 去重之前运行，改为按事件自身的 `SourceType` / `SourceTool` 判定——`Mouse` / `MOUSE` / `TOUCHPAD` / `JOYSTICK` 来源的触摸在注入入口直接丢弃并打一条 D 级日志「触控屏模式忽略指针合成触摸」，所以鼠标单击不会被当成第二次触摸点击；真实手指 / 手写笔（`Finger` / `Pen` / 未知来源）不走这条时间 / 距离去重，不会因为刚用过鼠标而被误丢。
+- **通道不可用降级**：RDPEI 是动态通道，可能还没建立。`sendTouch` 在通道未建立时返回 `NOT_READY`（非 RDP 会话返回 `UNSUPPORTED`），原生绝不退化成鼠标左键。页面第一次拿到 `NOT_READY` / `UNSUPPORTED` 就把本窗口切回鼠标式触摸并提示一次「触控屏模式不可用，已切换为鼠标」；这个降级不写回连接，下一次开窗会再试。
+- **已知边界**：远端需要 Windows 10 及以上并支持 MS-RDPEI；锁屏 / UAC 安全桌面上触摸无效（那里没有输入通道）；远端分辨率重排或连接重建会让动态通道重建，重建期间触摸按上面的 `NOT_READY` 规则降级；触控屏模式只影响单指，双指手势与鼠标式路径下的双指行为不变。2in1 的触摸屏 + 鼠标交替操作已于 2026-12-12 由用户手测通过（见下「真机验证（2026-12-12）」）；平板无设备可测。
+
+### 真机验证（2026-12-12）
+
+验证包 `tianguan-1.1.0-debug-touchpc-signed.hap`，sha256 `26ffa61b…`。
+
+- **手机（PLA-AL10，RDP 18）**：悬浮球「设置」二级出现「触控屏」（`hand_tap` 图标），手机默认开；切换写回连接（18 的 `rdpTouchMode` `true` / `false` 往返），非 RDP 记录不新增字段；VNC 会话无该项；通道不可用降级提示未触发（4 次建连通道均建立）。用户手测通过：单指触摸注入、双指本地缩放且远端无单击、关后为鼠标式。
+- **PC（SLM-W32，2in1，RDP）**：编辑表单显示「触控屏模式」且默认未勾选；RDP 会话二级为 音频 / 信息面板 / 触控屏；关态鼠标走指针（含全屏 / 退出全屏还原 0 px）；开态真实鼠标仍走指针，鼠标产生的合成触摸被识别并忽略（D 级 `触控屏模式忽略指针合成触摸 source=1 sourceTool=7`），持久化正确；VNC 无该项、Sunshine 四项无回归。用户在 PC 上用真实手指手测通过（含手指与鼠标交替使用）。
+- **帧级证据（原生确定性自测四用例）**：补丁前 case2 线上 DOWN 0/10（被同窗口 UPDATE 覆盖）、case3 UP 帧坐标与最后 UPDATE 不一致（10 次中 0 次一致）；打上游补丁后 DOWN 10/10、UP 前 UPDATE 坐标一致 10/10。证据目录 `.work/fullscreen-verify/run-20261212-phone-touchauto/`（不入库）。
+- **未覆盖**：上一条「已知边界」仍成立（服务端 Windows 10 及以上、锁屏 / UAC 安全桌面无效、分辨率重排重建 Input 通道期间按 `NOT_READY` 降级并需重开窗口重试）；2in1 的「手指与鼠标同时使用」只做了手测；平板无设备。
+
 ## RDP 接入（2026-10-24）
 
 - **ArkTS → 原生链路**：`connect()` 组装 `SessionOptions` 时按协议分流。RDP 条目带 `protocol: "rdp"`，并在非空时带 `username`/`domain`；密码仍从系统密钥库的 `tianguan:rdp:<host>:<port>` 别名读取（`loadPassword(entry)`）。VNC 条目不传 `protocol`（缺省即 VNC），`security`（None 语义）只在 VNC 分支设置；`expectedFingerprint`（`vnc-pins.json` 信任库）VNC 与 RDP 都会设（Sunshine 不读写 `vnc-pins.json`，见「Sunshine 接入（2026-11-27）」），键由 `pinKeyFor(entry)` 给出：RDP 用 `rdp:<host>:<port>`，VNC 保持旧键 `<host>:<port>`，因此同地址的 VNC 与 RDP 指纹互不覆盖、VNC 旧指纹继续有效。字段定义见 `app/entry/src/main/ets/diag/SessionApi.ets` 的 `SessionOptions`，契约见 [docs/napi-contract.md](../docs/napi-contract.md)。原来的「RDP 连接尚未接入」拦截（`connect()` 与 `reconnectEntry()` 各一处）已删除。
