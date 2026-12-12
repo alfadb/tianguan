@@ -180,7 +180,7 @@ function entry(overrides) {
     sunshinePreset: 'balanced', sunshineWidth: 1920, sunshineHeight: 1080,
     sunshineFps: 60, sunshineBitrate: 20, sunshineCodec: 'auto',
     sunshineLocalCursor: false, sunshineHostCursorHidden: false,
-    sunshineFollowWindow: true, sunshineVsync: true,
+    sunshineFollowWindow: true, sunshineVsync: true, rdpTouchMode: true,
     audioMuted: false, infoPanelVisible: false
   }, overrides || {});
 }
@@ -238,7 +238,9 @@ test('new-format fields (group/lastConnectedAt/protocol/username/domain) survive
   assert.deepEqual(records[0], entry({
     id: 'crdp1', name: 'RDP box', host: '10.0.0.9', port: '3389', group: '工作',
     savePassword: true, noPassword: true, lastConnectedAt: 1729000000000,
-    protocol: 'rdp', username: 'Administrator', domain: 'CORP'
+    protocol: 'rdp', username: 'Administrator', domain: 'CORP',
+    // Not on disk, so parsing keeps it absent (the ON default is read-time).
+    rdpTouchMode: undefined
   }));
 });
 
@@ -503,6 +505,59 @@ test('vsync defaults ON for old records; only a literal false disables it', () =
   assert.deepEqual(parseConnectionRecords(serializeConnectionRecords(parseConnectionRecords(text))),
     expected);
   assert.equal(JSON.parse(text)[0].sunshineVsync, false);
+});
+
+test('RDP touch mode is stored as given; the ON default is applied at read time', () => {
+  // The codec is device-form agnostic on purpose: a phone/tablet session reads
+  // absent as ON (`!== false`) and a 2in1 reads absent as OFF (`=== true`), so
+  // those two rules live in the pages and no record ever gains the field just
+  // by being parsed.
+  const parsed = parseConnectionRecords(JSON.stringify([
+    { id: 'c1', host: 'a', protocol: 'rdp' },
+    { id: 'c2', host: 'b', protocol: 'rdp', rdpTouchMode: 'false' },
+    { id: 'c3', host: 'c', protocol: 'rdp', rdpTouchMode: false },
+    { id: 'c4', host: 'd', protocol: 'rdp', rdpTouchMode: true },
+    { id: 'c5', host: 'e', protocol: 'vnc' }
+  ]));
+  // No record gains the field just by being read: absent (or malformed) stays
+  // absent, and the session's `!== false` read rule supplies the ON default.
+  assert.deepEqual(parsed.map((record) => record.rdpTouchMode),
+    [undefined, undefined, false, true, undefined]);
+  // Round trip keeps every explicit value; only the values actually on disk
+  // are written back.
+  const expected = [
+    entry({ id: 'ctouch-off', host: '10.0.0.6', port: '3389',
+      protocol: 'rdp', rdpTouchMode: false }),
+    entry({ id: 'ctouch-on', host: '10.0.0.7', port: '3389',
+      protocol: 'rdp', rdpTouchMode: true })
+  ];
+  const text = serializeConnectionRecords(expected);
+  assert.deepEqual(parseConnectionRecords(text), expected);
+  assert.deepEqual(parseConnectionRecords(serializeConnectionRecords(parseConnectionRecords(text))),
+    expected);
+  assert.equal(JSON.parse(text)[0].rdpTouchMode, false);
+});
+
+test('non-RDP records never gain rdpTouchMode on save', () => {
+  // The field is RDP-only: saving any unrelated connection must not add it to
+  // the VNC / Sunshine records. A legacy record that already carried a value
+  // keeps that value (it is not stripped, just never introduced).
+  const parsed = parseConnectionRecords(JSON.stringify([
+    { id: 'cvnc', host: 'a', protocol: 'vnc' },
+    { id: 'csun', host: 'b', protocol: 'sunshine' },
+    { id: 'clegacy', host: 'c', protocol: 'vnc', rdpTouchMode: false }
+  ]));
+  assert.equal(parsed[0].rdpTouchMode, undefined);
+  assert.equal(parsed[1].rdpTouchMode, undefined);
+  assert.equal(parsed[2].rdpTouchMode, false);
+  const written = JSON.parse(serializeConnectionRecords(parsed));
+  assert.equal(Object.prototype.hasOwnProperty.call(written[0], 'rdpTouchMode'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(written[1], 'rdpTouchMode'), false);
+  assert.equal(written[2].rdpTouchMode, false);
+  // Idempotent: a second write is byte-identical.
+  const once = serializeConnectionRecords(parsed);
+  const twice = serializeConnectionRecords(parseConnectionRecords(once));
+  assert.equal(twice, once);
 });
 
 test('username/domain default to empty string and reject non-strings', () => {
@@ -885,6 +940,33 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(subPhoneRdp.map((entry) => entry.label),
     ['音频', '信息面板', '横竖屏']);
   assert.equal(subPhoneRdp.length, 3);
+  // RDP on a phone/tablet adds 触控屏 between 信息面板 and 横竖屏.
+  const subPhoneRdpTouch = settingsSubmenuEntries(false, false, true, true, true);
+  assert.deepEqual(subPhoneRdpTouch.map((entry) => entry.id),
+    ['audio', 'info-panel', 'touch-mode', 'rotate']);
+  assert.deepEqual(subPhoneRdpTouch.map((entry) => entry.label),
+    ['音频', '信息面板', '触控屏', '横竖屏']);
+  assert.equal(subPhoneRdpTouch.length, 4);
+  const phoneRdpTouch = mainBubbleMenuEntries(false, true, false, true, true,
+    false, true);
+  assert.deepEqual(phoneRdpTouch[1].children.map((entry) => entry.id),
+    ['audio', 'info-panel', 'touch-mode', 'rotate']);
+  // A 2in1 RDP session gets it too: the page passes the session protocol, so
+  // the entry appears on every device form (after 信息面板, no 横竖屏 there).
+  const subPcRdpTouch = settingsSubmenuEntries(false, true, true, false, true);
+  assert.deepEqual(subPcRdpTouch.map((entry) => entry.id),
+    ['audio', 'info-panel', 'touch-mode']);
+  assert.deepEqual(subPcRdpTouch.map((entry) => entry.label),
+    ['音频', '信息面板', '触控屏']);
+  const pcRdpTouch = mainBubbleMenuEntries(true, false, false, true, false, true,
+    true);
+  assert.deepEqual(pcRdpTouch.map((entry) => entry.id),
+    ['fullscreen', 'settings']);
+  assert.deepEqual(pcRdpTouch[1].children.map((entry) => entry.id),
+    ['audio', 'info-panel', 'touch-mode']);
+  // A non-RDP session never gets it (the page passes showTouchMode=false).
+  assert.equal(settingsSubmenuEntries(false, true, true, false, false)
+    .some((entry) => entry.id === 'touch-mode'), false);
   const subPhoneVnc = settingsSubmenuEntries(false, false, false, true);
   assert.deepEqual(subPhoneVnc.map((entry) => entry.id), ['info-panel', 'rotate']);
   assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
@@ -981,6 +1063,7 @@ test('menu symbols map to existing sys.symbol names', () => {
     'settings': 'gearshape',
     'info-panel': 'info_circle',
     'rotate': 'rectangle_portrait_rotate',
+    'touch-mode': 'hand_tap',
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
     'audio': 'speaker_wave_2'

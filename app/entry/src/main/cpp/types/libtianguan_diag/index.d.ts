@@ -118,6 +118,14 @@ export const takeFrame: (sessionId: string, buffer: ArrayBuffer, afterVersion: n
   forceFull: boolean) => string;
 export function sendPointer(x: number, y: number, mask: number): string;
 export function sendPointer(sessionId: string, x: number, y: number, mask: number): string;
+// RDP only (MS-RDPEI touch screen): one finger of the touch channel. phase
+// 0 = down, 1 = move, 2 = up, 3 = cancel; id 0..254 is the RDPEI externalId
+// (a label FreeRDP keeps next to its own contact slot; the wire contactId is the
+// slot index FreeRDP assigns); x/y desktop pixels. Returns "QUEUED" /
+// "COALESCED", "NOT_CONNECTED", "NOT_READY" (the touch channel is not
+// established), "UNSUPPORTED" (non-RDP), "INVALID_SESSION" or "FAIL touch: ...".
+export function sendTouch(sessionId: string, phase: number, id: number, x: number,
+  y: number): string;
 export function sendKey(keysym: number, pressed: number): string;
 export function sendKey(sessionId: string, keysym: number, pressed: number): string;
 // 把手机输入法已上屏的整段文本当作按键输入发往远端（VNC=Unicode keysym 逐码点、

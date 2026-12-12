@@ -36,6 +36,7 @@ export const MENU_SYMBOL_NAMES: Record<string, string> = {
   'settings': 'gearshape',        // 设置 ▸ (opens the settings sub-fan)
   'info-panel': 'info_circle',    // the session stats / info panel toggle
   'rotate': 'rectangle_portrait_rotate', // the phone's 横竖屏 switch
+  'touch-mode': 'hand_tap',        // RDP 触控屏模式: one finger as a real touch
   'local-cursor': 'arrow_up_left', // the client's own pointer
   'remote-cursor': 'mouse_fill',   // the cursor the host draws into the video
   'audio': 'speaker_wave_2'        // 音频: ON is speaker_wave_2, muted is speaker_slash
@@ -81,10 +82,15 @@ export function menuSymbolName(action: string, fullscreen: boolean,
  * (full screen / maximized). A split-screen or floating window ignores that
  * call, so the page hides 横竖屏 there and shows it again after the window
  * returns to full screen (the window's status is the authority, not the page).
+ *
+ * showTouchMode adds 触控屏 for every RDP session — on a phone / tablet as well
+ * as on the 2in1, whose touch screen can carry a real finger through the native
+ * RDPEI channel next to its mouse. The page passes it explicitly (the protocol
+ * is the page's knowledge, not the device form's).
  */
 export function settingsSubmenuEntries(sunshine: boolean,
   showLocalCursor: boolean, audio: boolean,
-  showRotate: boolean): BubbleMenuEntry[] {
+  showRotate: boolean, showTouchMode: boolean = false): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (sunshine) {
     if (showLocalCursor) {
@@ -96,6 +102,9 @@ export function settingsSubmenuEntries(sunshine: boolean,
     entries.push({ id: 'audio', label: '音频' });
   }
   entries.push({ id: 'info-panel', label: '信息面板' });
+  if (showTouchMode) {
+    entries.push({ id: 'touch-mode', label: '触控屏' });
+  }
   if (showRotate) {
     entries.push({ id: 'rotate', label: '横竖屏' });
   }
@@ -118,10 +127,14 @@ export function settingsSubmenuEntries(sunshine: boolean,
  * showLocalCursor is optional the same way: it defaults to pcUi, so a caller
  * that only describes the device form keeps the plain rule — only the 2in1 has
  * a system pointer for 本地光标 to act on (see settingsSubmenuEntries).
+ *
+ * showTouchMode is optional too and defaults to false: it gates 触控屏 for all
+ * RDP sessions regardless of the device form, and only the page knows the
+ * session protocol.
  */
 export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   sunshine: boolean, audio: boolean, showRotate?: boolean,
-  showLocalCursor?: boolean): BubbleMenuEntry[] {
+  showLocalCursor?: boolean, showTouchMode?: boolean): BubbleMenuEntry[] {
   const entries: BubbleMenuEntry[] = [];
   if (!pcUi) {
     entries.push({ id: 'keyboard', label: '键盘' });
@@ -134,7 +147,8 @@ export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   // Same rule as 全屏: only the 2in1 has the system pointer 本地光标 acts on.
   const localCursor = showLocalCursor === undefined ? pcUi : showLocalCursor;
   entries.push({ id: 'settings', label: '设置 ▸',
-    children: settingsSubmenuEntries(sunshine, localCursor, audio, rotate) });
+    children: settingsSubmenuEntries(sunshine, localCursor, audio, rotate,
+      showTouchMode === undefined ? false : showTouchMode) });
   return entries;
 }
 

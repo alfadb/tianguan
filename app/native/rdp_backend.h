@@ -68,6 +68,11 @@ struct RdpRect {
 struct RdpInputSink {
   void* ctx = nullptr;
   void (*pointer)(void* ctx, int x, int y, int mask) = nullptr;
+  // One finger of the MS-RDPEI touch channel (RDP touch-screen mode). phase:
+  // 0 = down, 1 = move, 2 = up, 3 = cancel; id is the RDPEI externalId (0..254,
+  // a label for FreeRDP; the wire contactId is the slot index); x/y are
+  // desktop pixels.
+  void (*touch)(void* ctx, int phase, int id, int x, int y) = nullptr;
   void (*key)(void* ctx, int keysym, int pressed) = nullptr;
   // Already-validated UTF-8 composed text (sendText): the backend sends one
   // Unicode keyboard event per UTF-16 code unit. The string is never logged.
@@ -167,6 +172,10 @@ struct RdpHost {
   // re-checks the generation under the clipboard lock before storing it.
   void (*sinkClipboard)(void* user, int generation, const char* text,
                         size_t length) = nullptr;
+  // The RDPEI dynamic channel became available / went away (session thread).
+  // sendTouch() checks the mirrored flag so the page can fall back to its
+  // mouse-style touch path while the channel is not established.
+  void (*setTouchChannelReady)(void* user, bool ready) = nullptr;
 };
 
 // Blocks until the host asks to stop. While running it performs the same

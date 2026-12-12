@@ -35,6 +35,7 @@ interface StoredConnection {
   sunshineHostCursorHidden?: boolean;
   sunshineFollowWindow?: boolean;
   sunshineVsync?: boolean;
+  rdpTouchMode?: boolean;
   audioMuted?: boolean;
   infoPanelVisible?: boolean;
 }
@@ -111,6 +112,14 @@ export interface ConnectionEntry {
    * VNC/RDP are never affected.
    */
   sunshineVsync?: boolean;
+  /**
+   * RDP only: send one finger as a real touch (MS-RDPEI) instead of mouse
+   * emulation. On every device form; the read-time default depends on the form
+   * (ON on a phone / tablet, OFF on the 2in1), so only an explicit value in the
+   * record wins. Parsing keeps an absent field absent — see
+   * parseConnectionRecords.
+   */
+  rdpTouchMode?: boolean;
   /**
    * Per-connection audio preference: true starts this connection muted. Default
    * false (audio on) — old records and any absent / non-true value too. Only
@@ -345,6 +354,14 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
     // Both behaviour switches default to ON; only a literal false turns them off.
     const sunshineFollowWindow = item.sunshineFollowWindow !== false;
     const sunshineVsync = item.sunshineVsync !== false;
+    // RDP touch screen: the default is applied at READ time (ON on a phone /
+    // tablet, OFF on the 2in1 — the session page passes the device form), not
+    // here: parsing only keeps a value the file actually holds. Writing the
+    // default back would add the field to every record the next time any
+    // unrelated connection is saved (non-RDP records in particular must stay
+    // untouched).
+    const rdpTouchMode = typeof item.rdpTouchMode === 'boolean' ?
+      item.rdpTouchMode : undefined;
     // Audio and the info panel are per-connection preferences that default OFF:
     // only an explicit true enables them, so old/absent/non-true values are
     // false (audio on, panel hidden).
@@ -373,6 +390,7 @@ export function parseConnectionRecords(text: string): ConnectionEntry[] {
       sunshineHostCursorHidden: sunshineHostCursorHidden,
       sunshineFollowWindow: sunshineFollowWindow,
       sunshineVsync: sunshineVsync,
+      rdpTouchMode: rdpTouchMode,
       audioMuted: audioMuted,
       infoPanelVisible: infoPanelVisible
     };

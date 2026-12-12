@@ -948,8 +948,11 @@ inline unsigned long long inputNowUs() {
 
 struct QueuedInput {
   // 0 = pointer (a=x, b=y, c=mask), 1 = key (a=keysym, b=pressed),
-  // 2 = clipboard text (text), 3 = composed text (text, a=code point count).
-  enum Kind { PointerKind = 0, KeyKind = 1, ClipboardKind = 2, TextKind = 3 };
+  // 2 = clipboard text (text), 3 = composed text (text, a=code point count),
+  // 4 = RDP touch (a = (id << 4) | phase, b = x, c = y; phase 0 = down,
+  // 1 = move, 2 = up, 3 = cancel).
+  enum Kind { PointerKind = 0, KeyKind = 1, ClipboardKind = 2, TextKind = 3,
+              TouchKind = 4 };
   Kind kind;
   int a;
   int b;
@@ -1205,7 +1208,8 @@ struct SessionState {
     : port(0), protocol("vnc"), stop(false),
       forceReconnect(false), running(false),
       generation(1), phase(PhaseConnecting), releaseEpoch(0),
-      needFullRequest(false), retryInMs(0), connected(false), errorCode("none"),
+      needFullRequest(false), retryInMs(0), touchChannelReady(false),
+      connected(false), errorCode("none"),
       desktopWidth(0), desktopHeight(0), desktopPending(false),
       desktopAwaiting(false), resizeSupport(ResizeSupportUnknown),
       fbWidth(0), fbHeight(0), version(0), frameGeneration(0), takenVersion(0),
@@ -1309,6 +1313,12 @@ struct SessionState {
   std::atomic<unsigned> releaseEpoch;
   std::atomic<bool> needFullRequest;
   std::atomic<int> retryInMs;
+  // RDP touch channel availability for the NAPI thread. The RDP session thread
+  // maintains it through the backend's setTouchChannelReady() callback (true
+  // while attempt->rdpei is captured, false after a disconnect / teardown), so
+  // sendTouch() can answer NOT_READY instead of queueing an event that would be
+  // dropped. Only the RDP backend sets it; other protocols leave it false.
+  std::atomic<bool> touchChannelReady;
 
   bool connected;           // meta
   std::string error;        // meta, always a single line
@@ -2813,6 +2823,11 @@ void rdpDrainInput(void* user, const tianguan::RdpInputSink* sink,
        it != pending.end(); ++it) {
     if (it->kind == QueuedInput::PointerKind) {
       if (sink->pointer != nullptr) sink->pointer(sink->ctx, it->a, it->b, it->c);
+    } else if (it->kind == QueuedInput::TouchKind) {
+      // a = (id << 4) | phase, b = x, c = y.
+      if (sink->touch != nullptr) {
+        sink->touch(sink->ctx, it->a & 0xF, it->a >> 4, it->b, it->c);
+      }
     } else if (it->kind == QueuedInput::KeyKind) {
       if (sink->key != nullptr) sink->key(sink->ctx, it->a, it->b);
     } else if (it->kind == QueuedInput::TextKind) {
@@ -2885,6 +2900,15 @@ void rdpFinishDesktopSizeRequest(void* user, int generation, int width,
   if (!state.desktopAwaiting) return;
   state.desktopAwaiting = false;
   if (applied) state.resizeSupport = ResizeSupportOk;
+}
+
+// Mirror "attempt->rdpei != nullptr" for the NAPI thread so sendTouch() can
+// answer NOT_READY while the RDPEI dynamic channel is not established. Set on
+// the session thread from the channel-connected / -disconnected handlers and
+// cleared when the attempt ends.
+void rdpSetTouchChannelReady(void* user, bool ready) {
+  SessionState& state = *static_cast<SessionState*>(user);
+  state.touchChannelReady.store(ready);
 }
 
 // Drop a UTF-8 sequence that the 1 MiB cut split in half. The VNC clipboard
@@ -2985,9 +3009,12 @@ void runRdpSession(const std::shared_ptr<SessionState>& state) {
   bridge.takeDesktopSizeRequest = rdpTakeDesktopSizeRequest;
   bridge.finishDesktopSizeRequest = rdpFinishDesktopSizeRequest;
   bridge.sinkClipboard = rdpSinkClipboard;
+  bridge.setTouchChannelReady = rdpSetTouchChannelReady;
 
   tianguan::runRdpSession(bridge, options);
 
+  // No attempt is alive any more: the touch channel cannot still be ready.
+  state->touchChannelReady.store(false);
   {
     std::lock_guard<std::mutex> lock(state->meta);
     state->connected = false;
@@ -4437,6 +4464,11 @@ void trimInputQueue(SessionState& state) {
   // notch would leave the remote mouse in the wrong state, and a newer motion
   // event always follows. Boundary events (mask changes) and the newest motion
   // of a run are therefore never trimmed.
+  // Touch items are never trimmed either (this loop only erases PointerKind):
+  // dropping a down or an up would leave the remote contact table stuck with a
+  // finger pressed. The queue is drained every event-loop tick, so a backlog
+  // beyond the cap is not expected; if touch trimming is ever added here it
+  // must never drop a down or an up.
   if (state.inputs.size() <= kMaxQueuedInputs) return;
   for (std::deque<QueuedInput>::iterator it = state.inputs.begin();
        it != state.inputs.end(); ++it) {
@@ -4942,6 +4974,61 @@ std::string tianguan::sendPointer(const std::string& sessionId, int x, int y, in
   item.queuedAtUs = inputNowUs();
   item.boundary = wheel || mask != lastMask;
   state->inputs.push_back(item);
+  trimInputQueue(*state);
+  return "QUEUED";
+}
+
+// Queue one RDPEI touch event (RDP touch-screen mode). phase 0 = down, 1 = move,
+// 2 = up, 3 = cancel (RDPEI UP|CANCELED; used when a local gesture takes the
+// touch over, so the remote never reads a Down+Up click).
+std::string tianguan::sendTouch(const std::string& sessionId, int phase, int id,
+                                int x, int y) {
+  if (phase < 0 || phase > 3) return "FAIL touch: invalid phase";
+  // id is the RDPEI externalId, only the label FreeRDP stores next to its own
+  // contact slot: 0 is a legal label (the slot index, not this id, is the wire
+  // contactId). 0..254 keeps the range the ArkTS side maps into.
+  if (id < 0 || id > 254) return "FAIL touch: invalid id";
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return "INVALID_SESSION";
+  // Only the RDP backend has a touch channel; VNC and Sunshine have nothing to
+  // send it on, so say so instead of queueing an item nobody drains.
+  if (state->protocol != "rdp") return "UNSUPPORTED";
+  {
+    std::lock_guard<std::mutex> lock(state->meta);
+    if (!state->connected) return "NOT_CONNECTED";
+  }
+  // The channel is a dynamic channel opened after the session connected, and it
+  // is re-opened when the connection is rebuilt. Until its interface is
+  // captured the session thread can only drop the event, so report that instead
+  // and let the page fall back to the mouse-style touch path.
+  if (!state->touchChannelReady.load()) return "NOT_READY";
+  std::lock_guard<std::mutex> lock(state->input);
+  // Only a move may merge, and only with the immediately preceding move of the
+  // SAME finger (a down/up on either side is a boundary). A move of finger A
+  // must not swallow a move of finger B.
+  if (phase == 1 && !state->inputs.empty()) {
+    QueuedInput& back = state->inputs.back();
+    if (back.kind == QueuedInput::TouchKind && (back.a & 0xF) == 1 &&
+        (back.a >> 4) == id) {
+      back.b = x;
+      back.c = y;
+      back.queuedAtUs = inputNowUs();
+      return "COALESCED";
+    }
+  }
+  QueuedInput item;
+  item.kind = QueuedInput::TouchKind;
+  // a = (id << 4) | phase; b/c carry x/y for this kind.
+  item.a = (id << 4) | phase;
+  item.b = x;
+  item.c = y;
+  item.queuedAtUs = inputNowUs();
+  // boundary only means "pointer mask change"; touch items are protected from
+  // trim by their kind instead.
+  item.boundary = false;
+  state->inputs.push_back(item);
+  // Touch items are never trimmed (see trimInputQueue()): dropping a down or an
+  // up would leave the remote contact table wrong.
   trimInputQueue(*state);
   return "QUEUED";
 }

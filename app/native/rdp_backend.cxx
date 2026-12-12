@@ -37,6 +37,7 @@
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpei.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/client/rdpsnd.h>
 #include <freerdp/codec/audio.h>
@@ -145,6 +146,20 @@ void diagDebug(const std::string& line) {
 // client-common entry-point contract, same pattern as .work/freerdp-spike).
 struct GfxBridge;
 
+// One injected finger the backend believes is still down — its RDPEI
+// externalId and the last desktop point sent for it. sinkTouch() pre-releases a
+// contact that is still in this list when a new Down arrives for the same id.
+struct RdpTouchTrack {
+  int id;
+  int x;
+  int y;
+};
+
+// Upper bound of the simultaneously injected fingers tracked per attempt (an
+// RDPEI contact count is at most a few dozen; this only keeps the
+// raw-allocated context trivial).
+const unsigned kMaxTrackedTouchIds = 32;
+
 struct RdpAttemptContext {
   rdpClientContext common;
   const RdpHost* host;
@@ -170,6 +185,24 @@ struct RdpAttemptContext {
   DispClientContext* disp;
   bool dispCaps;
   UINT32 dispMaxMonitors;
+  // The RDPEI (MS-RDPEI) channel interface of this connection, captured from
+  // the ChannelConnected event. FreeRDP's own rdpClientContext::rdpei is only
+  // ever assigned by freerdp_client_OnChannelConnectedEventHandler(); this
+  // client installs its own gfx/disp/rdpei handlers instead of delegating to
+  // that function, so rdpClientContext::rdpei stays NULL for the whole
+  // session. Set on the drdynvc thread by rdpeiChannelConnected(), cleared by
+  // rdpeiChannelDisconnected() and teardown(), read on the session thread by
+  // sinkTouch() (the same unsynchronised pattern FreeRDP itself uses for this
+  // field). The attempt is per connection, so the pointer cannot outlive its
+  // generation.
+  RdpeiClientContext* rdpei;
+  // Injected fingers still down, updated by sinkTouch() on the session thread.
+  // The list survives a channel close, so the next Down for one of these ids
+  // releases the contact the close may have left behind (duplicate-Down guard).
+  // Fixed array: this context is raw memory allocated by client-common, so it
+  // must stay trivial (no constructor).
+  RdpTouchTrack touchActive[kMaxTrackedTouchIds];
+  unsigned touchActiveCount;
   // Certificate pinning outcome of this attempt. Set by the FreeRDP
   // certificate callbacks and read by runRdpSession() after a failed connect to
   // decide how the attempt is reported instead of guessing from the error code.
@@ -473,6 +506,46 @@ void dispChannelDisconnected(void* context,
   attempt->disp = nullptr;
   attempt->dispCaps = false;
   attempt->dispMaxMonitors = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Touch input (RDPEI / MS-RDPEI dynamic channel)
+//
+// The touch channel is exposed by the "Microsoft::Windows::RDS::Input" dynamic
+// channel and is opened by the server after the connection is up. FreeRDP's
+// client-common would normally store the interface in
+// rdpClientContext::rdpei, but this client installs its own channel handlers
+// instead of delegating to freerdp_client_OnChannelConnectedEventHandler(), so
+// the interface is captured here. A missing channel is reported to ArkTS
+// through setTouchChannelReady() instead of sending a mouse click in its place.
+// ---------------------------------------------------------------------------
+void rdpeiChannelConnected(void* context, const ChannelConnectedEventArgs* e) {
+  if (context == nullptr || e == nullptr || e->name == nullptr) return;
+  if (std::strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) != 0) return;
+  RdpAttemptContext* attempt = attemptOf(static_cast<rdpContext*>(context));
+  if (attempt == nullptr || e->pInterface == nullptr) return;
+  attempt->rdpei = static_cast<RdpeiClientContext*>(e->pInterface);
+  if (attempt->host->setTouchChannelReady != nullptr)
+    attempt->host->setTouchChannelReady(attempt->host->user, true);
+  diagWarn("rdp: RDP 触摸通道已建立");
+}
+
+void rdpeiChannelDisconnected(void* context,
+                              const ChannelDisconnectedEventArgs* e) {
+  if (context == nullptr || e == nullptr || e->name == nullptr) return;
+  if (std::strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) != 0) return;
+  RdpAttemptContext* attempt = attemptOf(static_cast<rdpContext*>(context));
+  if (attempt == nullptr) return;
+  if (attempt->rdpei != nullptr &&
+      static_cast<void*>(attempt->rdpei) != e->pInterface)
+    return;
+  if (attempt->host->setTouchChannelReady != nullptr)
+    attempt->host->setTouchChannelReady(attempt->host->user, false);
+  // sinkTouch()'s active list is kept as-is: after a re-open the next Down of
+  // one of those ids releases the stale contact (duplicate-Down guard), so no
+  // touch PDU is sent from this drdynvc channel thread.
+  diagWarn("rdp: RDP 触摸通道断开");
+  attempt->rdpei = nullptr;
 }
 
 // Session thread only. One layout request at a time: takeDesktopSizeRequest()
@@ -2194,6 +2267,14 @@ BOOL preConnect(freerdp* instance) {
   // the capability exchange so text input is available for the whole attempt.
   if (!freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
     return FALSE;
+  // Advertise MS-RDPEI so client-common adds the "rdpei" dynamic channel in
+  // freerdp_client_load_addins() (client/common/cmdline.c:
+  // { FreeRDP_MultiTouchInput, RDPEI_CHANNEL_NAME }). sinkTouch() then sends
+  // real touch PDUs through the channel interface captured by
+  // rdpeiChannelConnected(). A failure only warns and leaves the rest of the
+  // session untouched; ArkTS reports the channel as unavailable.
+  if (!freerdp_settings_set_bool(settings, FreeRDP_MultiTouchInput, TRUE))
+    diagWarn("rdp: FreeRDP_MultiTouchInput 未能启用，触摸通道不可用");
   // Dynamic resolution (MS-RDPEDISP). This is exactly what the reference
   // clients' /dynamic-resolution sets (client/common/cmdline.c):
   // SupportDisplayControl makes client-common's freerdp_client_load_addins()
@@ -2629,6 +2710,105 @@ void sinkPointer(void* context, int x, int y, int mask) {
   attempt->host->setCursorPos(attempt->host->user, attempt->generation, x, y);
 }
 
+// Keep attempt->touchActive in step with the injected fingers (externalId = the
+// ArkTS finger id). The list is what the RDPEI disconnect records and the
+// reconnect cancels; it is updated on the session thread only, where sinkTouch()
+// and the channel events run.
+void trackActiveTouch(RdpAttemptContext* attempt, int id, int x, int y,
+                      bool down) {
+  if (attempt == nullptr) return;
+  if (down) {
+    for (unsigned i = 0; i < attempt->touchActiveCount; ++i) {
+      RdpTouchTrack& track = attempt->touchActive[i];
+      if (track.id == id) {
+        track.x = x;
+        track.y = y;
+        return;
+      }
+    }
+    if (attempt->touchActiveCount >= kMaxTrackedTouchIds) return;
+    RdpTouchTrack& track = attempt->touchActive[attempt->touchActiveCount++];
+    track.id = id;
+    track.x = x;
+    track.y = y;
+    return;
+  }
+  for (unsigned i = 0; i < attempt->touchActiveCount; ++i) {
+    if (attempt->touchActive[i].id == id) {
+      attempt->touchActive[i] = attempt->touchActive[--attempt->touchActiveCount];
+      return;
+    }
+  }
+}
+
+// Forward one physical finger through the RDPEI touch channel. It is sent
+// through the RdpeiClientContext captured by rdpeiChannelConnected() rather
+// than through freerdp_client_handle_touch(): that helper resolves the channel
+// from rdpClientContext::rdpei, which this client never fills (see the handler),
+// and when the field is NULL it degrades to a left-button click
+// (client/common/client.c) — a fallback that would turn "the channel never came
+// up" into an accidental click. rdpei_touch_process() itself maps externalId ->
+// contact slot (rdpei_contact() in channels/rdpei/client/rdpei_main.c), so the
+// ArkTS finger id is passed straight through. TouchBegin/Update/End emit the
+// same PDUs freerdp_client_handle_touch() would emit for the same flags;
+// phase 3 uses TouchCancel, which writes UP | RDPINPUT_CONTACT_FLAG_CANCELED.
+void sinkTouch(void* context, int phase, int id, int x, int y) {
+  InputBridge* bridge = static_cast<InputBridge*>(context);
+  if (bridge == nullptr || bridge->attempt == nullptr) return;
+  RdpAttemptContext* attempt = bridge->attempt;
+  RdpeiClientContext* rdpei = attempt->rdpei;
+  if (rdpei == nullptr) return;
+  // Same desktop-bounds clamp as sinkPointer().
+  rdpGdi* gdi = attempt->common.context.gdi;
+  if (gdi != nullptr && gdi->width > 0 && gdi->height > 0) {
+    x = std::max(0, std::min(x, static_cast<int>(gdi->width) - 1));
+    y = std::max(0, std::min(y, static_cast<int>(gdi->height) - 1));
+  }
+  pcRdpeiTouchEvent fn = nullptr;
+  if (phase == 0) {
+    fn = rdpei->TouchBegin;
+  } else if (phase == 2) {
+    fn = rdpei->TouchEnd;
+  } else if (phase == 3) {
+    // The ArkTS side cancels an injected finger when a local gesture takes the
+    // touch over or the mode switches. Sending TouchEnd instead would complete
+    // a Down+Up click on the remote that the user never made; TouchCancel sends
+    // RDPINPUT_CONTACT_FLAG_UP | RDPINPUT_CONTACT_FLAG_CANCELED.
+    fn = rdpei->TouchCancel;
+  } else {
+    fn = rdpei->TouchUpdate;
+  }
+  if (fn == nullptr) return;
+  // Defensive duplicate-Down guard. An externalId whose Up was swallowed (a
+  // cancelled touch, or a mode switch that dropped the finger) is still
+  // "active" here; sending TouchBegin for it again makes the plugin treat it as
+  // an Update of the stale contact instead of starting a new one. Release that
+  // contact first so the remote never accumulates a ghost finger that would
+  // turn the following single-finger touches into a multi-finger gesture.
+  if (phase == 0) {
+    for (unsigned i = 0; i < attempt->touchActiveCount; ++i) {
+      if (attempt->touchActive[i].id != id) continue;
+      const RdpTouchTrack track = attempt->touchActive[i];
+      INT32 dupContactId = -1;
+      if (rdpei->TouchEnd != nullptr)
+        rdpei->TouchEnd(rdpei, id, track.x, track.y, &dupContactId);
+      else if (rdpei->TouchCancel != nullptr)
+        rdpei->TouchCancel(rdpei, id, track.x, track.y, &dupContactId);
+      trackActiveTouch(attempt, id, track.x, track.y, false);
+      break;
+    }
+  }
+  INT32 contactId = -1;
+  const UINT rc = fn(rdpei, id, x, y, &contactId);
+  const bool ok = (rc == CHANNEL_RC_OK && contactId >= 0);
+  // A failed Down was never injected, so it never enters the list; a failed Up
+  // still means the finger is no longer down.
+  if (phase == 0 && ok)
+    trackActiveTouch(attempt, id, x, y, true);
+  else if (phase == 2 || phase == 3)
+    trackActiveTouch(attempt, id, x, y, false);
+}
+
 void sinkKey(void* context, int keysym, int pressed) {
   InputBridge* bridge = static_cast<InputBridge*>(context);
   if (bridge == nullptr || bridge->attempt == nullptr) return;
@@ -2798,6 +2978,8 @@ struct Attempt {
     attempt->disp = nullptr;
     attempt->dispCaps = false;
     attempt->dispMaxMonitors = 0;
+    attempt->rdpei = nullptr;
+    attempt->touchActiveCount = 0;
     // freerdp_client_context_new() registers client-common's static addin
     // resolver as the process-wide provider, so (re)install ours afterwards:
     // it answers only the rdpsnd "tianguan" subsystem lookup and delegates
@@ -2828,6 +3010,14 @@ struct Attempt {
                                            dispChannelConnected) < 0 ||
           PubSub_SubscribeChannelDisconnected(context->pubSub,
                                               dispChannelDisconnected) < 0)
+        return false;
+      // RDPEI (MS-RDPEI touch): capture the channel interface as soon as the
+      // server opens it, and forget it when it goes away so a late touch event
+      // cannot use a freed interface.
+      if (PubSub_SubscribeChannelConnected(context->pubSub,
+                                           rdpeiChannelConnected) < 0 ||
+          PubSub_SubscribeChannelDisconnected(context->pubSub,
+                                              rdpeiChannelDisconnected) < 0)
         return false;
     }
     // A fresh connection starts with no clipboard ownership; the text queued
@@ -3035,6 +3225,7 @@ struct Attempt {
     RdpInputSink sink;
     sink.ctx = &bridge;
     sink.pointer = sinkPointer;
+    sink.touch = sinkTouch;
     sink.key = sinkKey;
     sink.text = sinkText;
     sink.release = sinkRelease;
@@ -3141,14 +3332,24 @@ struct Attempt {
       PubSub_UnsubscribeChannelConnected(context->pubSub, dispChannelConnected);
       PubSub_UnsubscribeChannelDisconnected(context->pubSub,
                                             dispChannelDisconnected);
+      PubSub_UnsubscribeChannelConnected(context->pubSub,
+                                         rdpeiChannelConnected);
+      PubSub_UnsubscribeChannelDisconnected(context->pubSub,
+                                            rdpeiChannelDisconnected);
     }
-    // The disp plugin's DispClientContext is freed with the channel; do not
+    // The disp / rdpei plugin contexts are freed with their channels; do not
     // leave a dangling pointer in an attempt that may still be inspected by a
     // late callback before the context is freed.
     if (attempt != nullptr) {
       attempt->disp = nullptr;
       attempt->dispCaps = false;
       attempt->dispMaxMonitors = 0;
+      attempt->rdpei = nullptr;
+      // No channel can outlive the attempt; tell the session so sendTouch()
+      // stops answering QUEUED for this generation.
+      if (attempt->host != nullptr &&
+          attempt->host->setTouchChannelReady != nullptr)
+        attempt->host->setTouchChannelReady(attempt->host->user, false);
     }
     // The credentials are copied into the settings by configure(); clear the
     // password copy before the settings are freed.

@@ -129,6 +129,18 @@ FrameGrabStatus takeFrameStruct(const std::string& sessionId, void* dst,
 // the number of bytes written; 0 when the session has no cursor image.
 size_t copyCursorFor(const std::string& sessionId, void* dst, size_t capacity);
 std::string sendPointer(const std::string& sessionId, int x, int y, int mask);
+// RDP only (MS-RDPEI): queues one finger of the RDP touch channel. phase
+// 0 = down, 1 = move, 2 = up, 3 = cancel; id 0..254 is the RDPEI externalId
+// (only a label FreeRDP stores next to its internal contact slot — the wire
+// contactId is the slot index and is chosen by FreeRDP); x/y are desktop
+// pixels. Down/up/cancel are never merged or dropped; only consecutive moves
+// of the same finger coalesce. Returns "QUEUED" / "COALESCED",
+// "NOT_CONNECTED", "NOT_READY" (the RDPEI channel is not established yet),
+// "INVALID_SESSION", "UNSUPPORTED" (non-RDP session) or "FAIL touch: ...".
+// The session thread sends it through the RDPEI channel; a missing channel is
+// reported, never degraded to a mouse click.
+std::string sendTouch(const std::string& sessionId, int phase, int id, int x,
+                      int y);
 std::string sendKey(const std::string& sessionId, int keysym, int pressed);
 // Sends a whole already-composed UTF-8 string (the result of the phone IME
 // committing a composition) as keyboard input. NUL bytes are filtered, the

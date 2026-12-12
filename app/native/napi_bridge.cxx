@@ -240,6 +240,23 @@ napi_value SendPointer(napi_env env, napi_callback_info info) {
   }
   return MakeString(env, "FAIL pointer: need x, y, mask");
 }
+// sendTouch(sessionId, phase, id, x, y) -> string. RDP only: one finger of the
+// MS-RDPEI touch channel; phase 0 = down, 1 = move, 2 = up, 3 = cancel, id is
+// the RDPEI externalId (0..254), x/y are desktop pixels.
+napi_value SendTouch(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value argv[5];
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+      argc < 5)
+    return MakeString(env, "FAIL touch: need sessionId, phase, id, x, y");
+  std::string sessionId;
+  int phase = 0, finger = 0, x = 0, y = 0;
+  if (!GetStringArg(env, argv[0], 256, sessionId) ||
+      !GetIntArg(env, argv[1], phase) || !GetIntArg(env, argv[2], finger) ||
+      !GetIntArg(env, argv[3], x) || !GetIntArg(env, argv[4], y))
+    return MakeString(env, "FAIL touch: invalid arguments");
+  return MakeString(env, tianguan::sendTouch(sessionId, phase, finger, x, y));
+}
 napi_value SendKey(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
@@ -676,6 +693,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sessionStatus", nullptr, SessionStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendPointer", nullptr, SendPointer, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"sendTouch", nullptr, SendTouch, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendKey", nullptr, SendKey, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendText", nullptr, SendText, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"requestFullFrame", nullptr, RequestFullFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -708,7 +726,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 37, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 38, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

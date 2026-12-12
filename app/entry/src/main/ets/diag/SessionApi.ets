@@ -720,6 +720,24 @@ export function sendPointer(sessionId: string, x: number, y: number, mask: numbe
   }
 }
 
+/**
+ * RDP touch-screen mode only: one finger of the MS-RDPEI touch channel
+ * (phase 0 = down, 1 = move, 2 = up, 3 = cancel; id 0..254 is the RDPEI
+ * externalId — only a label for FreeRDP, the wire contactId is the slot index
+ * it assigns; x/y are desktop pixels). Returns 'QUEUED' / 'COALESCED' /
+ * 'NOT_CONNECTED' / 'NOT_READY' (the touch channel is not established) /
+ * 'UNSUPPORTED' (not an RDP session) / 'INVALID_SESSION' / 'FAIL touch: ...'.
+ */
+export function sendTouch(sessionId: string, phase: number, id: number, x: number,
+  y: number): string {
+  try {
+    return diag.sendTouch(sessionId, phase, id, x, y);
+  } catch (error) {
+    warn('sendTouch', error);
+    return 'INVALID_SESSION';
+  }
+}
+
 export function sendKey(sessionId: string, keysym: number, pressed: number): string {
   try {
     return diag.sendKey(sessionId, keysym, pressed);

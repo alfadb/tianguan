@@ -327,6 +327,21 @@ releaseSessionInput(sessionId: string): string   // 释放按键/按钮并清指
 - 返回 `QUEUED`、`COALESCED`、`NOT_CONNECTED`、`NOT_READY`、`INVALID_SESSION`。
 - 纯移动（`mask == 0`）可合并为最新位置；按下/抬起/滚轮不得静默丢弃。
 - `sendText`：把已组好的文本（手机输入法上屏的结果）按按键输入发往远端。VNC 逐码点发 Unicode keysym 按下并立即抬起；RDP 逐 UTF-16 码元发 Unicode 键盘事件；Sunshine 整串发一次 UTF-8 文本事件。返回 `QUEUED` / `INVALID_SESSION` / `NOT_CONNECTED` / `FAIL text: …`（空文本、超过 64 KiB、非法 UTF-8）。入队前过滤 NUL 字节；`releaseSessionInput` 与重连时与按键同样丢弃。文本内容不会写入任何日志。
+
+### 触摸注入（RDP 触控屏模式）
+
+```
+sendTouch(sessionId: string, phase: number, id: number, x: number, y: number): string
+```
+
+- **RDP 专用**，走 MS-RDPEI 触摸通道。会话页「触控屏模式」开启时，单指触摸经此接口发给远端；关闭时页面完全不调用它，触摸走原来的鼠标式路径。
+- `phase`：`0` = 按下、`1` = 移动、`2` = 抬起（用户正常抬手）、`3` = 取消。`3` 调 `RdpeiClientContext::TouchCancel`（写 `RDPINPUT_CONTACT_FLAG_UP | RDPINPUT_CONTACT_FLAG_CANCELED`），用于「这根手指被本地手势接管 / 模式切换」：双指捏合时第一指已经注入的按下不会因此被远端读成一次完整单击。正常抬手用 `2`（TouchEnd）。
+- `id`：RDPEI 的 externalId，取值 `0..254`。它只是 FreeRDP 记在内部触点槽位旁边的标签（`rdpei_contact()`），`0` 本身合法；线上 PDU 里的 contactId 是槽位下标，由 FreeRDP 分配，不是这个 id。页面把 ArkUI 的 `TouchObject.id` 映射为 `rawId + 1`（`1..254`）。`x`/`y` 为远端桌面像素，越界由原生层夹到画面内。
+- 返回 `QUEUED` / `COALESCED`（同一指连续移动合并为最新位置）、`NOT_CONNECTED`、`NOT_READY`（RDPEI 通道尚未建立）、`UNSUPPORTED`（非 RDP 会话）、`INVALID_SESSION` 或 `FAIL touch: …`（phase/id 越界）。按下与抬起永不合并、不会被队列裁剪。
+- 通道未建立时返回 `NOT_READY` 并丢弃事件，**不会**退化成鼠标左键点击；页面收到 `NOT_READY` / `UNSUPPORTED` 后把本窗口降级为鼠标式触摸并提示一次，开关偏好不因此改写，下一次开窗重试。通道建立/断开时原生分别回调 `setTouchChannelReady(true/false)`。
+- 原生启用方式：`preConnect` 里 `FreeRDP_MultiTouchInput = TRUE`，client-common 据此把 `rdpei` 动态通道加进通道表；通道接口在 `rdpeiChannelConnected` 里保存、`rdpeiChannelDisconnected` 里清空（本客户端不经过 `freerdp_client_OnChannelConnectedEventHandler`，`rdpClientContext::rdpei` 始终为 NULL，因此不能用 `freerdp_client_handle_touch()`——它在通道缺失时会退化成左键点击）。
+- 依赖 FreeRDP 上游补丁：`scripts/patches/freerdp-3.9.0-rdpei-11955.patch`（上游 PR #11955 + 0c87a5dd 回移）修正 `rdpei_add_contact()` 在 20 ms 合帧窗口内覆盖 DOWN/UP 的问题，并由 `scripts/build-rdp-deps.sh` 在构建依赖时应用。
+
 ### 主机光标（本地光标模式）
 
 ```

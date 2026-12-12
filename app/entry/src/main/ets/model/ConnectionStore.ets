@@ -126,6 +126,9 @@ function sameConnection(a: ConnectionEntry, b: ConnectionEntry): boolean {
     a.sunshineHostCursorHidden === b.sunshineHostCursorHidden &&
     a.sunshineFollowWindow === b.sunshineFollowWindow &&
     a.sunshineVsync === b.sunshineVsync &&
+    // Only RDP records carry this field: for other protocols its absence is
+    // the expected shape, so comparing it would report a spurious mismatch.
+    (a.protocol !== 'rdp' || a.rdpTouchMode === b.rdpTouchMode) &&
     a.audioMuted === b.audioMuted &&
     a.infoPanelVisible === b.infoPanelVisible;
 }
@@ -198,6 +201,15 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
   // Follow-window and vsync both default ON; only a literal false disables them.
   const sunshineFollowWindow = entry.sunshineFollowWindow !== false;
   const sunshineVsync = entry.sunshineVsync !== false;
+  // RDP touch screen: the default is applied at read time only (ON on a phone /
+  // tablet, OFF on the 2in1 — the session page passes the device form).
+  // Persisting must keep the field's presence: a record that never carried it
+  // (any non-RDP record, or an RDP record the user never switched) stays
+  // without it, so saving one connection cannot add it to all the others. The
+  // touch switch and the RDP form supply an explicit boolean, which lands here
+  // verbatim; an absent value stays absent.
+  const rdpTouchMode = typeof entry.rdpTouchMode === 'boolean' ?
+    entry.rdpTouchMode : undefined;
   // Audio and the info panel are per-connection preferences that default OFF;
   // only an explicit true enables them.
   const audioMuted = entry.audioMuted === true;
@@ -225,6 +237,7 @@ export function upsertConnection(entry: ConnectionEntry): ConnectionEntry {
     sunshineHostCursorHidden: sunshineHostCursorHidden,
     sunshineFollowWindow: sunshineFollowWindow,
     sunshineVsync: sunshineVsync,
+    rdpTouchMode: rdpTouchMode,
     audioMuted: audioMuted,
     infoPanelVisible: infoPanelVisible
   };

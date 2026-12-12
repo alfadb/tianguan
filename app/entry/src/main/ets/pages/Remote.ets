@@ -90,6 +90,7 @@ import {
   copyCursor, forgetTrustedFingerprint, parseFrameMeta, reconnectSession,
   releaseSessionInput,
   requestFullFrame, requestDesktopSize, sendKey, sendPointer, sendText,
+  sendTouch,
   sessionStatus,
   pauseSunshineStream, resumeSunshineStream, resolveSunshineConfirm,
   takeFrameRaw,
@@ -188,13 +189,23 @@ const TAP_SLOP_VP: number = 3;
 // from a third finger until every finger is up this page neither transforms
 // the view nor sends any remote pointer event.
 const MIN_BLOCKED_FINGERS: number = 3;
+// RDP 触控屏模式: the Down of a one-finger touch is held for this long before
+// it is injected. The second finger of a pinch lands inside the window, so the
+// pinch cancels the held Down before anything reached the remote: releasing an
+// already injected Down (TouchEnd) is what the remote reads as one complete
+// click. Inside the window a Move only updates the held point and an Up is a
+// quick tap (Down immediately followed by Up).
+const TOUCH_INJECT_TAP_WINDOW_MS: number = 70;
 // PC turns one physical mouse action into a real MouseEvent AND a synthetic
 // TouchEvent on the same component; handling both forwarded the click twice.
 // Only that one touch is the mouse's duplicate, so it is dropped when it
 // arrives within this window of the last real MouseEvent and starts no further
 // than MOUSE_TOUCH_DEDUPE_VP (vp) from the mouse point. A real finger on a
 // touchscreen is neither that close nor that close in time to a mouse action,
-// and two or more fingers never have a mouse counterpart at all.
+// and two or more fingers never have a mouse counterpart at all. RDP 触控屏
+// 模式 does not use this time/distance rule: its branch runs before it and
+// rejects a mouse-derived touch by the event's source (isPointerDerivedTouch),
+// so a real finger is never mistaken for the mouse's copy.
 const MOUSE_TOUCH_DEDUPE_MS: number = 150;
 const MOUSE_TOUCH_DEDUPE_VP: number = 10;
 
@@ -1305,6 +1316,43 @@ struct Remote {
   // remote pointer event is sent.
   private multiTouchBlocked: boolean = false;
 
+  // --- RDP 触控屏模式 -------------------------------------------------------
+  // Per-connection switch on every RDP session (persisted as
+  // ConnectionEntry.rdpTouchMode; default ON on a phone / tablet, OFF on the
+  // 2in1). When on, one finger is forwarded to the remote RDPEI touch channel
+  // (the local tap/long-press path is bypassed), while two or more fingers stay
+  // the local view gesture (pinch / two-finger pan) exactly like in mouse mode.
+  // A page that finds the native channel unavailable (sendTouch answers
+  // NOT_READY / UNSUPPORTED) falls back to the mouse-style touch path for the
+  // rest of this window.
+  @State private rdpTouchMode: boolean = false;
+  /** The saved connection of this session is RDP (set in bootstrap). */
+  private rdpProtocol: boolean = false;
+  // TouchObject.id of every finger whose Down was injected on the remote and
+  // whose Up/Cancel has not been forwarded yet.
+  private touchInjectedIds: Set<number> = new Set<number>();
+  // The one-finger Down waiting for TOUCH_INJECT_TAP_WINDOW_MS before it is
+  // injected. -1 = none pending; while pending the finger is NOT in
+  // touchInjectedIds, because nothing has reached the remote yet.
+  // touchPendingX/Y is its latest point; the timer injects it once the window
+  // expires.
+  private touchPendingId: number = -1;
+  private touchPendingX: number = 0;
+  private touchPendingY: number = 0;
+  private touchPendingTimer: number = -1;
+  // Fingers of the local two-finger view gesture while the touch mode is on.
+  // From the second finger's Down on, no finger of that gesture is injected: a
+  // finger that was already injected is cancelled on the remote at once
+  // (TouchCancel at its last remote point) and every finger stays excluded
+  // until all of them are up. Injection resumes with the next fresh one-finger
+  // Down.
+  private touchLocalGestureIds: Set<number> = new Set<number>();
+  // Last remote point sent for every injected finger, used to cancel it when
+  // the mode switches or a local gesture takes over.
+  private touchInjectLastPos: Map<number, number[]> = new Map<number, number[]>();
+  // One-shot guard for the "channel unavailable, switched to mouse" notice.
+  private touchUnavailableNotified: boolean = false;
+
   // --- Raw gamepad probe (Sunshine sessions, always on this round) ----------
   // Device ids already identified as gamepads: every later key from them is
   // logged and consumed even if its key code is outside the controller ranges.
@@ -1447,6 +1495,17 @@ struct Remote {
     // restarts the stream: the configured tier / custom size is kept.
     this.sunshineFollowWindow = cursorEntry === undefined ? true :
       cursorEntry.sunshineFollowWindow !== false;
+    // RDP 触控屏模式: per connection, on every RDP session and every device
+    // form. Default ON on a phone / tablet (a finger is the only pointer the
+    // page has) and OFF on the 2in1 (its touch screen also has a mouse next to
+    // it); an explicit value in the record wins on either form. The channel
+    // itself is a dynamic channel that may not be up yet; the first
+    // sendTouch() tells, and forwardInjectTouch() falls back for this window.
+    this.rdpProtocol = this.sessionProtocol() === 'rdp';
+    const savedTouchMode: boolean | undefined = cursorEntry === undefined ?
+      undefined : cursorEntry.rdpTouchMode;
+    this.rdpTouchMode = this.rdpProtocol &&
+      (this.pcUi ? savedTouchMode === true : savedTouchMode !== false);
     if (!this.sunshineFollowWindow && this.sunshineFollowTimer >= 0) {
       clearTimeout(this.sunshineFollowTimer);
       this.sunshineFollowTimer = -1;
@@ -1532,6 +1591,12 @@ struct Remote {
     this.cancelGeometryRefresh();
     this.cancelLongPress('teardown');
     this.resetTouchPressState();
+    // The window (and its session) is going away: drop the held tap window and
+    // forget the injected fingers without sending anything.
+    this.cancelPendingInjectDown('teardown');
+    this.touchInjectedIds.clear();
+    this.touchInjectLastPos.clear();
+    this.touchLocalGestureIds.clear();
     // The IME client must be detached before this window goes away; the call is
     // idempotent and safe when no keyboard is up.
     this.closeSoftKeyboard();
@@ -2596,17 +2661,18 @@ struct Remote {
    *     the phone's rotate switch);
    *   - 设置 sub-fan: settingsSubmenuEntries() — 本地光标? (Sunshine on the 2in1
    *     only: it hides the SYSTEM pointer, and a phone/tablet has none),
-   *     远端光标? (Sunshine), 音频? (Sunshine/RDP), 信息面板, 横竖屏? (phone
-   *     whose window allows rotation) (no 返回 item; tapping the bubble or
-   *     outside the menu closes the whole menu).
+   *     远端光标? (Sunshine), 音频? (Sunshine/RDP), 信息面板, 触控屏? (RDP on
+   *     every device form), 横竖屏? (phone whose window allows rotation) (no 返回
+   *     item; tapping the bubble or outside the menu closes the whole menu).
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
     if (this.bubbleMenuSubmenu === 'settings') {
       return settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
-        this.sessionHasAudio(), this.showRotateEntry());
+        this.sessionHasAudio(), this.showRotateEntry(), this.showTouchModeEntry());
     }
     return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol,
-      this.sessionHasAudio(), this.showRotateEntry(), this.pcUi);
+      this.sessionHasAudio(), this.showRotateEntry(), this.pcUi,
+      this.showTouchModeEntry());
   }
 
   /**
@@ -2617,6 +2683,15 @@ struct Remote {
    */
   private showRotateEntry(): boolean {
     return this.phoneUi && !this.rotationBlockedByWindow;
+  }
+
+  /**
+   * 触控屏 entry gate: every RDP session, on every device form (phone, tablet,
+   * 2in1). The channel's availability is decided by the native side on the
+   * first send; an unavailable channel degrades the switch at runtime.
+   */
+  private showTouchModeEntry(): boolean {
+    return this.rdpProtocol;
   }
 
   private bubbleMenuCount(): number {
@@ -2652,6 +2727,9 @@ struct Remote {
     if (action === 'audio') {
       return !this.audioMuted;
     }
+    if (action === 'touch-mode') {
+      return this.rdpTouchMode;
+    }
     return false;
   }
 
@@ -2667,9 +2745,10 @@ struct Remote {
   private bubbleMenuLargeFan(): boolean {
     const mainCount = mainBubbleMenuEntries(this.pcUi, this.phoneUi,
       this.sunshineProtocol, this.sessionHasAudio(), this.showRotateEntry(),
-      this.pcUi).length;
+      this.pcUi, this.showTouchModeEntry()).length;
     const subCount = settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
-      this.sessionHasAudio(), this.showRotateEntry()).length;
+      this.sessionHasAudio(), this.showRotateEntry(),
+      this.showTouchModeEntry()).length;
     return mainCount >= 4 || subCount >= 4;
   }
 
@@ -2910,6 +2989,10 @@ struct Remote {
     if (action === 'info-panel') {
       this.infoPanelVisible = !this.infoPanelVisible;
       this.persistInfoPanelVisible(this.infoPanelVisible);
+      return;
+    }
+    if (action === 'touch-mode') {
+      this.toggleRdpTouchMode();
       return;
     }
     if (action === 'rotate') {
@@ -3341,6 +3424,47 @@ struct Remote {
     }
     entry.infoPanelVisible = visible;
     upsertConnection(entry);
+  }
+
+  /** Records the RDP touch-screen switch on the saved connection. */
+  private persistRdpTouchMode(enabled: boolean): void {
+    const entry = this.connectionEntry();
+    if (entry === undefined || entry.rdpTouchMode === enabled) {
+      return;
+    }
+    entry.rdpTouchMode = enabled;
+    upsertConnection(entry);
+  }
+
+  /**
+   * 触控屏 radial-menu action. Turning it off cancels every injected finger
+   * (TouchCancel at its last remote point) and drops the held tap window, then
+   * persists the switch; the next one-finger touch uses the mouse-style path.
+   * Turning it on does not change the running gesture: fingers that are already
+   * down stay local (they are added to the exclusion set) until they lift.
+   */
+  private toggleRdpTouchMode(): void {
+    if (!this.rdpProtocol || this.sessionId.length === 0) {
+      return;
+    }
+    const enabled = !this.rdpTouchMode;
+    this.cancelPendingInjectDown('mode-toggle');
+    if (!enabled) {
+      this.releaseInjectedFingers();
+    }
+    this.touchLocalGestureIds.clear();
+    this.rdpTouchMode = enabled;
+    if (enabled && this.touchFingerIds.size > 0) {
+      // A gesture that started in mouse mode must not be injected halfway: keep
+      // its fingers local until they are all up (the set is pruned on Up).
+      this.touchFingerIds.forEach((id: number): void => {
+        this.touchLocalGestureIds.add(id);
+      });
+    }
+    this.persistRdpTouchMode(enabled);
+    this.showCursorNotice(enabled ? '触控屏模式：开' : '触控屏模式：关');
+    hilog.info(DOMAIN, TAG, 'remote 触控屏模式=%{public}s session=%{public}s',
+      enabled ? 'on' : 'off', this.sessionId);
   }
 
   /**
@@ -5484,6 +5608,382 @@ struct Remote {
   }
 
   // -------------------------------------------------------------------------
+  // RDP 触控屏模式: fingers on the remote RDPEI touch channel.
+  //
+  // One finger is the remote touch, but its Down is first held for
+  // TOUCH_INJECT_TAP_WINDOW_MS: a second finger (a local pinch) or a quick lift
+  // inside that window resolves the touch locally, so a pinch never reaches the
+  // remote as a complete click. Two fingers always belong to the local view
+  // gesture exactly like in mouse mode; any finger already injected is
+  // cancelled (phase 3) at its last remote point, not released as a tap.
+  // -------------------------------------------------------------------------
+
+  /**
+   * True when ArkUI derived this TouchEvent from a pointer device instead of a
+   * real contact on the screen. On the 2in1 one physical mouse action arrives
+   * twice: as onMouse (the mouse path already forwarded it) and as a synthetic
+   * TouchEvent whose source is the pointer. Only a real finger / pen may enter
+   * the RDPEI channel — injecting the synthetic copy too would deliver every
+   * mouse click a second time, as a touch click. The check keys on the event's
+   * own source (SourceType / SourceTool), not on the 150 ms dedupe heuristic,
+   * so a real finger that happens to land right after a mouse action is still
+   * injected.
+   */
+  private isPointerDerivedTouch(event: TouchEvent): boolean {
+    return event.source === SourceType.Mouse ||
+      event.sourceTool === SourceTool.MOUSE ||
+      event.sourceTool === SourceTool.TOUCHPAD ||
+      event.sourceTool === SourceTool.JOYSTICK;
+  }
+
+  /**
+   * Forwards every finger that changed in this event to the remote RDPEI
+   * channel. changedTouches names the fingers of this transition (Down adds,
+   * Move moves, Up/Cancel lifts); touches is only a fallback when a runtime
+   * reports no changed list. No local press/long-press/double-click logic runs
+   * here. A touch that a pointer device synthesized is not forwarded at all
+   * (see isPointerDerivedTouch): the mouse path owns that action.
+   */
+  private forwardInjectTouch(event: TouchEvent): void {
+    if (this.isPointerDerivedTouch(event)) {
+      hilog.debug(DOMAIN, TAG,
+        '触控屏模式忽略指针合成触摸 type=%{public}s source=%{public}d sourceTool=%{public}d',
+        Remote.touchTypeName(event.type), event.source, event.sourceTool);
+      return;
+    }
+    let phase = 1;
+    if (event.type === TouchType.Down) {
+      phase = 0;
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      phase = 2;
+    }
+    let changed = event.changedTouches;
+    if (changed.length === 0 && phase !== 2) {
+      changed = event.touches;
+    }
+    for (let i = 0; i < changed.length; i++) {
+      const touch = changed[i];
+      // A Move or a Down that follows a cancelled sequence must not continue a
+      // finger whose contact never existed remotely.
+      if (this.touchLocalGestureIds.has(touch.id)) {
+        if (phase === 2) {
+          this.touchLocalGestureIds.delete(touch.id);
+        }
+        continue;
+      }
+      // The tap window: a Down is not sent yet. A Move only updates the held
+      // point (nothing reaches the remote), an Up inside the window is a quick
+      // tap (Down + Up), and a second finger cancels the held Down without
+      // sending anything (see handOverInjectToLocalGesture).
+      if (phase === 1 &&
+          this.updatePendingInjectDown(touch.id, touch.x, touch.y)) {
+        continue;
+      }
+      if (phase === 2 && this.touchPendingId === touch.id) {
+        if (event.type === TouchType.Cancel) {
+          this.cancelPendingInjectDown('cancel-touch');
+        } else {
+          this.flushPendingTap();
+        }
+        continue;
+      }
+      const point = this.mapToRemote(touch.x, touch.y);
+      let rx = point[0];
+      let ry = point[1];
+      if (rx < 0 || ry < 0) {
+        if (phase === 2) {
+          // Never lose a release: use the last known-good remote point.
+          rx = this.lastRemoteX;
+          ry = this.lastRemoteY;
+          if (rx >= 0 && ry >= 0) {
+            this.touchInjectLastPos.set(touch.id, [rx, ry]);
+            this.sendTouchPhase(phase, touch.id, rx, ry);
+          }
+        }
+        // Down/Move outside the picture (letterbox): nothing to inject.
+        continue;
+      }
+      if (phase === 0) {
+        // Held for the tap window; the timer sends it when no second finger
+        // arrived in time.
+        this.startPendingInjectDown(touch.id, touch.x, touch.y);
+        continue;
+      }
+      this.lastRemoteX = rx;
+      this.lastRemoteY = ry;
+      // Remember where this finger was last sent — the mode switch / a local
+      // gesture cancels it there.
+      this.touchInjectLastPos.set(touch.id, [rx, ry]);
+      this.sendTouchPhase(phase, touch.id, rx, ry);
+    }
+    // A Cancel ends the whole sequence, so a held Down must not survive it.
+    if (event.type === TouchType.Cancel) {
+      this.cancelPendingInjectDown('cancel-touch');
+    }
+  }
+
+  /**
+   * Sends one phase for one finger and keeps the injected set in step. The
+   * contact id is mapped here so every caller uses the same RDPEI externalId.
+   */
+  private sendTouchPhase(phase: number, rawId: number, x: number, y: number): void {
+    if (!this.rdpTouchMode || this.sessionId.length === 0) {
+      return;
+    }
+    const contact = this.touchContactId(rawId);
+    const result = sendTouch(this.sessionId, phase, contact, x, y);
+    if (result === 'NOT_READY' || result === 'UNSUPPORTED') {
+      this.degradeRdpTouchMode(result);
+      return;
+    }
+    if (result !== 'QUEUED' && result !== 'COALESCED') {
+      hilog.warn(DOMAIN, TAG,
+        '触摸注入失败 phase=%{public}d id=%{public}d result=%{public}s',
+        phase, contact, result);
+      return;
+    }
+    if (phase === 0) {
+      this.noteInjectedFinger(rawId, true);
+    } else if (phase === 2 || phase === 3) {
+      this.noteInjectedFinger(rawId, false);
+    }
+  }
+
+  /**
+   * The native side reports the touch channel unavailable (dynamic channel not
+   * established yet, or the session is not RDP): switch this window back to the
+   * mouse-style path and say so once. The preference is not persisted — the
+   * next window tries the channel again.
+   */
+  private degradeRdpTouchMode(result: string): void {
+    if (!this.rdpTouchMode) {
+      return;
+    }
+    this.cancelPendingInjectDown('channel-unavailable');
+    this.rdpTouchMode = false;
+    this.touchInjectedIds.clear();
+    this.touchInjectLastPos.clear();
+    this.touchLocalGestureIds.clear();
+    hilog.warn(DOMAIN, TAG,
+      '触控屏模式不可用（result=%{public}s），本窗口回退鼠标式触摸 session=%{public}s',
+      result, this.sessionId);
+    if (!this.touchUnavailableNotified) {
+      this.touchUnavailableNotified = true;
+      this.showCursorNotice('触控屏模式不可用，已切换为鼠标');
+    }
+  }
+
+  /**
+   * Starts the tap window of one finger. Its Down is not sent now: the finger
+   * and its latest point are held, and the timer injects the Down once
+   * TOUCH_INJECT_TAP_WINDOW_MS passed with no second finger
+   * (handOverInjectToLocalGesture) and no Up (flushPendingTap) meanwhile.
+   */
+  private startPendingInjectDown(id: number, vpX: number, vpY: number): void {
+    this.cancelPendingInjectDown('new-down');
+    this.touchPendingId = id;
+    this.touchPendingX = vpX;
+    this.touchPendingY = vpY;
+    this.touchPendingTimer = setTimeout((): void => {
+      this.touchPendingTimer = -1;
+      this.injectPendingDown();
+    }, TOUCH_INJECT_TAP_WINDOW_MS);
+  }
+
+  /** A Move inside the window only moves the held point. */
+  private updatePendingInjectDown(id: number, vpX: number, vpY: number): boolean {
+    if (this.touchPendingId !== id) {
+      return false;
+    }
+    this.touchPendingX = vpX;
+    this.touchPendingY = vpY;
+    return true;
+  }
+
+  /**
+   * The window expired with the finger still down, so the held Down goes out
+   * now, at the point the finger has reached, and the finger joins the injected
+   * set.
+   */
+  private injectPendingDown(): void {
+    const id = this.touchPendingId;
+    if (id < 0) {
+      return;
+    }
+    // The window injects only a finger that is still down. A second finger
+    // cancelled the held Down earlier, so this is the "one finger, still
+    // pressed" case; a swallowed Up or a Cancel without a change list must not
+    // leave a pressed contact behind.
+    if (this.disposed || !this.rdpTouchMode) {
+      this.cancelPendingInjectDown('abort');
+      return;
+    }
+    if (!this.touchFingerIds.has(id)) {
+      this.cancelPendingInjectDown('not-down');
+      return;
+    }
+    const vpX = this.touchPendingX;
+    const vpY = this.touchPendingY;
+    this.touchPendingId = -1;
+    const point = this.mapToRemote(vpX, vpY);
+    const rx = point[0];
+    const ry = point[1];
+    if (rx < 0 || ry < 0) {
+      return;
+    }
+    this.lastRemoteX = rx;
+    this.lastRemoteY = ry;
+    this.touchInjectLastPos.set(id, [rx, ry]);
+    this.sendTouchPhase(0, id, rx, ry);
+  }
+
+  /**
+   * The held finger lifted inside the window, so this is a quick tap: Down and
+   * Up go out immediately, in that order. They are separate calls (and the
+   * FreeRDP patch makes every state transition its own frame), so the Up cannot
+   * swallow the Down.
+   */
+  private flushPendingTap(): void {
+    const id = this.touchPendingId;
+    if (id < 0) {
+      return;
+    }
+    const vpX = this.touchPendingX;
+    const vpY = this.touchPendingY;
+    this.touchPendingId = -1;
+    if (this.touchPendingTimer >= 0) {
+      clearTimeout(this.touchPendingTimer);
+      this.touchPendingTimer = -1;
+    }
+    const point = this.mapToRemote(vpX, vpY);
+    let rx = point[0];
+    let ry = point[1];
+    if (rx < 0 || ry < 0) {
+      // Never lose a release: use the last known-good remote point.
+      rx = this.lastRemoteX;
+      ry = this.lastRemoteY;
+    }
+    if (rx < 0 || ry < 0) {
+      return;
+    }
+    this.lastRemoteX = rx;
+    this.lastRemoteY = ry;
+    this.touchInjectLastPos.set(id, [rx, ry]);
+    this.sendTouchPhase(0, id, rx, ry);
+    // A Down that already degraded the mode must not be followed by an Up.
+    if (this.rdpTouchMode) {
+      this.sendTouchPhase(2, id, rx, ry);
+    }
+  }
+
+  /** Drops the held Down of the window, sending nothing. */
+  private cancelPendingInjectDown(outcome: string): void {
+    const id = this.touchPendingId;
+    if (id < 0) {
+      return;
+    }
+    this.touchPendingId = -1;
+    if (this.touchPendingTimer >= 0) {
+      clearTimeout(this.touchPendingTimer);
+      this.touchPendingTimer = -1;
+    }
+  }
+
+  /**
+   * A second finger landed, so this gesture belongs to the local view (pinch /
+   * two-finger pan) exactly as in mouse mode. A Down still inside its tap
+   * window is dropped here without sending anything — that is what keeps a
+   * pinch from arriving as one complete click. Every finger already injected is
+   * cancelled on the remote (TouchCancel at its last remote point, not
+   * TouchEnd: this is not the user's lift), and every finger of the gesture is
+   * excluded until all of them are up.
+   */
+  private handOverInjectToLocalGesture(event: TouchEvent): void {
+    this.cancelPendingInjectDown('cancel-second-finger');
+    this.releaseInjectedFingers();
+    // A pending Down of a finger that was never injected belongs to this local
+    // gesture too; it is simply dropped.
+    const ids: number[] = [];
+    for (let i = 0; i < event.touches.length; i++) {
+      ids.push(event.touches[i].id);
+    }
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      const id = event.changedTouches[i].id;
+      if (ids.indexOf(id) < 0) {
+        ids.push(id);
+      }
+    }
+    for (let i = 0; i < ids.length; i++) {
+      this.touchLocalGestureIds.add(ids[i]);
+    }
+  }
+
+  /**
+   * TouchObject.id -> RDPEI externalId. The externalId is a label FreeRDP keeps
+   * next to its own slot index, so 0 would be legal; the historical 1..254
+   * range is kept (+1). Ids outside 0..253 wrap into that range.
+   */
+  private touchContactId(rawId: number): number {
+    const normalized = rawId >= 0 && rawId <= 253 ? rawId :
+      ((rawId % 254) + 254) % 254;
+    return normalized + 1;
+  }
+
+  /** Adds/removes one finger of the injected set. */
+  private noteInjectedFinger(id: number, down: boolean): void {
+    if (down) {
+      this.touchInjectedIds.add(id);
+    } else {
+      this.touchInjectedIds.delete(id);
+      this.touchInjectLastPos.delete(id);
+    }
+  }
+
+  /**
+   * Cancels every finger that is still injected on the remote, then forgets
+   * the set. Used when the mode switches off or a local gesture takes the touch
+   * over: the remote must not keep a contact pressed that no later Up will
+   * release.
+   */
+  private releaseInjectedFingers(): void {
+    const ids: number[] = [];
+    this.touchInjectedIds.forEach((id: number): void => {
+      ids.push(id);
+    });
+    ids.sort((a: number, b: number): number => a - b);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const pos = this.touchInjectLastPos.get(id);
+      if (pos === undefined) {
+        continue;
+      }
+      this.sendTouchPhase(3, id, pos[0], pos[1]);
+    }
+    this.touchInjectedIds.clear();
+    this.touchInjectLastPos.clear();
+  }
+
+  /** Drops excluded ids that are not down any more (see the onTouch caller). */
+  private pruneLocalGestureIds(event: TouchEvent): void {
+    if (this.touchLocalGestureIds.size === 0) {
+      return;
+    }
+    const downIds: number[] = [];
+    for (let i = 0; i < event.touches.length; i++) {
+      downIds.push(event.touches[i].id);
+    }
+    const lifted: number[] = [];
+    this.touchLocalGestureIds.forEach((id: number): void => {
+      if (downIds.indexOf(id) < 0) {
+        lifted.push(id);
+      }
+    });
+    for (let i = 0; i < lifted.length; i++) {
+      this.touchLocalGestureIds.delete(lifted[i]);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Touch press delay and three-finger block. The touch sequence is shared
   // with the two-finger view gestures: a press must not go out before it is
   // known that the touch is not a pinch, and three or more fingers must not
@@ -7568,6 +8068,9 @@ struct Remote {
     } else if (this.bubbleMenuSymbol(index) === 'rectangle_portrait_rotate') {
       SymbolGlyph($r('sys.symbol.rectangle_portrait_rotate'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'hand_tap') {
+      SymbolGlyph($r('sys.symbol.hand_tap'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else if (this.bubbleMenuSymbol(index) === 'arrow_up_left') {
       SymbolGlyph($r('sys.symbol.arrow_up_left'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
@@ -7923,6 +8426,53 @@ struct Remote {
             // Raw gamepad probe: touch press / release and hover enter / exit
             // (prefix hover); moves are not logged.
             this.logGamepadTouch(event);
+            // RDP 触控屏模式: gesture ownership (all device forms; the 2in1 too).
+            //  - one finger is the remote touch: every changed finger goes to
+            //    the remote RDPEI channel (forwardInjectTouch), but the Down is
+            //    first held for TOUCH_INJECT_TAP_WINDOW_MS so a second finger
+            //    or a quick lift inside the window resolves it locally; the
+            //    local press/long-press/release/double-click path below is
+            //    skipped for that finger;
+            //  - two fingers belong to the local view gesture (pinch /
+            //    two-finger pan) exactly like in mouse mode: the event falls
+            //    through to the local path below and nothing is injected;
+            //  - a finger already injected when the second finger lands is
+            //    cancelled (TouchCancel) at its last remote point, and the
+            //    whole gesture stays excluded until every finger is up;
+            //  - a TouchEvent that PC synthesized from a mouse action is not a
+            //    finger at all: forwardInjectTouch drops it by its source
+            //    (isPointerDerivedTouch) and the mouse path already forwarded
+            //    that action, so no click is delivered twice.
+            if (this.rdpTouchMode) {
+              if (event.type !== TouchType.Up &&
+                  event.type !== TouchType.Cancel) {
+                // A Down/Move lists every finger still down; an excluded id
+                // missing here has lifted, and keeping it would swallow the
+                // next finger that reuses the runtime id.
+                this.pruneLocalGestureIds(event);
+              }
+              const fingers = this.updateTouchFingers(event);
+              if (fingers >= 2) {
+                this.handOverInjectToLocalGesture(event);
+              } else if (this.touchLocalGestureIds.size === 0) {
+                if (event.type === TouchType.Down) {
+                  this.pointerOverPicture = true;
+                  this.refreshCursorVisibility();
+                  this.closeBubbleMenu('picture-touch');
+                  this.requestViewFocus();
+                }
+                this.forwardInjectTouch(event);
+                return;
+              } else if (fingers === 0) {
+                // The last finger of the local gesture is up: nothing is left
+                // to exclude, and the local path below closes its two-finger
+                // state. The release itself was already sent when the gesture
+                // was handed over.
+                this.touchLocalGestureIds.clear();
+              }
+              // Fall through: two or more fingers, or the remaining finger of
+              // the local gesture, must not inject.
+            }
             // On PC one physical mouse action also produces a synthetic
             // TouchEvent. The mouse path keeps that action; only this single
             // touch is dropped (isMouseDuplicateTouch) so handling both can no

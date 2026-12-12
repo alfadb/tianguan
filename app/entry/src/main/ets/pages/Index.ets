@@ -467,6 +467,14 @@ struct Index {
   @State private formSunshineFollowWindow: boolean = true;
   /** true waits for vsync; the form checkbox is the inverse (low latency). */
   @State private formSunshineVsync: boolean = true;
+  /**
+   * RDP only (any device form): send one finger as a real touch (MS-RDPEI)
+   * instead of mouse emulation. Default ON on a phone / tablet and OFF on the
+   * 2in1; editing an entry shows its recorded value (explicit true = checked on
+   * the 2in1 too). The checkbox is hidden for non-RDP protocols, where the
+   * previous value is saved back.
+   */
+  @State private formRdpTouchMode: boolean = false;
   @State private formPort: string = DEFAULT_PORT;
   @State private formGroup: string = '';
   @State private formPassword: string = '';
@@ -921,6 +929,7 @@ struct Index {
     this.formSunshineRemoteCursor = true;
     this.formSunshineFollowWindow = true;
     this.formSunshineVsync = true;
+    this.formRdpTouchMode = !this.pcUi;
     this.resetSunshineQuality(SUNSHINE_PRESET_BALANCED, SUNSHINE_CODEC_AUTO);
     this.formPort = DEFAULT_PORT;
     this.formGroup = this.selectedGroup === '__all__' || this.selectedGroup === UNGROUPED
@@ -967,6 +976,11 @@ struct Index {
     }
     this.formSunshineFollowWindow = entry.sunshineFollowWindow !== false;
     this.formSunshineVsync = entry.sunshineVsync !== false;
+    // 触控屏模式 defaults ON on a phone / tablet (a finger is the only
+    // pointer there) and OFF on the 2in1: an absent field shows unchecked
+    // there, and only an explicit true shows it checked (saved back as true).
+    this.formRdpTouchMode = this.pcUi ? entry.rdpTouchMode === true :
+      entry.rdpTouchMode !== false;
     this.formPort = entry.port;
     this.formGroup = entry.group;
     this.formSavePassword = entry.savePassword;
@@ -1149,6 +1163,13 @@ struct Index {
         (previous === undefined ? false : previous.sunshineHostCursorHidden === true),
       sunshineFollowWindow: sunshine ? this.formSunshineFollowWindow : true,
       sunshineVsync: sunshine ? this.formSunshineVsync : true,
+      // 触控屏模式 is edited on every RDP form (phone / tablet / 2in1), so an
+      // RDP record always stores the checkbox value (explicit true / false).
+      // The form hides it for other protocols, so those records keep the
+      // previous value exactly — including "no field at all", so saving a
+      // VNC/Sunshine record never adds an RDP-only key to it.
+      rdpTouchMode: protocol === 'rdp' ? this.formRdpTouchMode :
+        (previous === undefined ? undefined : previous.rdpTouchMode),
       // Audio / the info panel are not edited in the form, so the previous
       // record's value is kept (false for a brand-new record).
       audioMuted: previous === undefined ? false : previous.audioMuted === true,
@@ -1208,6 +1229,7 @@ struct Index {
       sunshineHostCursorHidden: entry.sunshineHostCursorHidden,
       sunshineFollowWindow: entry.sunshineFollowWindow,
       sunshineVsync: entry.sunshineVsync,
+      rdpTouchMode: entry.rdpTouchMode,
       audioMuted: entry.audioMuted,
       infoPanelVisible: entry.infoPanelVisible
     };
@@ -2176,6 +2198,21 @@ struct Index {
         TextInput({ text: this.formDomain, placeholder: '域（可留空）' })
           .height(40)
           .onChange((value: string) => { this.formDomain = value; })
+        // Every RDP session has the touch channel: on the 2in1 a finger on the
+        // touch screen can be sent as a real touch while the mouse keeps the
+        // ordinary pointer path (the default there is OFF, see openFormNew).
+        Row({ space: 8 }) {
+          Checkbox()
+            .select(this.formRdpTouchMode)
+            .onChange((checked: boolean) => { this.formRdpTouchMode = checked; })
+          Text('触控屏模式').fontSize(14).layoutWeight(1)
+        }
+        Text(this.pcUi
+          ? '开：单指作为触摸发给远端（Windows 10 及以上），双指仍为本机缩放；关：手指模拟鼠标（轻点=左键，长按=右键）。开启后手指作为触摸发给远端，鼠标不受影响'
+          : '开：单指作为触摸发给远端（Windows 10 及以上），双指仍为本机缩放；关：手指模拟鼠标（轻点=左键，长按=右键）')
+          .fontSize(11)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
       }
       if (this.formProtocol === 'sunshine') {
         // Sunshine launches an app by title from the host's /applist; empty
