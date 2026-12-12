@@ -270,8 +270,9 @@ fi
 # 4. FreeRDP 3.9.0: minimal client + winpr static PIC, OpenSSL/zlib/FFmpeg from
 #    the shared prefix. OHOS musl libc exposes no pthread_cancel declaration or
 #    dynamic symbol, so WinPR's TerminateThread must take the "not supported"
-#    branch. Two source changes are applied to a disposable copy of the
-#    checkout: this TerminateThread branch and the addin-provider guard below.
+#    branch. Three source changes are applied to a disposable copy of the
+#    checkout: this TerminateThread branch, the addin-provider guard below and
+#    the RDPEI touch-frame backport from upstream PR #11955.
 # ---------------------------------------------------------------------------
 freerdp_copy="$build/freerdp-src"
 freerdp_build="$build/freerdp-build"
@@ -341,6 +342,47 @@ patch -d "$freerdp_copy" -p1 --batch --forward \
     cat "$build/freerdp-addin-patch.log" >&2
     exit 1
   }
+
+# channels/rdpei/client/rdpei_main.c: backport of upstream PR #11955 (shipped in
+# FreeRDP 3.18.0). rdpei_add_contact() overwrites the buffered contact of a slot
+# on every Touch* call while the ~20 ms rdpei_add_frame() path only sends what
+# the slot holds when it runs, so a DOWN followed by an UPDATE, or the UPDATE
+# that rdpei_touch_end() writes just before UP, is merged away. The server then
+# never sees the DOWN, and the UP frame does not repeat the last UPDATE
+# coordinates, which makes the Windows RDP host cancel the touch (MS-RDPEI
+# 3.1.1.1). The patch flushes the pending frame when a dirty slot changes
+# contactFlags (a state transition) instead of overwriting it. It also carries
+# upstream 0c87a5dd: that flush can send a pending UP, which deactivates the
+# slot; re-touching the same externalId inside the same 20 ms window (ArkUI
+# reuses TouchObject.id) would then write the new DOWN into an inactive slot and
+# every later UPDATE/UP of that contact would be dropped, so the patch restores
+# active/externalId/contactId afterwards and returns the flush error. It is
+# applied to the disposable copy only; a copy that already contains the hunks is
+# skipped so the step stays idempotent, and any real mismatch fails the build.
+rdpei_patch="$repo/scripts/patches/freerdp-3.9.0-rdpei-11955.patch"
+test -f "$rdpei_patch" || {
+  echo "Missing FreeRDP RDPEI patch: $rdpei_patch" >&2
+  exit 1
+}
+if patch -d "$freerdp_copy" -p1 --batch --forward --dry-run \
+  < "$rdpei_patch" > "$build/freerdp-rdpei-patch.log" 2>&1; then
+  patch -d "$freerdp_copy" -p1 --batch --forward \
+    < "$rdpei_patch" >> "$build/freerdp-rdpei-patch.log" 2>&1 || {
+      echo 'FreeRDP RDPEI patch failed to apply' >&2
+      cat "$build/freerdp-rdpei-patch.log" >&2
+      exit 1
+    }
+  printf 'FreeRDP RDPEI patch (PR #11955): applied %s\n' "$rdpei_patch"
+elif patch -d "$freerdp_copy" -p1 --batch --reverse --dry-run \
+  < "$rdpei_patch" > /dev/null 2>&1; then
+  printf 'FreeRDP RDPEI patch (PR #11955): already applied, skipped %s\n' "$rdpei_patch"
+  printf 'FreeRDP RDPEI patch (PR #11955): already applied, skipped\n' \
+    >> "$build/freerdp-rdpei-patch.log"
+else
+  echo 'FreeRDP RDPEI patch does not apply and is not already applied' >&2
+  patch -d "$freerdp_copy" -p1 --batch --dry-run < "$rdpei_patch" >&2 || true
+  exit 1
+fi
 
 # Channel notes: 剪贴板通道（RDP 双向文本剪贴板）is enabled as
 #   -DCHANNEL_CLIPRDR=ON -DCHANNEL_CLIPRDR_CLIENT=ON -DCHANNEL_CLIPRDR_SERVER=OFF.

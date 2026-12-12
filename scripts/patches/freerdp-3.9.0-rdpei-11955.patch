@@ -1,0 +1,86 @@
+# ---------------------------------------------------------------------------
+# FreeRDP 3.9.0 backport of the RDPEI frame-overwrite fix (two hunks).
+#
+# Hunk 2, source A - upstream PR #11955
+#   "[channels,rdpei] fix not sending essential touch events"
+#   https://github.com/FreeRDP/FreeRDP/pull/11955
+#   merged 2025-10-24 as 10e073991022061dd523cab6c02054532f54b3ae
+#   (squashed source commit 45e8705fd7c5, shipped in FreeRDP 3.18.0)
+#   Why (rdpei_main.c:1024-1041 in 3.9.0): rdpei_add_contact() overwrites the
+#   buffered contact of a slot on every Touch* call, and the ~20 ms
+#   rdpei_add_frame() path only sends what the slot holds when it runs. Any two
+#   events of the same contact inside one 20 ms window are therefore merged into
+#   the last one: a DOWN is lost when an UPDATE follows it, and the UPDATE that
+#   rdpei_touch_end() writes just before UP is lost to the UP. MS-RDPEI 3.1.1.1
+#   requires the first out-of-range frame to repeat the last in-range
+#   coordinates; when the UP frame carries different coordinates the Windows
+#   RDP host cancels the touch transaction (touch-and-drag aborts).
+#   What: when the slot is already dirty and the new contact changes
+#   contactFlags (a DOWN/UPDATE/UP state transition), flush the pending frame
+#   first so the transition cannot be merged away. The flush is
+#   rdpei_add_frame() exactly as the periodic path calls it: it composes the
+#   frame from all dirty slots plus the other active contacts and writes it
+#   immediately (channel->Write). It is called with rdpei->lock already held,
+#   which is the same lock discipline as rdpei_poll_run() -> rdpei_update() ->
+#   rdpei_add_frame(); rdpei_add_frame() itself takes no lock, so this is not a
+#   recursive lock.
+#
+# Hunk 1 + 2, source B - upstream commit 0c87a5dd6540 (2026-01-27, after
+# 3.18.0), "[channels,rdpei] add RDPINPUT_CONTACT_FLAG_UP"
+#   Why: the frame that carries an UP is what deactivates the slot
+#   (rdpei_add_frame() clears active/externalId/contactId for a contact whose
+#   data has RDPINPUT_CONTACT_FLAG_UP). If the flush above sends a pending UP
+#   and the same externalId starts a new contact inside the same 20 ms window -
+#   real on phones, where ArkUI reuses TouchObject.id after a lift - the new
+#   DOWN is written into the now inactive slot. rdpei_contact() skips inactive
+#   slots for every non-DOWN event, so the following UPDATE/UP of that contact
+#   are dropped and the server keeps a "ghost finger" until the next
+#   TouchBegin. The commit restores active/externalId/contactId right after the
+#   flush, and propagates the flush error (UINT error) instead of returning
+#   CHANNEL_RC_OK unconditionally.
+#
+# Backport differences: the logic is upstream's; only the hunk layout is ours
+# (3.9.0 has rdpei_add_contact() at 1024-1041, and upstream's 0c87a5dd applies
+# on top of later 2026 refactors). Two hunks: 1) declare the error variable,
+# 2) conditional flush + slot restore + error return. Nothing else changes.
+#
+# Applied with: patch -p1 --forward (see scripts/build-rdp-deps.sh).
+# ---------------------------------------------------------------------------
+diff --git a/channels/rdpei/client/rdpei_main.c b/channels/rdpei/client/rdpei_main.c
+--- a/channels/rdpei/client/rdpei_main.c
++++ b/channels/rdpei/client/rdpei_main.c
+@@ -1025,6 +1025,7 @@ static UINT rdpei_add_contact(RdpeiClientContext* context, const RDPINPUT_CONTACT
+ {
+ 	RDPINPUT_CONTACT_POINT* contactPoint = NULL;
+ 	RDPEI_PLUGIN* rdpei = NULL;
++	UINT error = CHANNEL_RC_OK;
+ 	if (!context || !contact || !context->handle)
+ 		return ERROR_INTERNAL_ERROR;
+ 
+@@ -1032,12 +1033,25 @@ static UINT rdpei_add_contact(RdpeiClientContext* context, const RDPINPUT_CONTACT
+ 
+ 	EnterCriticalSection(&rdpei->lock);
+ 	contactPoint = &rdpei->contactPoints[contact->contactId];
++
++	if (contactPoint->dirty && contactPoint->data.contactFlags != contact->contactFlags)
++	{
++		const INT32 externalId = contactPoint->externalId;
++		error = rdpei_add_frame(context);
++		if (!contactPoint->active)
++		{
++			contactPoint->active = TRUE;
++			contactPoint->externalId = externalId;
++			contactPoint->contactId = contact->contactId;
++		}
++	}
++
+ 	contactPoint->data = *contact;
+ 	contactPoint->dirty = TRUE;
+ 	(void)SetEvent(rdpei->event);
+ 	LeaveCriticalSection(&rdpei->lock);
+ 
+-	return CHANNEL_RC_OK;
++	return error;
+ }
+ 
+ static UINT rdpei_touch_process(RdpeiClientContext* context, INT32 externalId, UINT32 contactFlags,
