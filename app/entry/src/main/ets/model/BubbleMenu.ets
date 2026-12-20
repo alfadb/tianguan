@@ -39,7 +39,8 @@ export const MENU_SYMBOL_NAMES: Record<string, string> = {
   'touch-mode': 'hand_tap',        // RDP 触控屏模式: one finger as a real touch
   'local-cursor': 'arrow_up_left', // the client's own pointer
   'remote-cursor': 'mouse_fill',   // the cursor the host draws into the video
-  'audio': 'speaker_wave_2'        // 音频: ON is speaker_wave_2, muted is speaker_slash
+  'audio': 'speaker_wave_2',       // 音频: ON is speaker_wave_2, muted is speaker_slash
+  'paste-remote': 'text_clipboard' // 粘贴到远端 (PC Sunshine: send local clipboard text)
 };
 
 /**
@@ -116,8 +117,8 @@ export function settingsSubmenuEntries(sunshine: boolean,
  * the system back key and switches windows with the system task cards, the PC
  * uses its title bar and the 全屏 toggle. Phone and tablet get 键盘 (the
  * on-screen keyboard switch); the PC (2in1) has a physical keyboard and shows
- * only 全屏. 设置 ▸ owns the settings sub-fan every session gets, and a phone
- * adds 横竖屏 there too.
+ * 全屏, plus 粘贴到远端 on a Sunshine session. 设置 ▸ owns the settings sub-fan
+ * every session gets, and a phone adds 横竖屏 there too.
  *
  * showRotate is optional so callers that only describe the device form (the
  * host-side unit test) keep the plain rule: a phone shows 横竖屏. The page
@@ -141,6 +142,12 @@ export function mainBubbleMenuEntries(pcUi: boolean, phoneUi: boolean,
   }
   if (!phoneUi) {
     entries.push({ id: 'fullscreen', label: '全屏' });
+  }
+  if (pcUi && sunshine) {
+    // PC + Sunshine: paste the local clipboard text through sendText. VNC / RDP
+    // already sync the clipboard, and phone / tablet do not show the 2in1-only
+    // entry.
+    entries.push({ id: 'paste-remote', label: '粘贴到远端' });
   }
   // No explicit flag -> the device form alone decides (phone shows 横竖屏).
   const rotate = showRotate === undefined ? phoneUi : showRotate;

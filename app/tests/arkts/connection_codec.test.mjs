@@ -1015,11 +1015,15 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
   assert.equal(subPhoneVnc.length, 2);
 
-  // Sunshine PC main fan: [全屏, 设置 ▸] (no 键盘 on the 2in1, no 关闭).
+  // Sunshine PC main fan: [全屏, 粘贴到远端, 设置 ▸] (no 键盘 on the 2in1,
+  // no 关闭). The 粘贴到远端 entry types the local clipboard text into the
+  // remote, so it appears only on the 2in1 and only on Sunshine.
   const pcSun = mainBubbleMenuEntries(true, false, true, true);
-  assert.deepEqual(pcSun.map((entry) => entry.id), ['fullscreen', 'settings']);
-  assert.deepEqual(pcSun.map((entry) => entry.label), ['全屏', '设置 ▸']);
-  assert.deepEqual(pcSun[1].children.map((entry) => entry.id),
+  assert.deepEqual(pcSun.map((entry) => entry.id),
+    ['fullscreen', 'paste-remote', 'settings']);
+  assert.deepEqual(pcSun.map((entry) => entry.label),
+    ['全屏', '粘贴到远端', '设置 ▸']);
+  assert.deepEqual(pcSun[2].children.map((entry) => entry.id),
     ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
   // VNC PC: same main fan, but the sub-fan holds only the info panel.
   const pcVnc = mainBubbleMenuEntries(true, false, false, false);
@@ -1109,7 +1113,8 @@ test('menu symbols map to existing sys.symbol names', () => {
     'touch-mode': 'hand_tap',
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
-    'audio': 'speaker_wave_2'
+    'audio': 'speaker_wave_2',
+    'paste-remote': 'text_clipboard'
   };
   for (const [action, name] of Object.entries(expected)) {
     assert.equal(menuSymbolName(action, false), name, action);

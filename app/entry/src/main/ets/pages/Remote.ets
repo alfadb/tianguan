@@ -117,7 +117,8 @@ import {
 import type { ConnectionEntry } from '../model/ConnectionStore';
 import { onRemoteClipboardVersion, clipboardRegisterSession,
   clipboardUnregisterSession, clipboardSetSessionVisible,
-  clipboardRequestReadPermission } from '../clipboard/TianguanClipboard';
+  clipboardRequestReadPermission, readLocalClipboardTextOnce,
+  utf8Length } from '../clipboard/TianguanClipboard';
 import { closeRemoteWindow, rememberSessionOrientation, remoteReopenKeyForSession,
   sessionKeyForWindow } from '../windows/RemoteWindows';
 import { selectSunshineMode } from '../model/SunshineResolutions';
@@ -3012,6 +3013,10 @@ struct Remote {
       this.toggleSoftKeyboard();
     } else if (action === 'fullscreen') {
       this.toggleFullscreen();
+    } else if (action === 'paste-remote') {
+      // Fire-and-forget: read the local plain text and type it into the remote
+      // through sendText (same path as the soft keyboard's sendImeCommitted).
+      this.pasteLocalClipboardToRemote();
     }
   }
 
@@ -7225,13 +7230,15 @@ struct Remote {
    * a line break inside a commit must be a Return on the remote (a text run that
    * carried '\n' would be a paste, not typing), so every non-empty segment is
    * sent as text and each '\n' becomes one Enter press between the segments.
+   * Returns true only when every segment was queued.
    */
-  private sendImeCommitted(text: string): void {
+  private sendImeCommitted(text: string): boolean {
     if (!this.keyForwardingActive()) {
       hilog.warn(DOMAIN, TAG,
         '输入法文本未转发：会话已不可输入 session=%{public}s', this.sessionId);
-      return;
+      return false;
     }
+    let queued = true;
     const segments = text.split('\n');
     for (let i = 0; i < segments.length; i++) {
       if (i > 0) {
@@ -7239,21 +7246,73 @@ struct Remote {
       }
       const segment = segments[i];
       if (segment.length > 0) {
-        this.sendImeText(segment);
+        if (!this.sendImeText(segment)) {
+          queued = false;
+        }
       }
     }
+    return queued;
   }
 
-  /** Sends one text run; never logs the run itself (it can be a password). */
-  private sendImeText(text: string): void {
+  /**
+   * Sends one text run; never logs the run itself (it can be a password).
+   * Returns true only when the native side accepted it (QUEUED).
+   */
+  private sendImeText(text: string): boolean {
     const reply = sendText(this.sessionId, text);
     if (reply === 'QUEUED') {
-      return;
+      return true;
     }
     // Length (UTF-16 code units) and the native reply only — never the text.
     hilog.warn(DOMAIN, TAG,
-      '输入法文本未入队 字符=%{public}d 返回=%{public}s session=%{public}s',
+      '文本未入队 字符=%{public}d 返回=%{public}s session=%{public}s',
       text.length, reply, this.sessionId);
+    return false;
+  }
+
+  /**
+   * 粘贴到远端 (PC Sunshine main-fan entry): read the local system clipboard's
+   * plain text once and type it into the remote through the same sendText path
+   * as the soft keyboard (newlines become remote Returns). Ctrl+V and every
+   * other key still take the normal keyboard forwarding path. The text itself
+   * is never rendered or logged — only its length.
+   */
+  private async pasteLocalClipboardToRemote(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    if (!this.keyForwardingActive()) {
+      this.showCursorNotice('未连接，无法粘贴');
+      return;
+    }
+    const read = await readLocalClipboardTextOnce();
+    if (this.disposed || !this.keyForwardingActive()) {
+      return;
+    }
+    if (read.result === 'denied') {
+      this.showCursorNotice('未授权读取本机剪贴板');
+      return;
+    }
+    if (read.result === 'failed') {
+      this.showCursorNotice('读取本机剪贴板失败');
+      return;
+    }
+    if (read.result === 'empty') {
+      this.showCursorNotice('本机剪贴板没有文本');
+      return;
+    }
+    const bytes = utf8Length(read.text);
+    if (bytes > 65536) {
+      this.showCursorNotice('文本过大，最多 65536 字节');
+      return;
+    }
+    if (!this.sendImeCommitted(read.text)) {
+      this.showCursorNotice('粘贴失败：文本未入队');
+      return;
+    }
+    hilog.info(DOMAIN, TAG,
+      'remote 粘贴到远端 字符=%{public}d session=%{public}s',
+      read.text.length, this.sessionId);
   }
 
   /** deleteLeft / deleteRight: one key press per deleted character, at least one. */
@@ -8145,6 +8204,9 @@ struct Remote {
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else if (this.bubbleMenuSymbol(index) === 'speaker_slash') {
       SymbolGlyph($r('sys.symbol.speaker_slash'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'text_clipboard') {
+      SymbolGlyph($r('sys.symbol.text_clipboard'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else {
       SymbolGlyph($r('sys.symbol.xmark'))

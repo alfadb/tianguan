@@ -1382,6 +1382,53 @@ async function syncLocal(): Promise<void> {
 }
 
 /**
+ * One-shot read of the local system pasteboard's plain text for 粘贴到远端.
+ * It neither broadcasts to any session nor touches the sync bookkeeping
+ * (syncLocal / local revision / loop guard): the caller sends the text to its
+ * own remote through sendText. Only the outcome and the byte length are logged.
+ */
+export interface LocalClipboardRead {
+  result: 'denied' | 'failed' | 'empty' | 'ok';
+  text: string;
+}
+
+export async function readLocalClipboardTextOnce(): Promise<LocalClipboardRead> {
+  let read: LocalClipboardRead = { result: 'denied', text: '' };
+  if (readPermissionState === 'granted') {
+    const active = systemBoard();
+    if (active === undefined) {
+      read = { result: 'failed', text: '' };
+    } else {
+      let data: pasteboard.PasteData | undefined = undefined;
+      try {
+        data = await active.getData();
+      } catch (error) {
+        data = undefined;
+      }
+      if (data === undefined) {
+        read = { result: 'failed', text: '' };
+      } else {
+        const picked = pickLocalPasteText(data);
+        if (picked.kind === 'none' || picked.text.length === 0) {
+          read = { result: 'empty', text: '' };
+        } else {
+          const text = normalizeClipboardText(picked.text);
+          if (text.length === 0) {
+            read = { result: 'empty', text: '' };
+          } else {
+            read = { result: 'ok', text: text };
+          }
+        }
+      }
+    }
+  }
+  hilog.info(DOMAIN, TAG,
+    'clipboard 一次性读取本机剪贴板：result=%{public}s 字节=%{public}d',
+    read.result, utf8Length(read.text));
+  return read;
+}
+
+/**
  * Sends the current local text to every session that has not accepted this
  * revision yet. Only QUEUED/COALESCED marks a session delivered; a rejected or
  * failed session stays pending and is retried by the demand-driven retry.
