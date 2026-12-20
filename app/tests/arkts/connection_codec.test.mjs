@@ -1291,6 +1291,17 @@ test('gamepad Y inversion: upper-left stick gives lx<0 and ly>0', () => {
   assert.ok(stickToInt16(-0.6, -0.6, 0.12, true).y > 0);
 });
 
+test('gamepad releases keep the virtual pad only while the stream runs', () => {
+  const { keepsGamepadOnRelease } = gamepadState;
+  for (const reason of ['window-inactive', 'page-hidden', 'key-cancel']) {
+    assert.equal(keepsGamepadOnRelease(reason), true, reason);
+  }
+  for (const reason of ['teardown', 'state-left-connected', 'generation',
+    'not-active', '']) {
+    assert.equal(keepsGamepadOnRelease(reason), false, reason);
+  }
+});
+
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

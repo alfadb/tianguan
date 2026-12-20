@@ -997,3 +997,18 @@ export function releaseGamepad(sessionId: string): boolean {
     return false;
   }
 }
+
+/**
+ * Sunshine only: lifts every controller button and recenters the sticks while
+ * keeping the virtual pad announced (neutral state, mask 0x0001). Does nothing
+ * when the pad has not arrived (never sends an arrival). Used on focus loss /
+ * hide / key cancel.
+ */
+export function releaseGamepadButtons(sessionId: string): boolean {
+  try {
+    return diag.releaseGamepadButtons(sessionId) === true;
+  } catch (error) {
+    warn('releaseGamepadButtons', error);
+    return false;
+  }
+}

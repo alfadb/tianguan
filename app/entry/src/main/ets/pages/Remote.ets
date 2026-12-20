@@ -96,7 +96,7 @@ import {
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
   syncRemoteLockState, setRemoteCursorHidden, setAudioMuted, logLine, releaseGamepad,
-  sendGamepadState,
+  releaseGamepadButtons, sendGamepadState,
   SESSION_STATE_CONNECTED, SESSION_STATE_DISCONNECTED, SESSION_STATE_FAILED,
   SESSION_STATE_TRUST_REQUIRED,
   SESSION_STATE_PAIRING_REQUIRED, SESSION_STATE_CONFIRM_REQUIRED,
@@ -131,7 +131,7 @@ import type { BubbleMenuEntry } from '../model/BubbleMenu';
 import { isGamepadIdentifyKey, isGamepadKeyCode, isGamepadProbeKey,
   shouldUnmarkGamepadDevice } from '../model/GamepadKeys';
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
-  sameGamepadOut } from '../model/Gamepad';
+  keepsGamepadOnRelease, sameGamepadOut } from '../model/Gamepad';
 import type { GamepadOut, GamepadRaw } from '../model/Gamepad';
 
 const DOMAIN: number = 0x0000;
@@ -4211,9 +4211,13 @@ struct Remote {
   // -------------------------------------------------------------------------
 
   private releaseAllInputs(reason: string): void {
-    // The controller is part of "all inputs": stop its ticker, clear the local
-    // state and tell the host to release every button (the next gamepad event
-    // re-establishes the state after focus / reconnect).
+    // The controller is part of "all inputs": stop its ticker and clear the
+    // local state. While the stream keeps running (focus loss / page hide / key
+    // cancel) only a neutral state is sent and the virtual pad is kept — a
+    // re-announced arrival would make Sunshine 2026.914 block all input for
+    // about 5 s in its permission query on every arrival (Sunshine#5759).
+    // Teardown / disconnect / leaving the connected state still declares the
+    // pad removed.
     this.releaseGamepadInputs(reason);
     // A touch that has not pressed yet must not press after the release.
     this.cancelLongPress('release-inputs');
@@ -6861,9 +6865,18 @@ struct Remote {
   }
 
   /**
-   * Stops the ticker, clears the local controller state and tells the host to
-   * release every button (focus loss / hide / disconnect / teardown). The next
-   * gamepad event re-establishes the state automatically.
+   * Stops the ticker and clears the local controller state. When the stream is
+   * still running (focus loss / page hide / key cancel) the virtual pad is
+   * kept and only a neutral (all buttons up) state is sent: declaring the pad
+   * removed would make the next gamepad event a fresh arrival, and Sunshine
+   * 2026.914 runs a ~5 s permission query on every arrival on its single input
+   * thread, stalling all queued keyboard / mouse input (upstream
+   * Sunshine#5759). This goes through the native `releaseGamepadButtons`, which
+   * decides by its own arrival flag: before arrival it sends nothing at all, so
+   * no arrival packet can be triggered here. Every other release (disconnect /
+   * teardown / leaving the connected state / generation change / page destroy)
+   * still declares the pad removed. The next gamepad event re-establishes the
+   * state either way.
    */
   private releaseGamepadInputs(reason: string): void {
     if (this.gamepadSendTimer >= 0) {
@@ -6872,11 +6885,19 @@ struct Remote {
     }
     this.gamepadRaw = emptyGamepadRaw();
     this.gamepadLastSent = undefined;
-    if (this.sessionId.length > 0) {
-      releaseGamepad(this.sessionId);
-      hilog.info(DOMAIN, TAG, 'gamepad released session=%{public}s reason=%{public}s',
-        this.sessionId, reason);
+    if (this.sessionId.length === 0) {
+      return;
     }
+    if (keepsGamepadOnRelease(reason)) {
+      const ok = releaseGamepadButtons(this.sessionId);
+      hilog.info(DOMAIN, TAG,
+        'gamepad neutral session=%{public}s reason=%{public}s ok=%{public}d',
+        this.sessionId, reason, ok ? 1 : 0);
+      return;
+    }
+    releaseGamepad(this.sessionId);
+    hilog.info(DOMAIN, TAG, 'gamepad released session=%{public}s reason=%{public}s',
+      this.sessionId, reason);
   }
 
   /**

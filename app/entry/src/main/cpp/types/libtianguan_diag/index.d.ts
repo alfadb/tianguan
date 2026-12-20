@@ -19,6 +19,10 @@ export const sendGamepadState: (sessionId: string, buttons: number,
 // Sunshine/Moonlight only: remove the gamepad (empty multi-controller event with
 // mask 0) before the window loses focus / the session closes.
 export const releaseGamepad: (sessionId: string) => boolean;
+// Sunshine/Moonlight only: lift every button / recenter the sticks while keeping
+// the virtual gamepad announced (neutral multi-controller event, mask 0x0001).
+// No-op before the pad has arrived (never sends an arrival).
+export const releaseGamepadButtons: (sessionId: string) => boolean;
 
 // Multi-session API (docs/napi-contract.md).
 // createSession() accepts protocol="vnc" (default) | "rdp" | "sunshine".

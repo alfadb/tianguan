@@ -2628,6 +2628,44 @@ void sunshineNoteInputQueueLag(unsigned long long lagUs) {
   g_media.input.noteLag(lagUs);
 }
 
+namespace {
+
+// 发送手柄状态（调用方已持 g_gamepad.mutex）：与上次完全相同不重发；成功后
+// 记录 last 并累加 updates。`sent`（可空）回传是否真的发了一个包。
+bool sendGamepadStateLocked(uint32_t buttons, uint8_t leftTrigger,
+                            uint8_t rightTrigger, short lx, short ly, short rx,
+                            short ry, bool* sent) {
+  if (g_gamepad.hasLast && buttons == g_gamepad.lastButtons &&
+      leftTrigger == g_gamepad.lastLeftTrigger &&
+      rightTrigger == g_gamepad.lastRightTrigger && lx == g_gamepad.lastLeftX &&
+      ly == g_gamepad.lastLeftY && rx == g_gamepad.lastRightX &&
+      ry == g_gamepad.lastRightY) {
+    if (sent != nullptr) *sent = false;
+    return true;  // 与上次完全相同的状态：不重复发送
+  }
+  const int result = LiSendMultiControllerEvent(
+      0, 0x0001, static_cast<int>(buttons), leftTrigger, rightTrigger, lx, ly, rx,
+      ry);
+  if (result != 0) {
+    logWarn(formatText("sunshine gamepad: state send failed (%d)", result));
+    if (sent != nullptr) *sent = false;
+    return false;
+  }
+  g_gamepad.hasLast = true;
+  g_gamepad.lastButtons = buttons;
+  g_gamepad.lastLeftTrigger = leftTrigger;
+  g_gamepad.lastRightTrigger = rightTrigger;
+  g_gamepad.lastLeftX = lx;
+  g_gamepad.lastLeftY = ly;
+  g_gamepad.lastRightX = rx;
+  g_gamepad.lastRightY = ry;
+  ++g_gamepad.updates;
+  if (sent != nullptr) *sent = true;
+  return true;
+}
+
+}  // namespace
+
 // 手柄透传：NAPI 线程直接调用。见 sunshine_backend.h 的说明。
 bool sunshineSendGamepad(uint32_t buttons, uint8_t leftTrigger,
                          uint8_t rightTrigger, int leftStickX, int leftStickY,
@@ -2649,29 +2687,21 @@ bool sunshineSendGamepad(uint32_t buttons, uint8_t leftTrigger,
     g_gamepad.arrived = true;
     logWarn("sunshine gamepad: arrival (controller 0, Xbox, analog triggers + rumble)");
   }
-  if (g_gamepad.hasLast && buttons == g_gamepad.lastButtons &&
-      leftTrigger == g_gamepad.lastLeftTrigger &&
-      rightTrigger == g_gamepad.lastRightTrigger && lx == g_gamepad.lastLeftX &&
-      ly == g_gamepad.lastLeftY && rx == g_gamepad.lastRightX &&
-      ry == g_gamepad.lastRightY)
-    return true;  // 与上次完全相同的状态：不重复发送
-  const int result = LiSendMultiControllerEvent(
-      0, 0x0001, static_cast<int>(buttons), leftTrigger, rightTrigger, lx, ly, rx,
-      ry);
-  if (result != 0) {
-    logWarn(formatText("sunshine gamepad: state send failed (%d)", result));
-    return false;
+  return sendGamepadStateLocked(buttons, leftTrigger, rightTrigger, lx, ly, rx, ry,
+                                nullptr);
+}
+
+bool sunshineReleaseGamepadButtons() {
+  if (!g_media.active.load() || !g_media.started.load()) return false;
+  std::lock_guard<std::mutex> lock(g_gamepad.mutex);
+  // 未 arrival：什么都不发，绝不触发 arrival（主机不会因重新到达而卡许可查询）。
+  if (!g_gamepad.arrived) return true;
+  bool sent = false;
+  const bool ok = sendGamepadStateLocked(0, 0, 0, 0, 0, 0, 0, &sent);
+  if (ok && sent) {
+    logWarn("sunshine gamepad: buttons released (controller 0)");
   }
-  g_gamepad.hasLast = true;
-  g_gamepad.lastButtons = buttons;
-  g_gamepad.lastLeftTrigger = leftTrigger;
-  g_gamepad.lastRightTrigger = rightTrigger;
-  g_gamepad.lastLeftX = lx;
-  g_gamepad.lastLeftY = ly;
-  g_gamepad.lastRightX = rx;
-  g_gamepad.lastRightY = ry;
-  ++g_gamepad.updates;
-  return true;
+  return ok;
 }
 
 bool sunshineReleaseGamepad() {

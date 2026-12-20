@@ -4773,6 +4773,17 @@ bool tianguan::releaseGamepad(const std::string& sessionId) {
   return tianguan::sunshineReleaseGamepad();
 }
 
+bool tianguan::releaseGamepadButtons(const std::string& sessionId) {
+  const std::shared_ptr<SessionState> state = g_sessions.find(sessionId);
+  if (!state) return false;
+  if (state->protocol != "sunshine") return false;
+  {
+    std::lock_guard<std::mutex> lock(state->meta);
+    if (!state->connected) return false;
+  }
+  return tianguan::sunshineReleaseGamepadButtons();
+}
+
 // Times one takeFrame() call (including calls that return NONE). Declared
 // before the pixel lock_guard so its destructor runs after that lock is
 // released.

@@ -384,12 +384,14 @@ sendGamepadState(sessionId: string, buttons: number, leftTrigger: number,
                  rightTrigger: number, leftStickX: number, leftStickY: number,
                  rightStickX: number, rightStickY: number): boolean
 releaseGamepad(sessionId: string): boolean
+releaseGamepadButtons(sessionId: string): boolean
 ```
 
 - **Sunshine/Moonlight 专用**。`buttons` 是 Moonlight 按钮位图，按 **32 位无符号**读取（ArkTS 用 `number | 0` 传）；扳机 `0–255`、摇杆 `-32768…32767`（原生钳位）。非 Sunshine / 未连接返回 `false`，不排队。
 - `LiSend*` 输入 API 线程安全、内部排队，所以 NAPI 线程**直接调用**即可，无需另起线程；同一节拍内多次调用自然只保留最新一条。
 - 首次收到某手柄的状态时先发 **arrival**：`controllerNumber=0`、`activeGamepadMask=0x0001`、`LI_CTYPE_XBOX`、支持键 `A|B|X|Y|UP|DOWN|LEFT|RIGHT|LB|RB|PLAY|BACK|LS|RS|SPECIAL`、能力 `LI_CCAP_ANALOG_TRIGGERS|LI_CCAP_RUMBLE`；随后用 `LiSendMultiControllerEvent(0, 0x0001, buttons, lt, rt, lx, ly, rx, ry)` 发送状态。**与上次完全相同的状态不重复发送**。
-- `releaseGamepad`：发送 mask=0 的空 MC 事件并清「已到达」标记（窗口失焦/关闭前调用）；会话停止/断开/换代时若已到达也会自动补发一次移除。
+- `releaseGamepad`：发送 mask=0 的空 MC 事件并清「已到达」标记（真正结束串流时调用：断开 / 离开 connected / 换代 / 页面销毁前；窗口失焦 / 页面隐藏 / 按键取消不调用）；会话停止/断开/换代时若已到达也会自动补发一次移除。
+- `releaseGamepadButtons`：**只抬键**，发送中性状态（`LiSendMultiControllerEvent(0, 0x0001, 0, 0, 0, 0, 0, 0, 0)`，掩码保留、按键/摇杆归零）并**保持「已到达」为真**，虚拟手柄不被移除；窗口失焦 / 页面隐藏 / 按键取消时调用，下次手柄输入不会重新发 arrival。控制器尚未 arrival 时**什么都不发**（绝不触发 arrival），已到达但上次状态本就全 0 时也不重发。返回 false 表示当前没有可用的输入流或发送失败。与 `releaseGamepad` 的分工：前者保留虚拟手柄、只把状态归中（串流仍在运行时用）；后者声明移除（真正结束串流时用，下次手柄输入会重新 arrival）。
 - 按钮位图：`A=0x1000 B=0x2000 X=0x4000 Y=0x8000`、`UP=0x1 DOWN=0x2 LEFT=0x4 RIGHT=0x8`、`LB=0x100 RB=0x200`、`PLAY=0x10 BACK=0x20`、`LS=0x40 RS=0x80`、`SPECIAL=0x400`。ArkTS 侧负责把鸿蒙键码（实测 USB Xbox Series：2301/2302/2304/2305/2307/2308/2311/2312/2313/2314/2315、2012–2015）映射成这些位，摇杆用 X/Y/Z/RZ（±1）、扳机用 BRAKE/GAS（0–1）换算到上述范围。
 - **无震动输出**：主机下发的 `rumble` / `rumbleTriggers` 回调只打 W 级限频日志（鸿蒙侧没有把 Moonlight 震动语义传给手柄的通道），不会实际震动；能力位仍声明 `LI_CCAP_RUMBLE` 以免游戏禁用相关特性。
 - 日志：arrival/removal 各一行 W 级；每 5 秒汇总 `sunshine gamepad: updates=N lastButtons=0x…`。

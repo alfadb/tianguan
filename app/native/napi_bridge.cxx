@@ -192,6 +192,20 @@ napi_value ReleaseGamepad(napi_env env, napi_callback_info info) {
     return nullptr;
   return result;
 }
+// releaseGamepadButtons(sessionId): Sunshine only, neutral (all-up) MC event
+// that keeps the virtual pad announced (window blur / page hide / key cancel).
+napi_value ReleaseGamepadButtons(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  std::string id;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+      argc < 1 || !GetStringArg(env, argv[0], 256, id))
+    return MakeString(env, "INVALID_SESSION");
+  napi_value result = nullptr;
+  if (napi_get_boolean(env, tianguan::releaseGamepadButtons(id), &result) != napi_ok)
+    return nullptr;
+  return result;
+}
 napi_value StartSession(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -715,6 +729,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"logLine", nullptr, LogLine, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendGamepadState", nullptr, SendGamepadState, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"releaseGamepad", nullptr, ReleaseGamepad, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"releaseGamepadButtons", nullptr, ReleaseGamepadButtons, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"syncRemoteLockState", nullptr, SyncRemoteLockState, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"takeFrame", nullptr, TakeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"releaseSessionInput", nullptr, ReleaseSessionInput, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -726,7 +741,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 38, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 39, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

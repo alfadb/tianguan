@@ -184,6 +184,11 @@ bool sendGamepadState(const std::string& sessionId, uint32_t buttons,
 // Sunshine only: remove the gamepad before losing focus / closing (empty MC event
 // with mask 0). Returns false when there is no connected Sunshine session.
 bool releaseGamepad(const std::string& sessionId);
+// Sunshine only: lift every button / recenter the sticks while keeping the
+// virtual pad announced (empty neutral MC event with mask 0x0001). Does nothing
+// before the pad has arrived (never sends an arrival). Returns false when there
+// is no connected Sunshine session.
+bool releaseGamepadButtons(const std::string& sessionId);
 std::string takeClipboard(const std::string& sessionId);
 std::string requestFullFrame(const std::string& sessionId);
 // VNC and RDP: queues a client-initiated resize request asking the server to

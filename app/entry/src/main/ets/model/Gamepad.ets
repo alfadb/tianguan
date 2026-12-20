@@ -221,3 +221,20 @@ export function sameGamepadOut(a: GamepadOut, b: GamepadOut): boolean {
   return a.buttons === b.buttons && a.lt === b.lt && a.rt === b.rt &&
     a.lx === b.lx && a.ly === b.ly && a.rx === b.rx && a.ry === b.ry;
 }
+
+/**
+ * Release reasons whose stream keeps running. For these the virtual pad stays
+ * announced: only a neutral (all buttons up) state is sent, and only if the pad
+ * has already arrived (native does nothing before that), because declaring the
+ * pad removed makes the next gamepad event a fresh arrival, and Sunshine
+ * 2026.914 runs a ~5 s permission query on every arrival on its single input
+ * thread, stalling all queued keyboard / mouse input (upstream Sunshine#5759).
+ */
+export const GAMEPAD_KEEP_ON_RELEASE: string[] = [
+  'window-inactive', 'page-hidden', 'key-cancel'
+];
+
+/** True when a release reason keeps the stream (and the virtual pad) alive. */
+export function keepsGamepadOnRelease(reason: string): boolean {
+  return GAMEPAD_KEEP_ON_RELEASE.indexOf(reason) >= 0;
+}

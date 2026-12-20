@@ -264,6 +264,10 @@ bool sunshineSendGamepad(uint32_t buttons, uint8_t leftTrigger,
 // 移除手柄（窗口失焦/关闭前）：发 mask=0 的空 MC 事件并清「已到达」；没 arrival
 // 过时是 no-op。返回 false 表示当前没有可用的输入流。
 bool sunshineReleaseGamepad();
+// 只抬起所有按键 / 摇杆回中并保留虚拟手柄（失焦 / 隐藏 / 按键取消时）：未 arrival
+// 过时什么都不发（绝不触发 arrival）；已到达且上次状态已是中性时不重发。返回 false
+// 表示当前没有可用的输入流或发送失败。
+bool sunshineReleaseGamepadButtons();
 
 // 阻塞直到宿主要求停止。内部按 generation 执行
 // 「serverinfo -> 必要时配对 -> 选应用 -> launch -> 串流 -> 断线退避重试」循环。
