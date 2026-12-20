@@ -127,7 +127,8 @@ import { bubbleMenuAnglesFor, bubbleMenuSpanFor,
   fanButtonX, fanButtonY, mainBubbleMenuEntries, menuSymbolName,
   settingsSubmenuEntries } from '../model/BubbleMenu';
 import type { BubbleMenuEntry } from '../model/BubbleMenu';
-import { isGamepadKeyCode, isGamepadProbeKey } from '../model/GamepadKeys';
+import { isGamepadIdentifyKey, isGamepadKeyCode, isGamepadProbeKey,
+  shouldUnmarkGamepadDevice } from '../model/GamepadKeys';
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
   sameGamepadOut } from '../model/Gamepad';
 import type { GamepadOut, GamepadRaw } from '../model/Gamepad';
@@ -6811,12 +6812,17 @@ struct Remote {
     this.ensureGamepadSendTimer();
   }
 
-  /** Applies every axis of one FocusAxisEvent to the raw state. */
-  private applyGamepadAxisEvent(event: FocusAxisEvent): void {
+  /**
+   * Applies every axis of one FocusAxisEvent to the raw state. Returns true when
+   * an axis changed the state; axes the mapping ignores leave the same object.
+   */
+  private applyGamepadAxisEvent(event: FocusAxisEvent): boolean {
+    const before = this.gamepadRaw;
     event.axisMap.forEach((value: number, axis: AxisModel): void => {
       this.gamepadRaw = applyGamepadAxis(this.gamepadRaw, Number(axis), value);
     });
     this.ensureGamepadSendTimer();
+    return this.gamepadRaw !== before;
   }
 
   /**
@@ -6940,9 +6946,13 @@ struct Remote {
 
   /**
    * onKeyEvent probe: logs keyCode / keyText / Down-Up / deviceId / intention and
-   * consumes every non-keyboard key (controller key code or a key from a device
-   * already identified as a gamepad). Keyboard keys return false and keep the
-   * existing key path.
+   * consumes every controller key code or a key from a device already identified
+   * as a gamepad. Only a controller-only key code (2301..2315 or 10167) identifies
+   * an unknown device; the shared D-pad codes 2012..2015 do not, because a
+   * physical keyboard's arrow keys use them too. Keyboard keys return false and
+   * keep the existing key path. A marked device that emits a mapped keyboard key
+   * outside the controller codes is unmarked (self-healing for a reused
+   * deviceId) and that key returns false without being consumed.
    */
   private handleGamepadProbeKey(event: KeyEvent): boolean {
     if (!this.gamepadProbeActive()) {
@@ -6952,12 +6962,26 @@ struct Remote {
     this.logGamepadKey(event, 'onKey');
     const fromKnownGamepad = this.gamepadDeviceIds.indexOf(event.deviceId) >= 0;
     const padKey = isGamepadKeyCode(event.keyCode);
-    if (padKey && !fromKnownGamepad) {
+    if (shouldUnmarkGamepadDevice(event.keyCode, fromKnownGamepad,
+        KEYCODE_KEYSYM.get(event.keyCode) !== undefined)) {
+      // The key is a keyboard key from a device marked as a gamepad: a reused
+      // deviceId (unplugged controller, another device on the same port). Drop
+      // the mark so the following keys from it take the keyboard path.
+      const knownIndex = this.gamepadDeviceIds.indexOf(event.deviceId);
+      if (knownIndex >= 0) {
+        this.gamepadDeviceIds.splice(knownIndex, 1);
+      }
+      logLine(GAMEPAD_PROBE_TAG,
+        `unmark code=${event.keyCode} dev=${event.deviceId}: ` +
+        'keyboard key from a device marked as a gamepad, mark removed');
+      return false;
+    }
+    if (isGamepadIdentifyKey(event.keyCode) && !fromKnownGamepad) {
       this.gamepadDeviceIds.push(event.deviceId);
     }
     if (padKey || fromKnownGamepad) {
-      // 2301..2315, 2012..2015 and 10167 are consumed: never forwarded as a
-      // keyboard key and never allowed to move the UI focus.
+      // 2301..2315, 2012..2015 and 10167 are consumed once the device is known:
+      // never forwarded as a keyboard key and never allowed to move the UI focus.
       this.applyGamepadKeyEvent(event);
       return true;
     }
@@ -6968,6 +6992,9 @@ struct Remote {
    * onFocusAxisEvent probe: logs each axis value, skipping a value unchanged since
    * the previous event for that axis. At most 60 lines per second; further lines
    * are counted and reported as one summary line when the next second starts.
+   * An axis that changes the gamepad state identifies its device as a gamepad;
+   * axes the mapping ignores (e.g. scroll) do not, since a keyboard and mouse can
+   * share one wireless receiver.
    */
   private handleGamepadAxisProbe(event: FocusAxisEvent): void {
     if (!this.gamepadProbeActive()) {
@@ -6975,7 +7002,12 @@ struct Remote {
     }
     // Feed the passthrough state first, then consume the event so it cannot
     // also drive focus / scrolling, and keep the rate-limited raw log.
-    this.applyGamepadAxisEvent(event);
+    const changed = this.applyGamepadAxisEvent(event);
+    const deviceId = event.deviceId;
+    if (changed && deviceId !== undefined &&
+        this.gamepadDeviceIds.indexOf(deviceId) < 0) {
+      this.gamepadDeviceIds.push(deviceId);
+    }
     // FocusAxisEvent.stopPropagation 是 ArkUI.Full 成员，phone/tablet/2in1 都可调用；
     // SDK 26 syscap 白名单按同名同签名命中 CrownEvent 的条目而误报，按官方注释方式抑制。
     // @SuppressWarnings syscap
@@ -7298,7 +7330,11 @@ struct Remote {
     // Raw gamepad probe: a controller key must reach the probe's onKeyEvent
     // (which logs it and consumes it, so the D-pad cannot move the UI focus).
     // Letting it through here — without forwarding a keysym — is what makes the
-    // probe see it; a keyboard key keeps the existing forwarding path below.
+    // probe see it. Only a controller-only key code (2301..2315 or 10167) or any
+    // key from an already-known gamepad device takes this detour: a physical
+    // keyboard's arrow keys share 2012..2015 with the D-pad, so an unknown
+    // device's arrow keys keep the normal forwarding path below and never mark
+    // that device as a gamepad.
     if (GAMEPAD_PROBE_ENABLED && this.gamepadProbeActive() &&
         isGamepadProbeKey(event.keyCode, event.deviceId, this.gamepadDeviceIds)) {
       return false;

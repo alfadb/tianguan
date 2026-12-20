@@ -1165,6 +1165,46 @@ test('a key from an already-known gamepad device is probed as a gamepad key', ()
   assert.equal(isGamepadProbeKey(2017, 7, known), false);
 });
 
+test('D-pad codes alone do not identify an unknown device as a gamepad', () => {
+  const { isGamepadProbeKey } = gamepad;
+  const known = [42];
+  // Physical keyboard arrow keys share 2012..2015 with the controller D-pad: an
+  // unknown device's arrow keys must keep the normal forwarding path.
+  for (const code of [2012, 2013, 2014, 2015]) {
+    assert.equal(isGamepadProbeKey(code, 7, known), false, `unknown code ${code}`);
+    assert.equal(isGamepadProbeKey(code, 42, known), true, `known code ${code}`);
+  }
+  // Controller-only codes identify their unknown device immediately.
+  assert.equal(isGamepadProbeKey(2301, 7, known), true);
+  assert.equal(isGamepadProbeKey(10167, 7, known), true);
+});
+
+test('only controller-only key codes identify a gamepad device', () => {
+  const { isGamepadIdentifyKey } = gamepad;
+  for (const code of [2301, 2307, 2312, 2315, 10167]) {
+    assert.equal(isGamepadIdentifyKey(code), true, `code ${code}`);
+  }
+  // D-pad codes, neighbouring ranges and the trigger artefact's neighbours are
+  // not identification keys.
+  for (const code of [0, 2000, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2300, 2316,
+    2320, 10166, 10168]) {
+    assert.equal(isGamepadIdentifyKey(code), false, `code ${code}`);
+  }
+});
+
+test('a keyboard key from a marked gamepad device unmarks that device', () => {
+  const { shouldUnmarkGamepadDevice } = gamepad;
+  // A marked device emitting a mapped keyboard key (e.g. KEYCODE_A) is unmarked.
+  assert.equal(shouldUnmarkGamepadDevice(2017, true, true), true);
+  // D-pad codes stay gamepad keys even when the device is marked.
+  assert.equal(shouldUnmarkGamepadDevice(2012, true, true), false);
+  // A non-gamepad key that a keyboard cannot produce (not in KEYCODE_KEYSYM)
+  // does not unmark the device either.
+  assert.equal(shouldUnmarkGamepadDevice(2500, true, false), false);
+  // An unmarked device is never "unmarked".
+  assert.equal(shouldUnmarkGamepadDevice(2017, false, true), false);
+});
+
 test('gamepad key codes map to Moonlight button bits', () => {
   const { gamepadButtonMask } = gamepadState;
   assert.equal(gamepadButtonMask(2301), 0x1000); // A
