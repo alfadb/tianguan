@@ -133,6 +133,7 @@ import { isGamepadIdentifyKey, isGamepadKeyCode, isGamepadProbeKey,
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
   keepsGamepadOnRelease, sameGamepadOut } from '../model/Gamepad';
 import type { GamepadOut, GamepadRaw } from '../model/Gamepad';
+import { planTextTyping, TEXT_DUP_GAP_MS } from '../model/TextTyping';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
@@ -1037,6 +1038,12 @@ struct Remote {
   // Ctrl+Alt+Shift+V (PC Sunshine) triggers 粘贴到远端. The V Down is swallowed
   // and so is its auto-repeat / Up, exactly like the menu Esc above.
   private pasteShortcutVPending: boolean = false;
+  // Modifiers released synthetically by the paste shortcut are usually still
+  // held physically; HarmonyOS auto-repeats their Down (~45 ms) and each one
+  // would re-press the modifier on the host, turning pasted Enters / real keys
+  // into chords. Remember the released keyCodes and swallow their Downs until
+  // the physical Up arrives; cleared by releaseAllInputs().
+  private pasteReleasedKeyCodes: Set<number> = new Set<number>();
   // A picture press that dismisses the menu must not leak to the remote. The
   // whole press/move/release is swallowed per input path; the flags clear on
   // that path's release (or on teardown / input release).
@@ -3018,7 +3025,7 @@ struct Remote {
       this.toggleFullscreen();
     } else if (action === 'paste-remote') {
       // Fire-and-forget: read the local plain text and type it into the remote
-      // through sendText (same path as the soft keyboard's sendImeCommitted).
+      // through sendText (same path as the soft keyboard's sendTextSequence).
       this.pasteLocalClipboardToRemote();
     }
   }
@@ -4228,6 +4235,7 @@ struct Remote {
     // A swallowed paste-shortcut V must not outlive focus loss / hide: its
     // matching release may never arrive.
     this.pasteShortcutVPending = false;
+    this.pasteReleasedKeyCodes.clear();
     this.resetTouchPressState();
     this.touchFingerIds.clear();
     this.multiTouchBlocked = false;
@@ -7211,7 +7219,7 @@ struct Remote {
   private subscribeIme(controller: inputMethod.InputMethodController): boolean {
     try {
       controller.on('insertText', (text: string): void => {
-        this.sendImeCommitted(text);
+        this.sendTextSequence(text);
       });
       controller.on('deleteLeft', (length: number): void => {
         this.sendImeDelete(IME_KEYSYM_BACKSPACE, length);
@@ -7252,14 +7260,44 @@ struct Remote {
     }
   }
 
+  /** setTimeout as a Promise, for the non-ASCII repeat gap between packets. */
+  private sleepMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout((): void => {
+        resolve();
+      }, ms);
+    });
+  }
+
   /**
    * One committed insertion, forwarded as typing. The string is split on '\n':
    * a line break inside a commit must be a Return on the remote (a text run that
    * carried '\n' would be a paste, not typing), so every non-empty segment is
    * sent as text and each '\n' becomes one Enter press between the segments.
-   * Returns true only when every segment was queued.
+   * Each segment is planned by model/TextTyping.ets (planTextTyping): text
+   * steps are protocol packets with no adjacent equal code points and at most
+   * 32 UTF-8 bytes, key steps are single real key presses.
+   *
+   * Adjacent repeated printable ASCII characters: the first stays in the text
+   * packet and every later one is pressed as a real key (sendKey with the
+   * character's code as keysym, wrapped in Shift down/up when the character
+   * needs Shift on a US layout). Four host layers make a second text packet
+   * wrong there: Windows merges adjacent equal key presses inside one SendInput
+   * Unicode batch into a repeat (e.g. `add` becomes `ad`); Windows does not
+   * deliver the Unicode release of U+002D ('-'), so two '-' presses have no
+   * release between them; conhost merges adjacent equal key-down records from
+   * the input buffer into wRepeatCount=2 by design; and .NET Console.ReadKey
+   * returns N+1 keys for rc=N (bug), turning `--` into `---`. A different key
+   * event between the two equal characters prevents the merge, and a real key
+   * code for the second character was measured correct. Adjacent repeated
+   * non-ASCII characters stay text packets split across two packets, awaiting
+   * TEXT_DUP_GAP_MS before the second one (their Unicode releases are delivered
+   * normally, so the gap is enough).
+   *
+   * Returns true only when every send reported QUEUED and the session stayed
+   * input-capable throughout.
    */
-  private sendImeCommitted(text: string): boolean {
+  private async sendTextSequence(text: string): Promise<boolean> {
     if (!this.keyForwardingActive()) {
       hilog.warn(DOMAIN, TAG,
         '输入法文本未转发：会话已不可输入 session=%{public}s', this.sessionId);
@@ -7273,8 +7311,35 @@ struct Remote {
       }
       const segment = segments[i];
       if (segment.length > 0) {
-        if (!this.sendImeText(segment)) {
-          queued = false;
+        const steps = planTextTyping(segment);
+        for (let j = 0; j < steps.length; j++) {
+          const step = steps[j];
+          if (step.gapMs > 0) {
+            await this.sleepMs(step.gapMs);
+            if (this.disposed || !this.keyForwardingActive()) {
+              return false;
+            }
+          }
+          if (step.kind === 'key') {
+            const keysym = step.text.charCodeAt(0);
+            if (step.shift) {
+              if (!this.sendForwardedKey(0xffe1, 1)) {
+                queued = false;
+              }
+            }
+            if (!this.sendSyntheticKey(keysym)) {
+              queued = false;
+            }
+            if (step.shift) {
+              if (!this.sendForwardedKey(0xffe1, 0)) {
+                queued = false;
+              }
+            }
+          } else {
+            if (!this.sendImeText(step.text)) {
+              queued = false;
+            }
+          }
         }
       }
     }
@@ -7333,7 +7398,7 @@ struct Remote {
       this.showCursorNotice('文本过大，最多 65536 字节');
       return;
     }
-    if (!this.sendImeCommitted(read.text)) {
+    if (!(await this.sendTextSequence(read.text))) {
       this.showCursorNotice('粘贴失败：文本未入队');
       return;
     }
@@ -7351,9 +7416,10 @@ struct Remote {
   }
 
   /** Press + release of one key, exactly as the physical keyboard path sends it. */
-  private sendSyntheticKey(keysym: number): void {
-    this.sendForwardedKey(keysym, 1);
-    this.sendForwardedKey(keysym, 0);
+  private sendSyntheticKey(keysym: number): boolean {
+    const down = this.sendForwardedKey(keysym, 1);
+    const up = this.sendForwardedKey(keysym, 0);
+    return down && up;
   }
 
   /**
@@ -7415,11 +7481,16 @@ struct Remote {
   // released before typed text arrives (Moonlight's raiseAllKeys()). Only the
   // keyboard state is touched: gamepad / touch stay untouched, unlike
   // releaseAllInputs(). The keysyms are copied first because the map is not
-  // mutated while iterating.
+  // mutated while iterating. The modifiers are usually still held physically,
+  // so HarmonyOS keeps auto-repeating them; remember their keyCodes and let
+  // handleKeyPreIme() swallow those repeated Downs until the physical Up.
   private releaseForwardedKeys(reason: string): void {
     const keysyms: number[] = [];
-    this.pressedKeysym.forEach((keysym: number): void => {
+    this.pressedKeysym.forEach((keysym: number, keyCode: number): void => {
       keysyms.push(keysym);
+      if (reason === 'paste-shortcut') {
+        this.pasteReleasedKeyCodes.add(keyCode);
+      }
     });
     for (const keysym of keysyms) {
       this.sendForwardedKey(keysym, 0);
@@ -7487,6 +7558,18 @@ struct Remote {
       // twice. The system navigation keys above already kept their platform
       // behaviour, so the back key still reaches onBackPress.
       return false;
+    }
+    // Modifiers released synthetically by the paste shortcut are usually still
+    // held physically; HarmonyOS auto-repeats them (~45 ms) and each repeated
+    // Down would re-press the modifier on the host, turning the pasted Enters /
+    // real keys into chords that the console drops. Swallow every Down of such a
+    // key until its physical Up arrives, which resumes normal forwarding.
+    if (this.pasteReleasedKeyCodes.has(event.keyCode)) {
+      if (event.type === KeyType.Down) {
+        event.stopPropagation();
+        return true;
+      }
+      this.pasteReleasedKeyCodes.delete(event.keyCode);
     }
     if (!this.keyForwardingActive()) {
       return false;
@@ -7675,10 +7758,10 @@ struct Remote {
 
   // sendKey's non-QUEUED replies (NOT_CONNECTED / NOT_READY / INVALID_SESSION)
   // are otherwise silent and indistinguishable from "the key did nothing".
-  private sendForwardedKey(keysym: number, pressed: number): void {
+  private sendForwardedKey(keysym: number, pressed: number): boolean {
     const reply = sendKey(this.sessionId, keysym, pressed);
     if (reply === 'QUEUED') {
-      return;
+      return true;
     }
     const now = Date.now();
     if (keysym !== this.lastSendFailureKeysym ||
@@ -7689,6 +7772,7 @@ struct Remote {
         '转发按键未入队 keysym=%{public}d pressed=%{public}d 返回=%{public}s session=%{public}s',
         keysym, pressed, reply, this.sessionId);
     }
+    return false;
   }
 
   private logUnmappedKey(keyCode: number): void {

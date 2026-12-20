@@ -6,6 +6,7 @@
 //   - app/entry/src/main/ets/model/PictureGeometry.ets   (contain fit / pointer rule)
 //   - app/entry/src/main/ets/model/BubbleMenu.ets        (radial menu structure / fan)
 //   - app/entry/src/main/ets/model/GamepadKeys.ets       (raw gamepad probe rules)
+//   - app/entry/src/main/ets/model/TextTyping.ets        (typing packet splitter)
 //
 // Runs under plain Node (no device, no network, no oh_modules):
 //   1. copies the .ets sources byte for byte into a temp dir as .ts,
@@ -37,6 +38,8 @@ const GAMEPAD_SOURCE =
   path.join(REPO_ROOT, 'app/entry/src/main/ets/model/GamepadKeys.ets');
 const GAMEPAD_STATE_SOURCE =
   path.join(REPO_ROOT, 'app/entry/src/main/ets/model/Gamepad.ets');
+const TEXT_TYPING_SOURCE =
+  path.join(REPO_ROOT, 'app/entry/src/main/ets/model/TextTyping.ets');
 const SDK_ROOT = process.env.TIANGUAN_SDK_ROOT ||
   '/home/worker/harmonyos/command-line-tools/26.0.0.821';
 const TSC = process.env.TIANGUAN_TSC ||
@@ -71,6 +74,10 @@ if (!fs.existsSync(GAMEPAD_STATE_SOURCE)) {
   console.error(`FAIL: source not found: ${GAMEPAD_STATE_SOURCE}`);
   process.exit(1);
 }
+if (!fs.existsSync(TEXT_TYPING_SOURCE)) {
+  console.error(`FAIL: source not found: ${TEXT_TYPING_SOURCE}`);
+  process.exit(1);
+}
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tianguan-codec-test-'));
 let codec;
@@ -79,6 +86,7 @@ let picture;
 let bubbleMenu;
 let gamepad;
 let gamepadState;
+let textTyping;
 
 try {
   // Stage the real production sources as .ts (tsc does not accept .ets) without
@@ -95,6 +103,8 @@ try {
   fs.copyFileSync(GAMEPAD_SOURCE, stagedGamepad);
   const stagedGamepadState = path.join(tempDir, 'Gamepad.ts');
   fs.copyFileSync(GAMEPAD_STATE_SOURCE, stagedGamepadState);
+  const stagedTextTyping = path.join(tempDir, 'TextTyping.ts');
+  fs.copyFileSync(TEXT_TYPING_SOURCE, stagedTextTyping);
   const outDir = path.join(tempDir, 'out');
   fs.mkdirSync(outDir);
 
@@ -109,7 +119,8 @@ try {
     stagedPicture,
     stagedBubbleMenu,
     stagedGamepad,
-    stagedGamepadState
+    stagedGamepadState,
+    stagedTextTyping
   ], { stdio: 'inherit' });
 
   // Give the emitted files an .mjs extension so Node loads them as ES modules
@@ -126,12 +137,15 @@ try {
   fs.renameSync(path.join(outDir, 'GamepadKeys.js'), gamepadModulePath);
   const gamepadStateModulePath = path.join(outDir, 'Gamepad.mjs');
   fs.renameSync(path.join(outDir, 'Gamepad.js'), gamepadStateModulePath);
+  const textTypingModulePath = path.join(outDir, 'TextTyping.mjs');
+  fs.renameSync(path.join(outDir, 'TextTyping.js'), textTypingModulePath);
   codec = await import(pathToFileURL(modulePath).href);
   resolutions = await import(pathToFileURL(resolutionModulePath).href);
   picture = await import(pathToFileURL(pictureModulePath).href);
   bubbleMenu = await import(pathToFileURL(bubbleMenuModulePath).href);
   gamepad = await import(pathToFileURL(gamepadModulePath).href);
   gamepadState = await import(pathToFileURL(gamepadStateModulePath).href);
+  textTyping = await import(pathToFileURL(textTypingModulePath).href);
 } catch (error) {
   console.error(`FAIL: could not compile/load the pure ArkTS sources: ${error && error.message}`);
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1300,6 +1314,179 @@ test('gamepad releases keep the virtual pad only while the stream runs', () => {
     'not-active', '']) {
     assert.equal(keepsGamepadOnRelease(reason), false, reason);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Text typing packet splitter (model/TextTyping.ets)
+// ---------------------------------------------------------------------------
+
+const { TEXT_PIECE_MAX_BYTES, TEXT_DUP_GAP_MS, REALKEY_DUP_CODE, splitTextForTyping,
+  piecesShareBoundaryChar, planTextTyping } =
+  textTyping;
+
+function utf8BytesOf(text) {
+  let bytes = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+function checkSplitInvariants(text) {
+  const pieces = splitTextForTyping(text);
+  assert.equal(pieces.join(''), text);
+  for (const piece of pieces) {
+    assert.ok(utf8BytesOf(piece) <= TEXT_PIECE_MAX_BYTES,
+      `piece ${JSON.stringify(piece)} is ${utf8BytesOf(piece)} bytes`);
+    const cps = Array.from(piece);
+    for (let i = 1; i < cps.length; i++) {
+      assert.notEqual(cps[i], cps[i - 1],
+        `piece ${JSON.stringify(piece)} repeats ${cps[i]} at ${i}`);
+    }
+  }
+  // The boundaries whose end/start code points repeat are exactly the positions
+  // in the original text where two adjacent code points are equal.
+  const textCps = Array.from(text);
+  const repeatPositions = [];
+  for (let i = 1; i < textCps.length; i++) {
+    if (textCps[i] === textCps[i - 1]) {
+      repeatPositions.push(i);
+    }
+  }
+  const sharePositions = [];
+  let offset = 0;
+  for (let k = 1; k < pieces.length; k++) {
+    offset += Array.from(pieces[k - 1]).length;
+    if (piecesShareBoundaryChar(pieces[k - 1], pieces[k])) {
+      sharePositions.push(offset);
+    }
+  }
+  assert.deepEqual(sharePositions, repeatPositions,
+    `share boundaries for ${JSON.stringify(text)}`);
+}
+
+test('text typing: adjacent repeated code points are split into packets', () => {
+  const cases = [
+    ['', []],
+    ['abc', ['abc']],
+    ['add', ['ad', 'd']],
+    ['47999', ['479', '9', '9']],
+    ['pktmon start --capture', ['pktmon start -', '-capture']],
+    ['哈哈', ['哈', '哈']]
+  ];
+  for (const [text, expected] of cases) {
+    assert.deepEqual(splitTextForTyping(text), expected, JSON.stringify(text));
+    checkSplitInvariants(text);
+  }
+});
+
+test('text typing: packets stay within 32 UTF-8 bytes', () => {
+  const distinct33 = Array.from({ length: 33 },
+    (_, i) => String.fromCharCode(0x21 + i)).join('');
+  const pieces33 = splitTextForTyping(distinct33);
+  assert.equal(pieces33.length, 2);
+  assert.equal(pieces33[0], distinct33.slice(0, 32));
+  assert.equal(pieces33[1], distinct33.slice(32));
+  for (const piece of pieces33) {
+    assert.ok(utf8BytesOf(piece) <= TEXT_PIECE_MAX_BYTES);
+  }
+  checkSplitInvariants(distinct33);
+
+  // 31 adjacent 'a': every pair repeats, so each character is its own packet.
+  const thirtyOneA = 'a'.repeat(31);
+  const piecesA = splitTextForTyping(thirtyOneA);
+  assert.equal(piecesA.length, 31);
+  assert.ok(piecesA.every((piece) => piece === 'a'));
+  checkSplitInvariants(thirtyOneA);
+
+  // 'a' + 31 distinct ASCII + one distinct 'x': the first packet is exactly
+  // 32 bytes ('a' plus the 31 distinct chars), the 'x' starts the next one.
+  const prefix = Array.from({ length: 31 },
+    (_, i) => String.fromCharCode(0x21 + i)).join('');
+  const mixed = 'a' + prefix + 'x';
+  const piecesMixed = splitTextForTyping(mixed);
+  assert.deepEqual(piecesMixed, ['a' + prefix, 'x']);
+  assert.equal(utf8BytesOf(piecesMixed[0]), 32);
+  checkSplitInvariants(mixed);
+});
+
+test('text typing: boundary repeat predicate compares end and start code points', () => {
+  assert.equal(piecesShareBoundaryChar('ab-', '-cd'), true);
+  assert.equal(piecesShareBoundaryChar('ab', 'cd'), false);
+  assert.equal(piecesShareBoundaryChar('', 'a'), false);
+  assert.equal(piecesShareBoundaryChar('a', ''), false);
+  assert.equal(piecesShareBoundaryChar('--', '-'), true);
+  // Surrogate pairs compare as one code point, never as UTF-16 units.
+  assert.equal(piecesShareBoundaryChar('a😀', '😀b'), true);
+  assert.equal(piecesShareBoundaryChar('a😀', 'b😀'), false);
+});
+
+const textStep = (text, gapMs = 0) => ({ kind: 'text', text, shift: false, gapMs });
+const keyStep = (text, shift = false) => ({ kind: 'key', text, shift, gapMs: 0 });
+
+function checkPlanInvariants(line) {
+  const steps = planTextTyping(line);
+  let rebuilt = '';
+  for (const step of steps) {
+    rebuilt += step.text;
+    assert.ok(step.text.length > 0, `empty step in ${JSON.stringify(line)}`);
+    if (step.kind === 'text') {
+      assert.equal(step.shift, false);
+      assert.ok(utf8BytesOf(step.text) <= TEXT_PIECE_MAX_BYTES,
+        `text step ${JSON.stringify(step.text)} is ${utf8BytesOf(step.text)} bytes`);
+      const cps = Array.from(step.text);
+      for (let i = 1; i < cps.length; i++) {
+        assert.notEqual(cps[i], cps[i - 1],
+          `text step ${JSON.stringify(step.text)} repeats ${cps[i]} at ${i}`);
+      }
+      assert.ok(step.gapMs === 0 || step.gapMs === TEXT_DUP_GAP_MS,
+        `unexpected text gap ${step.gapMs}`);
+    } else {
+      assert.equal(step.kind, 'key');
+      assert.equal(Array.from(step.text).length, 1);
+      assert.equal(step.text.codePointAt(0), REALKEY_DUP_CODE);
+      assert.equal(step.shift, false);
+      assert.equal(step.gapMs, 0);
+    }
+  }
+  assert.equal(rebuilt, line);
+}
+
+test('text typing: plan sends repeated dashes as keys and every other repeat across a gap', () => {
+  assert.deepEqual(planTextTyping('add'), [textStep('ad'), textStep('d', 150)]);
+  assert.deepEqual(planTextTyping('47999'),
+    [textStep('479'), textStep('9', 150), textStep('9', 150)]);
+  assert.deepEqual(planTextTyping('Out-Null'),
+    [textStep('Out-Nul'), textStep('l', 150)]);
+  const command =
+    String.raw`pktmon start --capture --pkt-size 64 -f $env:TEMP\tianguan-ctl.etl`;
+  assert.deepEqual(planTextTyping(command), [
+    textStep('pktmon start -'),
+    keyStep('-'),
+    textStep('capture -'),
+    keyStep('-'),
+    textStep(String.raw`pkt-size 64 -f $env:TEMP\tiangu`),
+    textStep('an-ctl.etl')
+  ]);
+  assert.deepEqual(planTextTyping('哈哈'), [
+    textStep('哈', 0),
+    textStep('哈', 150)
+  ]);
+  assert.deepEqual(planTextTyping('AA'), [textStep('A'), textStep('A', 150)]);
+  assert.deepEqual(planTextTyping('!!'), [textStep('!'), textStep('!', 150)]);
+  assert.deepEqual(planTextTyping('abc'), [textStep('abc')]);
+  assert.deepEqual(planTextTyping(''), []);
+  const lines = ['add', '47999', 'Out-Null', command, '哈哈', 'AA', '!!', 'abc',
+    '', '--x', 'x😀😀y', 'a😀😀a', '  ', '~~', '\\\\'];
+  for (const line of lines) {
+    checkPlanInvariants(line);
+  }
+});
+
+test('text typing: only dash repeats are real keys; duplicate gap is 150 ms', () => {
+  assert.equal(REALKEY_DUP_CODE, 0x2d);
+  assert.equal(TEXT_DUP_GAP_MS, 150);
 });
 
 // ---------------------------------------------------------------------------
