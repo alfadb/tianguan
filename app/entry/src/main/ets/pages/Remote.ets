@@ -1034,6 +1034,9 @@ struct Remote {
   // Esc Down closes the menu; its Up is swallowed as well so the remote never
   // sees half a key press.
   private bubbleMenuEscPending: boolean = false;
+  // Ctrl+Alt+Shift+V (PC Sunshine) triggers 粘贴到远端. The V Down is swallowed
+  // and so is its auto-repeat / Up, exactly like the menu Esc above.
+  private pasteShortcutVPending: boolean = false;
   // A picture press that dismisses the menu must not leak to the remote. The
   // whole press/move/release is swallowed per input path; the flags clear on
   // that path's release (or on teardown / input release).
@@ -4218,6 +4221,9 @@ struct Remote {
     // the rest of the input state (covers window inactive / page hidden, where
     // the matching release may never arrive).
     this.clearBubbleMenuDismissSwallow('release-inputs');
+    // A swallowed paste-shortcut V must not outlive focus loss / hide: its
+    // matching release may never arrive.
+    this.pasteShortcutVPending = false;
     this.resetTouchPressState();
     this.touchFingerIds.clear();
     this.multiTouchBlocked = false;
@@ -7368,6 +7374,44 @@ struct Remote {
     this.requestViewFocus();
   }
 
+  // 粘贴到远端 shortcut exists only on HarmonyOS PC (2in1) Sunshine sessions;
+  // VNC / RDP and phone / tablet keep forwarding Ctrl+Alt+Shift+V to the host.
+  private pasteShortcutActive(): boolean {
+    return this.pcUi && this.sunshineProtocol;
+  }
+
+  // The chord is recognized from the modifiers this page already forwarded:
+  // Shift is tracked by shiftDown, Ctrl / Alt come from the pressed-key map.
+  private pasteShortcutModifiersDown(): boolean {
+    return this.shiftDown &&
+      (this.pressedKeysym.has(KeyCode.KEYCODE_CTRL_LEFT) ||
+      this.pressedKeysym.has(KeyCode.KEYCODE_CTRL_RIGHT)) &&
+      (this.pressedKeysym.has(KeyCode.KEYCODE_ALT_LEFT) ||
+      this.pressedKeysym.has(KeyCode.KEYCODE_ALT_RIGHT));
+  }
+
+  // Raise every key this page already forwarded so the host sees the modifiers
+  // released before typed text arrives (Moonlight's raiseAllKeys()). Only the
+  // keyboard state is touched: gamepad / touch stay untouched, unlike
+  // releaseAllInputs(). The keysyms are copied first because the map is not
+  // mutated while iterating.
+  private releaseForwardedKeys(reason: string): void {
+    const keysyms: number[] = [];
+    this.pressedKeysym.forEach((keysym: number): void => {
+      keysyms.push(keysym);
+    });
+    for (const keysym of keysyms) {
+      this.sendForwardedKey(keysym, 0);
+    }
+    this.pressedKeysym.clear();
+    this.shiftDown = false;
+    if (keysyms.length > 0) {
+      hilog.info(DOMAIN, TAG,
+        '粘贴快捷键抬起已转发按键 reason=%{public}s session=%{public}s',
+        reason, this.sessionId);
+    }
+  }
+
   // The single keyboard entry point: bound on the page root's onKeyPreIme, so
   // it runs before the input method sees the key. Returning true declares the
   // key handled: no local default action, no IME handling and no second
@@ -7425,6 +7469,26 @@ struct Remote {
     }
     if (!this.keyForwardingActive()) {
       return false;
+    }
+    // 粘贴到远端 shortcut (PC + Sunshine): Ctrl+Alt+Shift+V, the Moonlight chord.
+    // The V press is swallowed with its release; the modifiers already forwarded
+    // are raised on the host first so the typed text is not modified there.
+    if (this.pasteShortcutActive() && event.keyCode === KeyCode.KEYCODE_V) {
+      if (this.pasteShortcutVPending) {
+        if (event.type === KeyType.Up || event.type === KeyType.CANCEL) {
+          this.pasteShortcutVPending = false;
+        }
+        event.stopPropagation();
+        return true;
+      }
+      if (event.type === KeyType.Down && this.pasteShortcutModifiersDown()) {
+        this.pasteShortcutVPending = true;
+        this.releaseForwardedKeys('paste-shortcut');
+        hilog.info(DOMAIN, TAG, 'remote 粘贴快捷键 Ctrl+Alt+Shift+V session=%{public}s', this.sessionId);
+        this.pasteLocalClipboardToRemote();
+        event.stopPropagation();
+        return true;
+      }
     }
     // forwardKey() reports whether the key has a keysym and was sent. An
     // unmapped key (vendor/Fn/TV key) is passed through to the platform as
