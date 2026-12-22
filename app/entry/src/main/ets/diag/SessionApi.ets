@@ -602,6 +602,40 @@ export function setAudioMuted(sessionId: string, muted: boolean): boolean {
 }
 
 /**
+ * Starts the native session recorder (docs/napi-contract.md). outPath is the
+ * output MP4 path, width/height are the remote frame dimensions,
+ * remoteAudio/microphone select the audio sources, echoCancel is 0 none /
+ * 1 system / 2 software. Returns the native JSON string unparsed — the page
+ * parses {"ok":true} / {"ok":false,"error":"..."}. '' when the native call
+ * throws (missing symbol).
+ */
+export function startRecording(sessionId: string, outPath: string, width: number,
+  height: number, remoteAudio: boolean, microphone: boolean,
+  echoCancel: number = 0): string {
+  try {
+    return diag.startRecording(sessionId, outPath, width, height, remoteAudio,
+      microphone, echoCancel);
+  } catch (error) {
+    warn('startRecording', error);
+    return '';
+  }
+}
+
+/**
+ * Asks the native recorder to stop and finalize this session's recording.
+ * Returns the native JSON string unparsed ({"ok":true} /
+ * {"ok":false,"error":"..."}); '' when the native call throws.
+ */
+export function stopRecording(sessionId: string): string {
+  try {
+    return diag.stopRecording(sessionId);
+  } catch (error) {
+    warn('stopRecording', error);
+    return '';
+  }
+}
+
+/**
  * Sunshine only: record that the application moved to the background and pause
  * the stream when one is running. Mobile devices are put under a background
  * network constraint and frozen by the OS a few seconds later, which kills the

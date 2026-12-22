@@ -1,8 +1,8 @@
 # 天关：HarmonyOS 远程桌面客户端（VNC / RDP / Sunshine）
 
-这是独立 Stage ArkTS 应用，bundle `cn.alfadb.tianguan`，版本 `1.1.0` / code `110`，API 26，`phone`、`tablet` 与 `2in1` 三种设备。它通过正式 HAP 加载原生内核；当前界面提供连接管理与多会话远程桌面（VNC / RDP / Sunshine）。`module.json5` 当前声明普通权限 `ohos.permission.INTERNET`（网络）与 `ohos.permission.PREPARE_APP_TERMINATE`（托盘退出清理，system_grant），二者都不需要 ACL；受限权限 `ohos.permission.READ_PASTEBOARD` 已于 2026-10-26 随 ACL 审批恢复声明（见「自动剪贴板」）。不申请后台或 VPN 权限。
+这是独立 Stage ArkTS 应用，bundle `cn.alfadb.tianguan`，版本 `1.1.0` / code `110`，API 26，`phone`、`tablet` 与 `2in1` 三种设备。它通过正式 HAP 加载原生内核；当前界面提供连接管理与多会话远程桌面（VNC / RDP / Sunshine）。`module.json5` 当前声明普通权限 `ohos.permission.INTERNET`（网络）与 `ohos.permission.PREPARE_APP_TERMINATE`（托盘退出清理，system_grant），二者都不需要 ACL；受限权限 `ohos.permission.READ_PASTEBOARD` 已于 2026-10-26 随 ACL 审批恢复声明（见「自动剪贴板」）。另于 2026-12-22 增加 `ohos.permission.MICROPHONE`（会话录屏的本地麦克风，user_grant；勾选「本地麦克风」并点「开始录制」时检查权限，未授权则弹系统授权框，见「会话录屏（2026-12-22）」）。不申请后台或 VPN 权限。
 
-当前调试设备为测试手机 PLA-AL10（HarmonyOS 7.0.0.107 / API 26 / arm64）；`entry/src/main/module.json5` 的 `deviceTypes` 与 `entry/build-profile.json5` 的 `config.deviceType` 均为 `['phone', 'tablet', '2in1']`（2026-10-27 调整，不含智慧屏）。当前 unsigned HAP 内 `module.json` 与 `pack.info` 均含 `phone`、`tablet`、`2in1`，`requestPermissions` 为 `INTERNET`、`PREPARE_APP_TERMINATE` 与 `READ_PASTEBOARD`。商店端（AGC）支持设备自 1.1.0 起为手机 + 平板 + PC/2in1（1.0.0 只勾 PC/2in1）；包内 `deviceTypes` 早已是三项，纳入手机 / 平板不需要改包。
+当前调试设备为测试手机 PLA-AL10（HarmonyOS 7.0.0.107 / API 26 / arm64）；`entry/src/main/module.json5` 的 `deviceTypes` 与 `entry/build-profile.json5` 的 `config.deviceType` 均为 `['phone', 'tablet', '2in1']`（2026-10-27 调整，不含智慧屏）。当前 unsigned HAP 内 `module.json` 与 `pack.info` 均含 `phone`、`tablet`、`2in1`，`requestPermissions` 为 `INTERNET`、`PREPARE_APP_TERMINATE`、`READ_PASTEBOARD` 与 `MICROPHONE`。商店端（AGC）支持设备自 1.1.0 起为手机 + 平板 + PC/2in1（1.0.0 只勾 PC/2in1）；包内 `deviceTypes` 早已是三项，纳入手机 / 平板不需要改包。
 
 ## 真机验证结果（2026-10-20）
 
@@ -223,7 +223,7 @@ bash app/build.sh
 bash app/build.sh /absolute/path/libtianguan_diag.so
 ```
 
-默认输入为仓库 `.work/hap-native-ohos/libtianguan_diag.so`。缺少输入明确非零退出，不生成替身。脚本校验 AArch64 shared ELF，复制到模块 `entry/libs/arm64-v8a`；实查 `DT_NEEDED`，若需要 `libc++_shared.so` 则从固定 SDK 复制。SDK 固定 `/home/worker/harmonyos/command-line-tools/26.0.0.821`，使用其 bundled Node、ohpm 和 hvigor，执行 `assembleHap --mode module -p product=default -p buildMode=release`。本工程只有本地 native 类型包及官方 SDK plugin 依赖，不配置签名，不读取 profile、keystore 或凭据，不自动安装。
+默认输入为仓库 `.work/hap-native-ohos/libtianguan_diag.so`（原生依赖由仓库根的脚本准备，见根 README「构建」；录屏的软件回声消除还需先运行 `bash scripts/fetch-speexdsp.sh && bash scripts/build-speexdsp-deps.sh ohos`，放在其它依赖脚本之后，CMake 在 OHOS 分支缺 speex 前缀时会报错并提示先运行脚本）。缺少输入明确非零退出，不生成替身。脚本校验 AArch64 shared ELF，复制到模块 `entry/libs/arm64-v8a`；实查 `DT_NEEDED`，若需要 `libc++_shared.so` 则从固定 SDK 复制。SDK 固定 `/home/worker/harmonyos/command-line-tools/26.0.0.821`，使用其 bundled Node、ohpm 和 hvigor，执行 `assembleHap --mode module -p product=default -p buildMode=release`。本工程只有本地 native 类型包及官方 SDK plugin 依赖，不配置签名，不读取 profile、keystore 或凭据，不自动安装。
 
 输出：`app/entry/build/default/outputs/default/entry-default-unsigned.hap`。构建缓存与复制库位于本工程忽略的生成目录。本地 `cpp/types` 只有 API 声明，不编译或替代 `app/native` 实现。构建时 ArkTS 编译告警：`RemoteAbility.ets` 的 `setWindowSystemBarEnable`「This API is unavailable to 2in1」、`Remote.ets` 的 `setPreferredOrientation` 与手柄轴事件 `event.stopPropagation()` 三条 syscap 检查都已用官方 `// @SuppressWarnings syscap` 抑制（前两条是手机门控、2in1 缺该 API；手柄那条是 SDK 26 SyscapChecker 的误报——`api-white-list.json` 按 `file + apiText` 作键，`stopPropagation: Callback<void>` 只有一条 CrownEvent（仅 wearable）记录，`FocusAxisEvent` 的同名同签名声明在同一个 `common.d.ts`、apiText 相同被当成同一个 API，而它本身是 ArkUI.Full 成员、三端可调）。本轮构建 ArkTS:WARN 52 → 50，消失的正是这两条，其余逐条一致；剩余 50 条分布：TianguanClipboard 7、EntryAbility 2、ConnectionStore 4、Remote.ets 2（`'key'` 仅测试目录提示）、PrivacyStore 6、TianguanTrayPlatform 27、RemoteWindows 2。细节见「手机形态与旋转」的「整屏与系统栏（2026-12-08）」。
 
@@ -331,9 +331,9 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - **外观与位置**：气泡是直径约 44 vp 的圆形，深色半透明底 + 细描边，中央三条短横线暗示「更多」。平时整体透明度约 0.5，鼠标悬停 / 触摸按下时变实到约 0.9，径向菜单展开期间保持变实。新会话首次布局时，气泡完整可见地放在画面右下角，距右边缘和下边缘各约 24 vp（不是贴边半圆）。位置以相对画面区域的归一化坐标（`bubbleFx` / `bubbleFy` ∈ [0,1]）保存在页面状态里；用户拖动 / 吸附过后才连同贴边状态写进 AppStorage 的 `remote.bubble.<sessionId>`（内容 `fx,fy,edge`）。在用户第一次拖动之前，窗口尺寸变化会重新应用右下角默认位置，而不是按旧尺寸的归一化坐标换算——PC 会话窗口打开后约 400 ms 会先自动调整一次大小 / 位置，这样调整后气泡仍距右、下边约 24 vp。手机 / 平板「最小化 → 打开」重开窗口、页面重建后按保存值恢复（未拖动过则仍用默认右下角）；用户拖动过之后，窗口缩放、进入 / 退出全屏、旋转时按新尺寸换算并钳制在画面内，已贴边的保持贴边。会话真正结束（关窗 / 断开）时删除该键，重开窗口则保留；PC 页面不重建，行为不变。
 - **点击与拖动**：轻点气泡（按下到抬起位移小于约 8 vp、未触发拖动）切换径向菜单的展开 / 收起；按住并移动超过阈值则拖动气泡跟随指针，拖动开始时先收起菜单。松手时若气泡中心到最近边缘小于约 24 vp，就吸附到该边缘；拖动与点击都由气泡消费，不会传给远端。PC 上鼠标左键拖动同样有效。手势用互斥的 `TapGesture` / `PanGesture` 组合实现，「轻点不拖动、拖动不触发点击」由互斥识别保证。
 - **贴边**：吸附后气泡贴在该边缘上，中心向画面内侧缩进约 10 vp（外圈约 12 vp 被窗口裁掉，露出约 32/44，视觉上是大半个圆），透明度约 0.3。窗口最外侧若干像素是系统的窗口缩放边框，从气泡鼓出部分（距窗口边约 10 px 及更内侧）拖动会由气泡接管，可以再拖出来并重新吸附；不要从系统边框区起手。
-- **展开方向与两档几何（2026-11-29）**：按钮沿圆弧分布在气泡四周，扇形中心优先朝向画面中心；主环与二级扇面同一套搜索规则（2026-12-06 起改为「不重叠优先」）：先找按钮互不重叠的布局——要求相邻圆心距 ≥ 按钮直径 + 1 vp 余量（1 vp 余量是为了避免刚好相切的布局在像素取整后出现亚像素重叠）；在每个半径上按张角收窄、在 0–360° 内旋转搜索，直到所有按钮完整落在画面内（四个边与四个角都覆盖）；首选半径放不下就把扇面半径每次加大 8 vp 再找，最大 160 vp；所有半径都无解才退回「只要求按钮全在画面内」的旧规则（不再要求不重叠），仍放不下时按钮位置逐点钳制在画面内（两级同规则，不再有「二级不收窄张角」的特判——该特判曾让贴边的二级按钮互相重叠）。尺寸分两档，主环与二级扇面共用同一档：任一层有 4 项或更多就用大号——半径 112 vp、按钮 50 vp、图标 18 vp，否则用小号——半径 76 vp、按钮 44 vp、图标 16 vp。2026-12-08 起主环最多 3 项，因此大号只在设置二级达到 4 项时出现，并且两级同用大号（PC（2in1）+ Sunshine 二级 4 项、手机 + Sunshine 二级 4 项）；其余组合两级都是小号（平板 + Sunshine 二级 3 项、手机 / 平板 + VNC 二级 1–2 项、手机 / 平板 + RDP 二级 2–3 项、PC + RDP 二级 2 项、PC + VNC 二级 1 项）。张角按项数：2 项 90°（±45°）、3 项 110°、4–5 项 118°，主环与二级同规则（二级 ≤2 项固定 90°）；当前最宽的二级是 4 项，在首选半径 112 vp 下于这 118° 内均分，相邻角距 39.3°（±59°、±19.667°）、相邻按钮圆心距约 75 vp（贴角时半径按上面的规则加大、张角相应收窄）。
+- **展开方向与两档几何（2026-11-29）**：按钮沿圆弧分布在气泡四周，扇形中心优先朝向画面中心；主环与二级扇面同一套搜索规则（2026-12-06 起改为「不重叠优先」）：先找按钮互不重叠的布局——要求相邻圆心距 ≥ 按钮直径 + 1 vp 余量（1 vp 余量是为了避免刚好相切的布局在像素取整后出现亚像素重叠）；在每个半径上按张角收窄、在 0–360° 内旋转搜索，直到所有按钮完整落在画面内（四个边与四个角都覆盖）；首选半径放不下就把扇面半径每次加大 8 vp 再找，最大 160 vp；所有半径都无解才退回「只要求按钮全在画面内」的旧规则（不再要求不重叠），仍放不下时按钮位置逐点钳制在画面内（两级同规则，不再有「二级不收窄张角」的特判——该特判曾让贴边的二级按钮互相重叠）。尺寸分两档，主环与二级扇面共用同一档：任一层有 4 项或更多就用大号——半径 112 vp、按钮 50 vp、图标 18 vp，否则用小号——半径 76 vp、按钮 44 vp、图标 16 vp。2026-12-08 起主环最多 3 项，因此大号只在设置二级达到 4 项时出现，并且两级同用大号（2026-12-12 起所有 RDP 加「触控屏」，2026-12-22 起所有协议加「录屏」；当前 PC / 手机 + Sunshine 二级 5 项、平板 + Sunshine 二级 4 项、PC / 平板 / 手机 + RDP 二级 4 / 4 / 5 项，见下条）；其余组合两级都是小号（手机 + VNC 二级 3 项、PC / 平板 + VNC 二级 2 项）。张角按项数：2 项 90°（±45°）、3 项 110°、4–5 项 118°，主环与二级同规则（二级 ≤2 项固定 90°）；当前最宽的二级是 5 项，在首选半径 112 vp 下于这 118° 内均分，相邻角距约 29.5°、相邻按钮圆心距约 57 vp（贴角时半径按上面的规则加大、张角相应收窄）。
 - **按钮与摆放（2026-12-08 起）**：主环不再有「最小化」「主列表」「关闭」。手机为「键盘」「设置 ▸」两个（键盘在扇形 −端、设置在 +端）；平板（非 2in1）为「键盘」「全屏 / 退出全屏」「设置 ▸」三个；PC（`2in1`）为「全屏 / 退出全屏」「设置 ▸」两个，不显示键盘入口；PC 的 **Sunshine** 会话主环多一项「粘贴到远端」（全屏 / 粘贴到远端 / 设置 ▸，共三个），VNC / RDP 的 PC 主环不变。手机 / 平板用系统返回键断开会话（`onBackPress` 对两者都生效；软键盘打开时第一次返回只收键盘，见「手机 / 平板软键盘与文本输入（2026-12-08）」），手机用系统多任务卡片切换窗口；PC 用标题栏最小化 / ×，全屏时先点「全屏」退回窗口态。菜单只在点击气泡后出现，所有按钮离气泡中心一档半径（76 / 112 vp），开启菜单的那一下不可能直接落到按钮上。动作实现：「键盘」切换系统软键盘，「全屏」复用 `toggleFullscreen()`，「设置 ▸」只换到二级扇面；PC Sunshine 的「粘贴到远端」读本机剪贴板纯文本经 `sendText` 发往远端（见「PC 端「粘贴到远端」（2026-12-20）」）。与被删除的「最小化 / 主列表 / 关闭」一起删除了 `minimizeThisWindow()`、`returnToMainList()` 与 `bubbleMenuDanger()`（「关闭」的红底危险态样式），`disconnectThisSession()` 保留，失败面板的「返回连接列表」仍在用。历史按钮集（2026-11-29 至 2026-12-06）：PC「最小化 / 全屏 / 设置 ▸ / 关闭」、平板「主列表 / 全屏 / 设置 ▸ / 关闭」、手机「主列表 / 设置 ▸ / 关闭」；更早的 p4–p6 记录见「验证边界」。
-- **二级「设置」扇面（2026-11-29）**：点「设置 ▸」不执行动作，而是把主环换成它的子扇面（同一气泡锚点、主环隐藏，切换播与开合相同的约 200 ms 过渡）。子扇面内容按会话与形态（`model/BubbleMenu.ets` 的 `settingsSubmenuEntries`）：Sunshine 会话有「远端光标」开关，「本地光标」只在 PC（2in1）上出现（2026-12-09 起，原因见「光标」；VNC / RDP 不出现光标开关，与之前一致）；有音频的协议（Sunshine 与 RDP，VNC 没有）在「远端光标」之后、「信息面板」之前多一项「音频」；所有协议都有「信息面板」，手机再加「横竖屏」（2026-12-09 起仅当窗口允许旋转，见本节「横竖屏」）。项数按组合：PC（2in1）+ Sunshine 4 项（本地光标 / 远端光标 / 音频 / 信息面板）、平板 + Sunshine 3 项（远端光标 / 音频 / 信息面板）、PC / 平板 + RDP 2 项（音频 / 信息面板）、PC / 平板 + VNC 1 项（信息面板）、手机 + Sunshine 4 项（远端光标 / 音频 / 信息面板 / 横竖屏）、手机 + RDP 3 项（音频 / 信息面板 / 横竖屏）、手机 + VNC 2 项（信息面板 / 横竖屏）；分屏 / 悬浮窗下手机会少「横竖屏」这一项（入口按窗口状态隐藏，切回整屏后恢复）。没有「返回」项：点气泡或点画面收起整个菜单，重新展开总是从主环开始。开关的描边高亮随状态刷新（见下）。
+- **二级「设置」扇面（2026-11-29）**：点「设置 ▸」不执行动作，而是把主环换成它的子扇面（同一气泡锚点、主环隐藏，切换播与开合相同的约 200 ms 过渡）。子扇面内容按会话与形态（`model/BubbleMenu.ets` 的 `settingsSubmenuEntries`）：Sunshine 会话有「远端光标」开关，「本地光标」只在 PC（2in1）上出现（2026-12-09 起，原因见「光标」；VNC / RDP 不出现光标开关，与之前一致）；有音频的协议（Sunshine 与 RDP，VNC 没有）在「远端光标」之后、「信息面板」之前多一项「音频」；所有协议都有「信息面板」，手机再加「横竖屏」（2026-12-09 起仅当窗口允许旋转，见本节「横竖屏」）。项数按组合（2026-12-12 起所有 RDP 加「触控屏」，2026-12-22 起所有协议加「录屏」，见「RDP 触控屏模式」与「会话录屏（2026-12-22）」）：PC（2in1）+ Sunshine 5 项（本地光标 / 远端光标 / 音频 / 录屏 / 信息面板）、平板 + Sunshine 4 项（远端光标 / 音频 / 录屏 / 信息面板）、PC + RDP 4 项（音频 / 录屏 / 信息面板 / 触控屏）、平板 + RDP 4 项（音频 / 录屏 / 信息面板 / 触控屏）、PC / 平板 + VNC 2 项（录屏 / 信息面板）、手机 + Sunshine 5 项（远端光标 / 音频 / 录屏 / 信息面板 / 横竖屏）、手机 + RDP 5 项（音频 / 录屏 / 信息面板 / 触控屏 / 横竖屏）、手机 + VNC 3 项（录屏 / 信息面板 / 横竖屏）；分屏 / 悬浮窗下手机会少「横竖屏」这一项（入口按窗口状态隐藏，切回整屏后恢复）。没有「返回」项：点气泡或点画面收起整个菜单，重新展开总是从主环开始。开关的描边高亮随状态刷新（见下）。
 - **「音频」开关（2026-12-06，Sunshine / RDP）**：「设置」二级里的「音频」是**本地静音**开关：远端照常发音频、本地照常解码（解码器状态连续），只把写回调补成静音并丢弃环内积压数据，不累计播放字节 / 欠载统计，恢复后也不会先播陈旧 PCM。默认开启（`audioMuted=false`）；原生只把静音存成会话级标记，断线重连 / 换代不重置。开关状态按连接持久化（2026-12-08）：点开关时立即把 `audioMuted` 写进该连接的 `connections.json` 记录；下次打开这条连接，建会话后立即调用 `setAudioMuted(sessionId, 记录值)`（该接口在会话未连接时也能记录标记，之后每次连接尝试都按它来），所以留在静音的连接重开仍是静音。旧记录 / 缺少该字段按 `false` 处理（音频开启）。开启时图标 `speaker_wave_2` 且按钮带品牌蓝描边（与其它开关「开启 = 描边」一致），禁止时 `speaker_slash`、无描边；点开关后菜单保持展开，页面以 `sessionStatus().audioMuted` 为准回写。NAPI 为 `setAudioMuted(sessionId, muted)`。**已在真机验证界面 / 状态 / 排布**（2026-12-06：手机 Sunshine 二级 5 项、PC Sunshine 二级 4 项；PC + VNC 不出现该项；2026-12-09 起手机为 4 项，见上条）。**静音功能已由用户手动验证正常（2026-12-06，设备与协议未记录；自动化验证当时因主机锁屏、`audio packets=0` 未能触发音频通路）**；RDP 会话的自动化验证只到静音生效（见下方 2026-12-06 验证记录）；平板无设备、未验证；**按连接持久化与重开回填已由用户手动验证正常（2026-12-08，设备与协议未记录；包 persist1）**。
 - **二级开关切换后菜单不收起（2026-11-29）**：点「远端光标」「音频」「信息面板」与（仅 2in1 出现的）「本地光标」只切换状态，菜单保持展开、描边高亮随新状态刷新（此前任何按钮动作都会收起菜单）；收起仍走原路径（点画面、点气泡、PC 悬停离开约 1 秒、Esc、画面尺寸变化等）。「横竖屏」「键盘」「全屏」是动作不是开关，执行后收起。
 - **图标（无文字标签，2026-11-29 用户要求）**：菜单图标是 HarmonyOS 系统 Symbol 字形（`SymbolGlyph($r('sys.symbol.<名>'))`，字号即图标尺寸，在按钮 Stack 内自动居中，无需手工偏移）：键盘 `keyboard`、全屏 `fullscreen` / 退出全屏 `exit_full_screen`、设置 `gearshape`、粘贴到远端 `text_clipboard`、信息面板 `info_circle`、横竖屏 `rectangle_portrait_rotate`、本地光标 `arrow_up_left`、远端光标 `mouse_fill`、音频开启 `speaker_wave_2` / 禁止 `speaker_slash`；动作 → 字形名的映射在 `model/BubbleMenu.ets` 的 `MENU_SYMBOL_NAMES`，单测逐名核对 SDK 符号表、编译期校验每个字面 `$r`。2026-12-08 起主环不再有「关闭」与红底危险态按钮。两层菜单均无文字标签、仅图标（2026-11-29 用户要求：设置二级的常驻小标签胶囊与 PC 悬停 / 触屏长按的文字提示已全部删除）：PC 鼠标悬停按钮仍让气泡保持变实并暂停约 1 秒收起计时；触屏长按仍不执行动作（防误触）、轻点才执行，两者都不再出现文字。历史形态（2026-11-26 至 2026-11-27）：图标全部自绘，按物理像素统一换算（ArkUI 的 Shape / Path 的 commands 坐标单位是 px，不会随 vp 容器缩放）：绘图区 = `vp2px(16)`（PC 密度约 1.525 时约 24.4 px，手机密度 3.5 时 56 px），Path 的 commands 坐标 = 16 单位设计坐标 × 像素尺寸 / 16，线宽 = 2 × 像素尺寸 / 16，墨迹外接约 14/16 个绘图区且关于按钮圆心对称；当时不用 `SymbolGlyph` 的原因是本机 SDK 里 `sys.symbol` 只出现在类型声明中、没有可核对的符号资源清单（2026-11-28 起图标改用系统 Symbol 字形、菜单改为两级，2026-11-29 起为上面的「设置 ▸」结构；上面这段自绘换算只描述当时的图标实现）。
@@ -345,6 +345,99 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - **为什么去掉「固定」**：径向菜单点开即用、点别处收起，不需要一个常驻的按钮条；「固定 / 取消固定」以及自动延迟收起的状态随之删除。历史形态（2026-11-25 至 2026-11-26）：顶部中央把手 + 横向浮动操作栏（固定 / 最小化 / 全屏 / 断开），2026-11-26 起被悬浮气泡 + 径向菜单取代。
 - **验证状态（2026-11-26 p4 + 2026-11-27 p5 手机主列表 + p6 PC 最小化）**：p4 的 PC 与手机结果如下；手机首按钮已于 2026-11-27 改为「主列表」并在 p5 验证通过（见「已真机验证」的「手机『主列表』按钮」）；PC 最小化回归已于同日 p6 在 PC 上通过（见「已真机验证」的「PC 悬浮气泡菜单冒烟」）。PC：四个图标的墨迹最大外接均为 21 px、中心与按钮圆心偏差 ≤1 px（「退出全屏」由上一版 18×18 扩到 21×21）；3 个循环 × 10 步混合压力序列中应到达远端的点击 27/27 次到达、应被吞掉的「点画面收起」3/3 次未发出远端指针（33 次鼠标按下：6 次 swallow=true 均无远端行，27 次 swallow=false 均恰有 report mask0 / mask1 / release 三行）；最小化 → 主列表「打开」第一次点击即恢复，专测 5/5 + 压力序列 3/3 = 8/8；悬停提示出现 / 消失、菜单收起时键盘输入、断开均正常。手机（p4 轮）：气泡距右 / 下边 84 px = 24 vp；p4 时首按钮为「最小化」（横线 48×6）、断开 50×50（绘图区均 56×56、中心偏差 0.5 px）；点画面收起、长按首按钮出现文字提示且松手不执行、轻点后退后台、主列表「打开」恢复后气泡位置保持、菜单展开时点远端 dock 图标只收起菜单、贴边吸附与拖出、断开均正常。**2026-11-27 起手机 / 平板首按钮由「最小化」改为「主列表」（`startAbility` 拉起主列表、不 minimize、会话保持，从列表「打开」恢复），手机 p5 已通过；PC 最小化回归已于同日 p6 通过；手机横竖屏 / 平板未测。** 证据目录：`.work/bubble-verify/`（p4 索引 `p4-INDEX.md`、p5 索引 `p5-INDEX.md`、p6 索引 `p6-INDEX.md`，不入库）。**按钮集注记（2026-11-29）**：以上记录对应的是当时的按钮集——p4 PC「最小化 / 全屏 / 断开」、手机「最小化 / 断开」，p5 手机「主列表 / 断开」，p6 PC「最小化 / 全屏 / 断开」（2026-11-28 至 2026-11-29 之间的 Sunshine 两级菜单为「最小化 / 全屏 / 光标 ▸ / 断开」）——不能作为 2026-11-29 结构（主环「设置 ▸ / 关闭」、设置二级、信息面板、横竖屏、两档几何、菜单无文字标签仅图标——2026-11-29 用户要求，常驻小标签与悬停 / 长按提示已删）的验证证据；该轮当时只有构建与模型单测通过，现已在 2026-11-29 同日三轮真机复验通过——手机 PLA-AL10 的 VNC 62（`settings3` 包）与 Sunshine Win12（`settings4`）两轮、PC SLM-W32 + VNC 62（`settings4`）一轮把本节行为全部走完（主环与二级按钮集、两档几何与张角、两层无文字标签、二级开关不收起、信息面板、手机横竖屏、贴边避让），设备、时间、包名与关键数字见「验证边界」的「悬浮球径向菜单改版真机复验（2026-11-29）」，证据索引 `s4ph-INDEX.md` / `s5ph-INDEX.md` / `s6pc-INDEX.md`，PC + Sunshine 的 `settings4` 轮见 `s7pc-INDEX.md`。**2026-12-08 主环改造后的验证**：手机 PLA-AL10 + VNC 62（`ime1` 的 k1ph 轮；`ime2`–`ime4` 的 k2ph 轮、`ime5`–`ime7` 的 k3ph 轮，最终代码为 `ime7`）——主环恰 2 个按钮（键盘在扇形 −端、设置在 +端）、直径 44 vp、半径 76 vp；设置二级 2 项（信息面板 / 横竖屏）；软键盘弹出高度 1099 px、按键区顶边屏幕 y=1733，键盘开 / 关时远端画面像素零差别、`remote_area` 无 `onAreaChange`、远端分辨率不变；候选上屏「你」经 `insertText` 1 字符到 `sendText` 返回 `QUEUED`，退格（`deleteLeft`）与完成（`sendFunctionKey`）回调到达；键盘打开时点画面键盘保持，返回键第一次只收键盘且会话保持、第二次断开回天关主列表；悬浮球与菜单钳制在键盘上方（键盘开时气泡 [1078,1572][1232,1726]，收起后回 [1078,2496][1232,2650]）；点下方（本地 y=2064）再开键盘画面整体上移 691 px（截图互相关实测一致，平移后点击落点偏差 (−1,+4) px），点上方（本地 y=564）不上移；横屏 2832×1316 键盘高 777 px、气泡与菜单在键盘上方、不上移。PC SLM-W32（`192.168.50.183:43833`）+ VNC 61（`ime1` 的 k1pc 轮）：主环恰「全屏 / 设置 ▸」2 个按钮、无键盘入口，直径 44 vp、半径 76 vp；设置二级 1 项（信息面板）；全屏往返后仍 2 个按钮；标题栏 × 断开、标题栏最小化后会话保持且列表「打开」恢复；物理按键仍经 `onKeyPreIme` 转发。**最终包在 PC 上的回归由另一任务进行**（PC 回归已于 2026-12-09 用 `rotatepin` 包在 SLM-W32 完成，见「PC 回归（2026-12-09，SLM-W32）」）。证据索引 `.work/bubble-verify/k1ph-INDEX.md` / `k1pc-INDEX.md` / `k2ph-INDEX.md` / `k3ph-INDEX.md`（不入库）。**按钮集注记（2026-12-08）**：上面 2026-11-29 至 2026-12-06 各轮记录对应旧按钮集（PC「最小化 / 全屏 / 设置 ▸ / 关闭」、平板「主列表 / 全屏 / 设置 ▸ / 关闭」、手机「主列表 / 设置 ▸ / 关闭」），不能作为 2026-12-08 起「全屏 / 设置 ▸」「键盘 / 设置 ▸」「键盘 / 全屏 / 设置 ▸」结构的证据。
 - 窗口激活：主列表对已存在的会话窗口点「打开」时，PC 上若窗口最小化，先 `restore()` 再 `show()`，保留浮动窗口的位置与大小（`restoreIfMinimized` 仅 2in1 生效）；手机 / 平板上最小化的窗口在本进程内拉不起来，改为重开窗口并保留会话（见「手机形态与旋转」的「最小化与打开」）。读不到窗口状态时按「未最小化」处理，仍走原来的 `show()` 路径。
+
+## 会话录屏（2026-12-22，未发版）
+
+会话页把远程画面与可选声音录成 MP4。功能于 2026-12-22 实现，尚未发版；真机验证已完成（PC SLM-W32 四轮 `record1`–`record4`、手机 PLA-AL10 一轮 `record2`，以及最终包 `record7` 的用户手测），范围与证据见本节「验证边界」。
+
+### 入口与交互
+
+- 会话页悬浮球「设置 ▸」二级菜单新增「录屏」，VNC / RDP / Sunshine 三协议都显示。
+- 点开后可选「远程主机音频」与「本地麦克风」两个开关，默认都关；VNC 没有远程音频，只显示「本地麦克风」。
+- 点「开始录制」开始；录制中画面左上角显示红点与已录时长，点该指示器或再点菜单项（条目变为「停止录制」）即停止。
+
+### 画面管线
+
+- 原生渲染线程在每一帧显示上屏（swap）之后，把同一帧纹理按远端原分辨率再画一次到 H.264 硬件编码器的 Surface（优先硬件编码器；30 fps 上限；关键帧间隔 2 s；码率按分辨率：≤720p 6 Mbps、≤1080p 8 Mbps、≤1440p 16 Mbps、其它 25 Mbps）。
+- 覆盖两条呈现路径：VNC / RDP 的 BGRA 纹理与 Sunshine 的零拷贝外部纹理。BGRA 路径（VNC / RDP）的录制着色器做 BGR→RGB 通道交换，与显示路径一致（此前直接输出导致 R/B 互换，2026-12-22 第一轮真机暴露后修正）。
+- 远端分辨率中途变化时，录制视口按每帧送来的当前远端尺寸重新计算并等比缩放居中（黑边），编码尺寸仍是开始录制时的远端尺寸（此前用启动尺寸，跨比例时被拉伸，2026-12-22 第四轮修正）。
+- 视频帧时间戳：编码器透传的是纳秒，按微秒归一化并吸附到 1/30 s 网格（`snapToFrameGrid`），避免 90 kHz 时基下出现 `r_frame_rate=90000/1` 与解码 DTS 告警（此前把纳秒当微秒，40 s 录成 39900 s，2026-12-22 第一轮真机暴露后修正）。
+- 静止画面每 1 s 重提上一帧（`newFrame=false`，上限 1 帧/秒），停止时在有上一帧的前提下补最后一帧，保证无新帧时时间线仍连续（此前静止画面只有 1 帧，2026-12-22 第一轮真机暴露后修正）。
+- 只画远端画面，不录悬浮球、菜单与标题栏。
+
+### 音频管线
+
+- 远程音频在 RDP rdpsnd 与 Sunshine Opus 解码后的 S16LE PCM 两路「送系统播放器的填充回调」处分路，不受本地「音频」静音开关影响。
+- 音频编码器回调补全 `onStreamChanged`（此前启动报 `Callback onStreamChanged is nullptr`、音频编码器启动失败，2026-12-22 第一轮真机暴露后修正）；麦克风采集器注册 `FastStatusChange` / `SensitiveRecordPermit` 回调（消除 `SetCapturerFastStatusChangeCallback ... is nullptr` 等 E 级日志，2026-12-22 第三轮修正）。
+- 本地麦克风用原生 OH_AudioCapturer（48 kHz 单声道，采集源由回声消除模式决定，见下节；需 `ohos.permission.MICROPHONE`；勾选「本地麦克风」并点「开始录制」时检查权限，未授权则弹系统授权框）。
+- 两路都重采样到 48 kHz 立体声后混成一条 AAC-LC 128 kbps 音轨；VNC 会话没有远程音频，只能录麦克风。
+- 视频时间戳按上述 1/30 s 网格归一化，音频按累计采样数打微秒时间戳，音画对齐。
+
+### 回声消除
+
+- **现象（用户手测，2026-12-22）**：同时录「远程主机音频」+「本地麦克风」且本机外放时，扬声器放出的远程声音被麦克风再收一遍，录出的音轨有回音。
+- **按设备形态选模式**：`pages/Remote.ets` 用 `deviceInfo.deviceType` 调 `model/RecordingControl.ets` 的 `recordingEchoCancelMode`；手机 / 平板 → 系统回声消除（麦克风采集源用 `AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION`，由系统处理）；PC（2in1）→ 应用内软件回声消除（speexdsp MDF，麦克风采集源仍是普通 `MIC`）。NAPI `startRecording` 新增第 7 个参数 `echoCancel`（`0` 不处理 / `1` 系统 / `2` 软件），契约见 [docs/napi-contract.md](../docs/napi-contract.md)。
+- **过程**：先全量切到系统模式出 `record5`，用户手测「手机效果还行，PC 上消除过度直接变杂音」；因此 PC 改走软件回声消除出 `record6`，用户手测「手机和 PC 基本都正常了」。
+- **软件回声消除实现**：`app/native/recorder_aec.h` / `.cxx`（`record::EchoCanceller`：帧长 480、滤波器 14400 样本 ≈300 ms；参考信号 = 渲染器实际写出的 PCM，两路音频的 fill 回调在填完渲染器缓冲后调用 `recordingPushPlaybackPcm`；静音时参考就是零；参考队列积压超过滤波器长度丢最旧）。
+- **依赖与脚本**：新依赖 libspeexdsp 1.2.1（BSD-3，与 libopus 同类，不 vendor）——`scripts/fetch-speexdsp.sh`（固定 sha256 `8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d`，与 Xiph 官方 `SHA256SUMS` 一致）与 `scripts/build-speexdsp-deps.sh ohos|host`（上游无 CMake，用 autotools configure 交叉编译；OHOS 产物为 AArch64 静态库，`DT_NEEDED` 不新增 `.so`）。
+- **宿主单测**：`tianguan_recorder_aec_test` 5 个用例——无参考透传 0 LSB 偏差、合成回声（延迟 100 ms ×0.8）ERLE 18.65 dB、参考不足透传、任意分块、积压裁剪。
+
+### 封装与保存
+
+- OH_AVMuxer 把 MP4 写到应用沙箱 `filesDir/recordings/`，文件名 `TG-yyyymmdd-hhmmss.mp4`。
+- 停止后原生收尾（等编码器 EOS、写文件尾）；页面调用 `PhotoAccessHelper.showAssetsCreationDialog`（系统弹窗确认）存入相册「视频」，成功后删除沙箱文件，取消则丢弃。
+- 用户取消删文件并提示「已取消保存」；保存异常保留文件并提示「保存失败，录像文件已保留在应用内」。
+
+### 权限
+
+- `app/entry/src/main/module.json5` 新增 `ohos.permission.MICROPHONE`（user_grant），用于「本地麦克风」；勾选「本地麦克风」并点「开始录制」时先 `checkAccessToken`，未授权则通过 `requestPermissionsFromUser` 申请，拒绝则不启动并提示「需要麦克风权限」。
+- `module.json5` 已用 json5 解析器真实加载，`requestPermissions` 含 `MICROPHONE`。
+
+### NAPI 契约变化
+
+- 新增 `startRecording(sessionId, outPath, width, height, remoteAudio, microphone, echoCancel)` 与 `stopRecording(sessionId)`；`sessionStatus` 新增 `recording` 字段（`state`: `idle` / `recording` / `finalizing` / `saved` / `error`）；会话关闭前原生自动收尾。契约已写入 [docs/napi-contract.md](../docs/napi-contract.md)。
+
+### 文件清单
+
+- 原生：`app/native/recorder.h` / `recorder.cxx`（生命周期、混流器、状态）、`recorder_video.cxx`（H.264 Surface 编码 + EGL 绘制）、`recorder_audio.cxx`（AAC、麦克风、swresample 重采样）、`record_mixer.cxx`（混音器，宿主可单测）、`recorder_aec.h` / `recorder_aec.cxx`（`record::EchoCanceller`，speexdsp MDF，宿主可单测）、`tests/record_mixer_test.cxx`、`tests/recorder_aec_test.cxx`；挂接在 `render.cxx`（两条呈现路径 swap 之后）、`sunshine_audio.cxx` 与 `rdp_backend.cxx`（音频填充回调；填完渲染器缓冲后调用 `recordingPushPlaybackPcm` 提供回声参考）。
+- 链接库新增 `libnative_media_venc.so`、`libnative_media_avmuxer.so`、`libnative_media_acodec.so`；OHOS 产物静态链接 libspeexdsp（AArch64 静态库，`DT_NEEDED` 不新增 `.so`）。
+- ArkTS：`model/RecordingControl.ets`（纯逻辑）、`model/BubbleMenu.ets` 菜单项、`pages/Remote.ets` 交互、`module.json5` 新增 MICROPHONE 权限。
+
+### 验证边界
+
+#### 已验证（真机）
+
+最终代码构建 / 单测证据（2026-12-22）：
+
+- `cmake --build .work/hap-native-ohos --target tianguan_diag -j 4` 退出 0；`bash scripts/test.sh` ALL PASS（ctest 4/4：`view_geometry`、`text_input`、`record_mixer`、`recorder_aec`；ArkTS `connection_codec` 81/81）；`bash app/build.sh` BUILD SUCCESSFUL；未签名 HAP `app/entry/build/default/outputs/default/entry-default-unsigned.hap`，sha256 `06badf3828490bdc0fff52a186e9680c952ce4add0b537b9add12a94d7343bdf`；`module.json5` 已用 json5 解析器真实加载，`requestPermissions` 含 `MICROPHONE`。
+- 调试签名包 `.work/tianguan-signed/tianguan-1.1.0-debug-record7-signed.hap`（ACL 调试 profile，sha256 `5db4bae45d17d96e46b51935b8f2cd5517d0befe41fe4905a955c6bf6e20e301`）已 `install -r` 到 PC SLM-W32（`192.168.50.183:43833`）与手机 PLA-AL10（`192.168.50.199:37193`）；最终代码为 `record7`，此前 PC 验证用 `record4`（sha256 `e0d1ec0f4b928257de06fcbdf063225ed8233e185341f499e9cd0ddd2ad1a29d`）、手机验证用 `record2`（sha256 `4363484d…`）。
+
+真机证据（目录均不入库，各目录有 `INDEX.md`）：
+
+- **PC SLM-W32，`record1`（sha256 `398773d2…`，证据 `.work/record-verify/pc/INDEX.md`）**：第一轮暴露 4 个缺陷——音频编码器回调缺 `onStreamChanged`（带音频录制无法启动）、BGRA 路径 R/B 通道互换、`pts` 把纳秒当微秒导致 40 s 录成 39900 s、静止画面仅 1 帧；均已修正。
+- **PC SLM-W32，`record2`（sha256 `4363484d…`，证据 `.work/record-verify/pc2/INDEX.md`）**：VNC 静止 10 s → 10.033 s / 12 帧、颜色正确；RDP 仅远程音频 15 s → AAC 720 帧 / 15.34 s（远端数字静音）；Sunshine 双开关 15 s → AAC 15.36 s、mean −62.5 dB；跨流重启 40 s 录制不中断、pts 单调；录制开销：不录制 in 22.675 / out 22.600 fps vs 录制中 22.475 / 22.500 fps（−0.9% / −0.4%），`dropped=0`；60 s 长录 6,127,968 B、1249 视频帧 / 2830 音频帧、无崩溃。
+- **PC SLM-W32，`record3`（sha256 `069b64e5…`，证据 `.work/record-verify/pc3/INDEX.md`）**：视频时间戳网格生效——Sunshine 双开关 20 s：H.264 1680×1050、`r_frame_rate=30/1`、420 帧、`duration=20.30 s`，`ffmpeg -v error -i … -f null -` 0 行，pts 全部落在 1/30 s 刻度；AAC 20.37 s；三条采集器 E 级日志 0；VNC 静止 10 s → 10.033 s、末帧比停止早 0.268 s。
+- **PC SLM-W32，`record4`（sha256 `e0d1ec0f…`，证据 `.work/record-verify/pc4/INDEX.md`）**：录制中流 1680×1050 → 1280×960，hilog `video: frame 1280x960 -> viewport 1400x1050 in 1680x1050`，抽帧左右各 140 px 纯黑边、居中无拉伸（等比假设像素差 2.47 vs 拉伸 8.54）；ffprobe 仍 1680×1050、30/1、39.23 s、解码 0 告警；基础回归（双开关 15 s）AAC 48 kHz 立体声 15.55 s、0 告警。
+- **手机 PLA-AL10，`record2`（sha256 `4363484d…`，证据 `.work/record-verify/phone/INDEX.md`）**：之后的 3 处修正未在手机上复测。VNC 纯视频竖屏静止 10 s：H.264 892×1920、12 帧、10.03 s、解码 0 告警；抽帧与实时截图颜色方向一致（direct 1.56 vs R-B 互换 1.88）；保存对话框允许后入相册（`file://media/Photo/8875/VID_1797940306_695/…`），沙箱文件删除。VNC + 本地麦克风：首次弹麦克风权限，允许后 AAC LC 48000 Hz 2 声道 127.9 kbps、11.39 s；volumedetect mean −50.9 dB / max −27.4 dB（环境底噪，非数字静音；人声未验证）。RDP + 远程主机音频：AAC 音轨存在、11.22 s；远端未发声（volumedetect −91 dB 数字静音），「有声音」未验证。录制中按返回键结束会话：原生自动收尾（`recorder: stop requested` → `finalize start`），沙箱留下 4.96 s 可播放 MP4（无保存框；比实际约短 1.3 s）。回归：画面、触摸、软键盘、音频开关、横竖屏切换正常，pid 不变、无崩溃。
+
+- **用户手测（2026-12-22，PLA-AL10 与 SLM-W32，协议未逐项记录）**：`record5` 全量切到系统回声消除后用户手测「手机效果还行，PC 上消除过度直接变杂音」；`record6` PC 改软件回声消除后用户手测「手机和 PC 基本都正常了」；`record7` 补齐音频被打断后自动恢复，用户手测「正常了」。手机 hilog 22:30–23:24：应用 pid 不变、崩溃关键字 0、天关无 E 级日志。结论：远程真实发声能被录入；回声消除后手机与 PC 都基本正常；打断恢复后切回有声音。
+
+#### 仍未验证
+
+- 远端真实发声的定量电平；PC 软件回声消除的定量 ERLE（只有合成信号宿主单测与用户听感）。
+- 手机上 `record2` 之后的 3 处修正（视频时间戳网格、麦克风采集器回调、录制视口随流尺寸）已含在 `record7` 最终包中，本轮手测未逐项定量复测。
+- 平板。
+- 横屏下录制。
+- 录制中会话页面重建导致 GL 上下文变化。
+
+#### 已知限制
+
+- 停止时设备日志仍有 1 条 `AVCodecAudioCodecImpl ProduceInputBuffer isRunning_ false`（E 级框架日志，不影响文件）。
+- 流重启 / 重连期间录到的是黑屏（与会话显示一致）。
+- 进程被强杀或会话窗口被直接关闭时，正在写的 MP4 可能没有文件尾；关窗路径已验证原生自动收尾，但文件留在沙箱、没有入口再取出（静止画面下末尾最多短约 1 s）。
+- 应用退后台时系统可能挂起进程，录制会出现时间跳跃。
+- 只支持混成一条音轨，不保留两条独立音轨。
+- 保存到相册必须经过系统弹窗，不能静默写入（普通应用不能申请 `WRITE_IMAGEVIDEO`）；保存失败保留在沙箱的录像没有入口再取出。
 
 ## 手机 / 平板软键盘与文本输入（2026-12-08）
 
@@ -588,6 +681,7 @@ RDP 会话可以把**单指**当作真实触摸发给远端（Windows 10 及以�
 
 - **音频丢包隐藏（Opus PLC）**：moonlight-common-c 用空包（`data=NULL` / 长度 0）表示这一帧没收到，旧实现直接跳过，丢包就听成静音或波形断裂；现在对空包调用 libopus 的丢包隐藏（`opus_multistream_decode` 传 `NULL` / 0）生成一段衔接音频继续播放，首个正常包解码成功前不呼叫 PLC（解码器还没有可延续的状态）。丢包数（PLC 次数）随既有统计节拍每 5 秒与 stop 时打印 W 级 `sunshine audio: lost packets=N`。
 - **渲染器不可用降级为静音**：`OH_AudioRenderer` 初始化失败时旧实现让 `init` 返回非 0、整条串流失败；现在保留解码器与环形缓冲，音频降级为静音、视频与输入照常，并打一条 W 级 `sunshine audio: renderer unavailable (<原因>); streaming video only`。注册 `OH_AudioRenderer` 错误回调（API 20+ 的独立入口）后，串流中渲染器报错同样只降级为静音（写回调补静音帧），不断流、不重连；此时收到的包只计入丢弃。
+- **播放被打断后恢复（2026-12-22，RDP 与 Sunshine 共用）**：现象（用户手测，手机 PLA-AL10）——远程声音播放中切到别的应用播放声音，再切回天关就没声音。原因：两路 `OH_AudioRenderer` 都没有注册打断回调，系统在焦点被抢时暂停了渲染器，回来没人重新启动。修法：`app/native/sunshine_audio.cxx` 与 `app/native/rdp_backend.cxx` 的 `startRenderer` 注册 `OH_AudioStreamBuilder_SetRendererInterruptCallback`（API 20，独立于写数据回调），收到 `AUDIOSTREAM_INTERRUPT_HINT_RESUME` 时对当前渲染器 `OH_AudioRenderer_Start`，其它 hint 只记日志。验证：`record7` 包用户手测「正常了」；手机 hilog 22:30–23:24 应用 pid 不变、崩溃关键字 0、天关无 E 级日志。
 - **输入 buffer 恰好归还一次**：所有取得 input buffer 的路径（容量 / 属性预检失败、`PushInputBuffer` 失败、stop 中断）都由 RAII 守卫（`InputBufferGuard`）在没被显式处理时走同一个归还函数，保证每个槽位恰好归还一次。`PushInputBuffer` 失败时错误码不足以判断槽位归属，因此该索引不再复用并记 E 级 `sunshine video: input buffer index=N lost: PushInputBuffer failed`，同时按丢帧请求同步帧恢复——否则输入槽位越丢越少，丢几次后画面永久冻结。
 - **退役窗口内的释放等待**：`renderReleaseExternalSource` 遇到渲染线程正在退出（`retiring`）时仍不投递新的释放请求（teardown 会销毁这一代源），但不再立即返回，而是沿用同一条 ≤2 秒的有界等待，等完成代次覆盖这一代或线程 `loopFinished` 才放行；退出路径在销毁 `NativeImage` 之后推进完成代次并唤醒。
 

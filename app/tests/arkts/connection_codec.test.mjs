@@ -7,6 +7,7 @@
 //   - app/entry/src/main/ets/model/BubbleMenu.ets        (radial menu structure / fan)
 //   - app/entry/src/main/ets/model/GamepadKeys.ets       (raw gamepad probe rules)
 //   - app/entry/src/main/ets/model/TextTyping.ets        (typing packet splitter)
+//   - app/entry/src/main/ets/model/RecordingControl.ets  (recording controls)
 //
 // Runs under plain Node (no device, no network, no oh_modules):
 //   1. copies the .ets sources byte for byte into a temp dir as .ts,
@@ -34,6 +35,8 @@ const PICTURE_SOURCE =
   path.join(REPO_ROOT, 'app/entry/src/main/ets/model/PictureGeometry.ets');
 const BUBBLE_MENU_SOURCE =
   path.join(REPO_ROOT, 'app/entry/src/main/ets/model/BubbleMenu.ets');
+const RECORDING_SOURCE =
+  path.join(REPO_ROOT, 'app/entry/src/main/ets/model/RecordingControl.ets');
 const GAMEPAD_SOURCE =
   path.join(REPO_ROOT, 'app/entry/src/main/ets/model/GamepadKeys.ets');
 const GAMEPAD_STATE_SOURCE =
@@ -66,6 +69,10 @@ if (!fs.existsSync(BUBBLE_MENU_SOURCE)) {
   console.error(`FAIL: source not found: ${BUBBLE_MENU_SOURCE}`);
   process.exit(1);
 }
+if (!fs.existsSync(RECORDING_SOURCE)) {
+  console.error(`FAIL: source not found: ${RECORDING_SOURCE}`);
+  process.exit(1);
+}
 if (!fs.existsSync(GAMEPAD_SOURCE)) {
   console.error(`FAIL: source not found: ${GAMEPAD_SOURCE}`);
   process.exit(1);
@@ -84,6 +91,7 @@ let codec;
 let resolutions;
 let picture;
 let bubbleMenu;
+let recording;
 let gamepad;
 let gamepadState;
 let textTyping;
@@ -99,6 +107,8 @@ try {
   fs.copyFileSync(PICTURE_SOURCE, stagedPicture);
   const stagedBubbleMenu = path.join(tempDir, 'BubbleMenu.ts');
   fs.copyFileSync(BUBBLE_MENU_SOURCE, stagedBubbleMenu);
+  const stagedRecording = path.join(tempDir, 'RecordingControl.ts');
+  fs.copyFileSync(RECORDING_SOURCE, stagedRecording);
   const stagedGamepad = path.join(tempDir, 'GamepadKeys.ts');
   fs.copyFileSync(GAMEPAD_SOURCE, stagedGamepad);
   const stagedGamepadState = path.join(tempDir, 'Gamepad.ts');
@@ -118,6 +128,7 @@ try {
     stagedResolutions,
     stagedPicture,
     stagedBubbleMenu,
+    stagedRecording,
     stagedGamepad,
     stagedGamepadState,
     stagedTextTyping
@@ -133,6 +144,8 @@ try {
   fs.renameSync(path.join(outDir, 'PictureGeometry.js'), pictureModulePath);
   const bubbleMenuModulePath = path.join(outDir, 'BubbleMenu.mjs');
   fs.renameSync(path.join(outDir, 'BubbleMenu.js'), bubbleMenuModulePath);
+  const recordingModulePath = path.join(outDir, 'RecordingControl.mjs');
+  fs.renameSync(path.join(outDir, 'RecordingControl.js'), recordingModulePath);
   const gamepadModulePath = path.join(outDir, 'GamepadKeys.mjs');
   fs.renameSync(path.join(outDir, 'GamepadKeys.js'), gamepadModulePath);
   const gamepadStateModulePath = path.join(outDir, 'Gamepad.mjs');
@@ -143,6 +156,7 @@ try {
   resolutions = await import(pathToFileURL(resolutionModulePath).href);
   picture = await import(pathToFileURL(pictureModulePath).href);
   bubbleMenu = await import(pathToFileURL(bubbleMenuModulePath).href);
+  recording = await import(pathToFileURL(recordingModulePath).href);
   gamepad = await import(pathToFileURL(gamepadModulePath).href);
   gamepadState = await import(pathToFileURL(gamepadStateModulePath).href);
   textTyping = await import(pathToFileURL(textTypingModulePath).href);
@@ -972,62 +986,66 @@ test('settings submenu list and the main entry that owns it', () => {
   // the second argument is the page's pcUi flag. The six protocol x form layouts.
   const subPcSun = settingsSubmenuEntries(true, true, true, false);
   assert.deepEqual(subPcSun.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
+    ['local-cursor', 'remote-cursor', 'audio', 'record', 'info-panel']);
   assert.deepEqual(subPcSun.map((entry) => entry.label),
-    ['本地光标', '远端光标', '音频', '信息面板']);
-  assert.equal(subPcSun.length, 4);
+    ['本地光标', '远端光标', '音频', '录屏', '信息面板']);
+  assert.equal(subPcSun.length, 5);
   const subPcRdp = settingsSubmenuEntries(false, true, true, false);
-  assert.deepEqual(subPcRdp.map((entry) => entry.id), ['audio', 'info-panel']);
-  assert.deepEqual(subPcRdp.map((entry) => entry.label), ['音频', '信息面板']);
-  assert.equal(subPcRdp.length, 2);
+  assert.deepEqual(subPcRdp.map((entry) => entry.id),
+    ['audio', 'record', 'info-panel']);
+  assert.deepEqual(subPcRdp.map((entry) => entry.label),
+    ['音频', '录屏', '信息面板']);
+  assert.equal(subPcRdp.length, 3);
   const subPcVnc = settingsSubmenuEntries(false, true, false, false);
-  assert.deepEqual(subPcVnc.map((entry) => entry.id), ['info-panel']);
-  assert.deepEqual(subPcVnc.map((entry) => entry.label), ['信息面板']);
-  assert.equal(subPcVnc.length, 1);
+  assert.deepEqual(subPcVnc.map((entry) => entry.id), ['record', 'info-panel']);
+  assert.deepEqual(subPcVnc.map((entry) => entry.label), ['录屏', '信息面板']);
+  assert.equal(subPcVnc.length, 2);
   // A phone appends 横竖屏 after 信息面板 and never gets 本地光标.
   const subPhoneSun = settingsSubmenuEntries(true, false, true, true);
   assert.deepEqual(subPhoneSun.map((entry) => entry.id),
-    ['remote-cursor', 'audio', 'info-panel', 'rotate']);
+    ['remote-cursor', 'audio', 'record', 'info-panel', 'rotate']);
   assert.deepEqual(subPhoneSun.map((entry) => entry.label),
-    ['远端光标', '音频', '信息面板', '横竖屏']);
-  assert.equal(subPhoneSun.length, 4);
+    ['远端光标', '音频', '录屏', '信息面板', '横竖屏']);
+  assert.equal(subPhoneSun.length, 5);
   const subPhoneRdp = settingsSubmenuEntries(false, false, true, true);
   assert.deepEqual(subPhoneRdp.map((entry) => entry.id),
-    ['audio', 'info-panel', 'rotate']);
+    ['audio', 'record', 'info-panel', 'rotate']);
   assert.deepEqual(subPhoneRdp.map((entry) => entry.label),
-    ['音频', '信息面板', '横竖屏']);
-  assert.equal(subPhoneRdp.length, 3);
+    ['音频', '录屏', '信息面板', '横竖屏']);
+  assert.equal(subPhoneRdp.length, 4);
   // RDP on a phone/tablet adds 触控屏 between 信息面板 and 横竖屏.
   const subPhoneRdpTouch = settingsSubmenuEntries(false, false, true, true, true);
   assert.deepEqual(subPhoneRdpTouch.map((entry) => entry.id),
-    ['audio', 'info-panel', 'touch-mode', 'rotate']);
+    ['audio', 'record', 'info-panel', 'touch-mode', 'rotate']);
   assert.deepEqual(subPhoneRdpTouch.map((entry) => entry.label),
-    ['音频', '信息面板', '触控屏', '横竖屏']);
-  assert.equal(subPhoneRdpTouch.length, 4);
+    ['音频', '录屏', '信息面板', '触控屏', '横竖屏']);
+  assert.equal(subPhoneRdpTouch.length, 5);
   const phoneRdpTouch = mainBubbleMenuEntries(false, true, false, true, true,
     false, true);
   assert.deepEqual(phoneRdpTouch[1].children.map((entry) => entry.id),
-    ['audio', 'info-panel', 'touch-mode', 'rotate']);
+    ['audio', 'record', 'info-panel', 'touch-mode', 'rotate']);
   // A 2in1 RDP session gets it too: the page passes the session protocol, so
   // the entry appears on every device form (after 信息面板, no 横竖屏 there).
   const subPcRdpTouch = settingsSubmenuEntries(false, true, true, false, true);
   assert.deepEqual(subPcRdpTouch.map((entry) => entry.id),
-    ['audio', 'info-panel', 'touch-mode']);
+    ['audio', 'record', 'info-panel', 'touch-mode']);
   assert.deepEqual(subPcRdpTouch.map((entry) => entry.label),
-    ['音频', '信息面板', '触控屏']);
+    ['音频', '录屏', '信息面板', '触控屏']);
   const pcRdpTouch = mainBubbleMenuEntries(true, false, false, true, false, true,
     true);
   assert.deepEqual(pcRdpTouch.map((entry) => entry.id),
     ['fullscreen', 'settings']);
   assert.deepEqual(pcRdpTouch[1].children.map((entry) => entry.id),
-    ['audio', 'info-panel', 'touch-mode']);
+    ['audio', 'record', 'info-panel', 'touch-mode']);
   // A non-RDP session never gets it (the page passes showTouchMode=false).
   assert.equal(settingsSubmenuEntries(false, true, true, false, false)
     .some((entry) => entry.id === 'touch-mode'), false);
   const subPhoneVnc = settingsSubmenuEntries(false, false, false, true);
-  assert.deepEqual(subPhoneVnc.map((entry) => entry.id), ['info-panel', 'rotate']);
-  assert.deepEqual(subPhoneVnc.map((entry) => entry.label), ['信息面板', '横竖屏']);
-  assert.equal(subPhoneVnc.length, 2);
+  assert.deepEqual(subPhoneVnc.map((entry) => entry.id),
+    ['record', 'info-panel', 'rotate']);
+  assert.deepEqual(subPhoneVnc.map((entry) => entry.label),
+    ['录屏', '信息面板', '横竖屏']);
+  assert.equal(subPhoneVnc.length, 3);
 
   // Sunshine PC main fan: [全屏, 粘贴到远端, 设置 ▸] (no 键盘 on the 2in1,
   // no 关闭). The 粘贴到远端 entry types the local clipboard text into the
@@ -1038,22 +1056,23 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(pcSun.map((entry) => entry.label),
     ['全屏', '粘贴到远端', '设置 ▸']);
   assert.deepEqual(pcSun[2].children.map((entry) => entry.id),
-    ['local-cursor', 'remote-cursor', 'audio', 'info-panel']);
-  // VNC PC: same main fan, but the sub-fan holds only the info panel.
+    ['local-cursor', 'remote-cursor', 'audio', 'record', 'info-panel']);
+  // VNC PC: same main fan, but the sub-fan holds only 录屏 + the info panel.
   const pcVnc = mainBubbleMenuEntries(true, false, false, false);
   assert.deepEqual(pcVnc.map((entry) => entry.id), ['fullscreen', 'settings']);
-  assert.deepEqual(pcVnc[1].children.map((entry) => entry.id), ['info-panel']);
+  assert.deepEqual(pcVnc[1].children.map((entry) => entry.id),
+    ['record', 'info-panel']);
   // Phone (Sunshine): 键盘 + 设置, no 全屏, and 横竖屏 joins the sub-fan.
   const phoneSun = mainBubbleMenuEntries(false, true, true, true);
   assert.deepEqual(phoneSun.map((entry) => entry.id), ['keyboard', 'settings']);
   assert.deepEqual(phoneSun.map((entry) => entry.label), ['键盘', '设置 ▸']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.id),
-    ['remote-cursor', 'audio', 'info-panel', 'rotate']);
+    ['remote-cursor', 'audio', 'record', 'info-panel', 'rotate']);
   assert.deepEqual(phoneSun[1].children.map((entry) => entry.label),
-    ['远端光标', '音频', '信息面板', '横竖屏']);
+    ['远端光标', '音频', '录屏', '信息面板', '横竖屏']);
   // Phone VNC: sub-fan is the info panel + 横竖屏.
   assert.deepEqual(mainBubbleMenuEntries(false, true, false, false)[1].children
-    .map((entry) => entry.id), ['info-panel', 'rotate']);
+    .map((entry) => entry.id), ['record', 'info-panel', 'rotate']);
   // Tablet (neither PC nor phone UI): 键盘 + 全屏 + 设置.
   const tabletSun = mainBubbleMenuEntries(false, false, true, true);
   assert.deepEqual(tabletSun.map((entry) => entry.id),
@@ -1061,7 +1080,7 @@ test('settings submenu list and the main entry that owns it', () => {
   assert.deepEqual(tabletSun.map((entry) => entry.label),
     ['键盘', '全屏', '设置 ▸']);
   assert.deepEqual(tabletSun[2].children.map((entry) => entry.id),
-    ['remote-cursor', 'audio', 'info-panel']);
+    ['remote-cursor', 'audio', 'record', 'info-panel']);
   // 最小化 / 主列表 / 关闭 are gone from every main fan: the phone disconnects
   // with the system back key, the PC uses its title bar and 全屏.
   for (const mainFan of [pcSun, pcVnc, phoneSun, tabletSun]) {
@@ -1128,6 +1147,7 @@ test('menu symbols map to existing sys.symbol names', () => {
     'local-cursor': 'arrow_up_left',
     'remote-cursor': 'mouse_fill',
     'audio': 'speaker_wave_2',
+    'record': 'record_circle',
     'paste-remote': 'text_clipboard'
   };
   for (const [action, name] of Object.entries(expected)) {
@@ -1490,6 +1510,79 @@ test('text typing: only dash repeats are real keys; duplicate gap is 150 ms', ()
 });
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Recording controls (model/RecordingControl.ets)
+// ---------------------------------------------------------------------------
+
+const {
+  recordingSourceAvailability, recordingMenuLabel, formatRecordingElapsed,
+  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode
+} = recording;
+
+test('recording source availability follows the protocol audio support', () => {
+  assert.deepEqual(recordingSourceAvailability('vnc'),
+    { remoteAudio: false, microphone: true });
+  assert.deepEqual(recordingSourceAvailability('rdp'),
+    { remoteAudio: true, microphone: true });
+  assert.deepEqual(recordingSourceAvailability('sunshine'),
+    { remoteAudio: true, microphone: true });
+  // Unknown protocols are treated like VNC.
+  assert.deepEqual(recordingSourceAvailability('ssh'),
+    { remoteAudio: false, microphone: true });
+  assert.deepEqual(recordingSourceAvailability(''),
+    { remoteAudio: false, microphone: true });
+});
+
+test('recording elapsed formats mm:ss below an hour and h:mm:ss at one hour', () => {
+  assert.equal(formatRecordingElapsed(59000), '00:59');
+  assert.equal(formatRecordingElapsed(60000), '01:00');
+  assert.equal(formatRecordingElapsed(3600000), '1:00:00');
+  // Sub-second remainders are floored; just under an hour stays mm:ss.
+  assert.equal(formatRecordingElapsed(3599500), '59:59');
+  assert.equal(formatRecordingElapsed(3661000), '1:01:01');
+});
+
+test('recording file name uses local time with zero padding', () => {
+  const date = new Date(2026, 11, 22, 18, 15, 30);
+  assert.equal(recordingFileName(date), 'TG-20261222-181530.mp4');
+  assert.equal(recordingFileName(new Date(2026, 0, 5, 8, 3, 4)),
+    'TG-20260105-080304.mp4');
+});
+
+test('normalizeRecordingToggles trims remote audio and microphone by availability', () => {
+  // VNC has no remote audio: wanting it still yields false.
+  assert.deepEqual(normalizeRecordingToggles(true, true, 'vnc', true),
+    { remoteAudio: false, microphone: true });
+  // RDP and Sunshine keep remote audio when requested.
+  assert.deepEqual(normalizeRecordingToggles(true, true, 'rdp', true),
+    { remoteAudio: true, microphone: true });
+  assert.deepEqual(normalizeRecordingToggles(true, true, 'sunshine', true),
+    { remoteAudio: true, microphone: true });
+  // Without microphone permission the microphone is dropped.
+  assert.deepEqual(normalizeRecordingToggles(true, true, 'sunshine', false),
+    { remoteAudio: true, microphone: false });
+  // Opting out keeps both off even when both would be available.
+  assert.deepEqual(normalizeRecordingToggles(false, false, 'rdp', true),
+    { remoteAudio: false, microphone: false });
+});
+
+test('recording menu label switches between 录屏 and 停止录制', () => {
+  assert.equal(recordingMenuLabel(false), '录屏');
+  assert.equal(recordingMenuLabel(true), '停止录制');
+});
+
+test('recording echo cancel mode follows the device form', () => {
+  // PC (2in1) uses in-app software echo cancellation.
+  assert.equal(recordingEchoCancelMode('2in1'), 2);
+  // Phone and tablet use system echo cancellation.
+  assert.equal(recordingEchoCancelMode('phone'), 1);
+  assert.equal(recordingEchoCancelMode('tablet'), 1);
+  // Other device forms leave echo cancellation untouched.
+  assert.equal(recordingEchoCancelMode('other'), 0);
+});
 
 // ---------------------------------------------------------------------------
 

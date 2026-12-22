@@ -23,6 +23,8 @@
 // 5.1/7.1 是否可播放取决于 OH_AudioRenderer 是否接受该声道数）。
 #pragma once
 
+#include <string>
+
 #include <Limelight.h>
 
 namespace tianguan {
@@ -67,6 +69,9 @@ class SunshineAudioSink {
   // AUDIO_RENDERER_CALLBACKS::stop：音频线程已经停下，停止播放并清计数，不释放对象。
   virtual void stop() = 0;
   virtual SunshineAudioStats stats() const = 0;
+  // 录制用的会话 id（diagnostics 的 sessionId）。起流前设置一次并保存为成员，
+  // 写回调据此把「本应播放」的 PCM 送给录制（空字符串 = 不录制）。
+  virtual void setSessionId(const std::string& sessionId) = 0;
 };
 
 }  // namespace tianguan

@@ -77,7 +77,8 @@
  * (status only) while the page is hidden, and the native renderer is parked
  * for that time.
  */
-import { common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, Permissions,
+  PermissionRequestResult } from '@kit.AbilityKit';
 import type { Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
@@ -86,12 +87,15 @@ import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@ohos.multimodalInput.keyCode';
 import pointer from '@ohos.multimodalInput.pointer';
 import { display, window } from '@kit.ArkUI';
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import {
   copyCursor, forgetTrustedFingerprint, parseFrameMeta, reconnectSession,
   releaseSessionInput,
   requestFullFrame, requestDesktopSize, sendKey, sendPointer, sendText,
   sendTouch,
   sessionStatus,
+  startRecording, stopRecording,
   pauseSunshineStream, resumeSunshineStream, resolveSunshineConfirm,
   takeFrameRaw,
   attachRenderSurface, detachRenderSurface, renderStats, setViewTransform, suspendRenderSurface,
@@ -128,6 +132,8 @@ import { bubbleMenuAnglesFor, bubbleMenuSpanFor,
   fanButtonX, fanButtonY, mainBubbleMenuEntries, menuSymbolName,
   settingsSubmenuEntries } from '../model/BubbleMenu';
 import type { BubbleMenuEntry } from '../model/BubbleMenu';
+import { recordingSourceAvailability, recordingMenuLabel, formatRecordingElapsed,
+  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode } from '../model/RecordingControl';
 import { isGamepadIdentifyKey, isGamepadKeyCode, isGamepadProbeKey,
   shouldUnmarkGamepadDevice } from '../model/GamepadKeys';
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
@@ -137,6 +143,8 @@ import { planTextTyping, TEXT_DUP_GAP_MS } from '../model/TextTyping';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'TianguanDiag';
+/** Runtime permission for the local microphone recording source. */
+const RECORDING_MICROPHONE_PERMISSION: Permissions = 'ohos.permission.MICROPHONE';
 // Raw gamepad-event probe. This round it is always on for Sunshine sessions; a
 // later round can turn it into a user setting without touching the handlers.
 const GAMEPAD_PROBE_ENABLED: boolean = true;
@@ -146,6 +154,24 @@ interface ProbeWindow {
   startMs: number;
   lines: number;
   suppressed: number;
+}
+/** status.recording object of a session (see app/native/recorder.h). */
+interface RecordingStatusInfo {
+  state?: string;
+  elapsedMs?: number;
+  path?: string;
+  width?: number;
+  height?: number;
+  error?: string;
+}
+/** SessionStatus extended with the additive recording field. */
+interface SessionStatusWithRecording extends SessionStatus {
+  recording?: RecordingStatusInfo;
+}
+/** startRecording / stopRecording reply JSON: {"ok":true} or {"ok":false,"error":"..."}. */
+interface RecordingCommandReply {
+  ok?: boolean;
+  error?: string;
 }
 // Presentation switch: true = XComponent(SURFACE) + native EGL renderer (the
 // default), false = the previous Canvas + per-frame drawImage path (kept for
@@ -996,6 +1022,31 @@ struct Remote {
   private perfBaseVideoBytes: number = -1;
   private perfBaseAudioBytes: number = 0;
   private perfBaseAtMs: number = 0;
+  // --- 录屏 (session recording) ----------------------------------------------
+  // Active native recording: drives the top-left indicator, the menu label and
+  // the highlighted 停止录制 menu item. recordingElapsedMs is the latest native
+  // recording.elapsedMs from the status poll.
+  @State private recordingActive: boolean = false;
+  @State private recordingElapsedMs: number = 0;
+  // Stop accepted and the native side is draining/finalizing, plus the album
+  // save step; the top-left chip stays as 「正在保存…」 until the flow ends.
+  @State private recordingFinalizing: boolean = false;
+  // Re-entry guard and visible state of saveRecordingToAlbum().
+  @State private recordingSaving: boolean = false;
+  // 录制设置 overlay visibility and its two audio-source switches (both reset
+  // to off every time the overlay opens).
+  @State private recordingSetupVisible: boolean = false;
+  @State private recordingWantRemoteAudio: boolean = false;
+  @State private recordingWantMicrophone: boolean = false;
+  // Sandbox output path of the current/last recording, last native state seen
+  // in status.recording.state, last path already handed to the album flow,
+  // stop requested (a stale "recording" poll must not flip back to active),
+  // and start in flight while the permission dialog is open.
+  private recordingPath: string = '';
+  private recordingNativeState: string = '';
+  private recordingLastSavedPath: string = '';
+  private recordingStopRequested: boolean = false;
+  private recordingStarting: boolean = false;
   // Absolute angles (deg) of the menu buttons around the bubble centre, one per
   // button; empty while the menu is closed.
   @State private bubbleMenuAngles: number[] = [];
@@ -1062,6 +1113,8 @@ struct Remote {
   // 主列表 / 关闭 entry at all — the window's title bar owns minimise, its
   // title-bar X owns disconnect, the system task cards switch windows, and 全屏
   // is the ring's own toggle.
+  // 设备形态（与 pcUi / phoneUi 同一来源），用于选择录音的回声消除模式。
+  private readonly deviceType: string = deviceInfo.deviceType;
   private readonly pcUi: boolean = deviceInfo.deviceType === '2in1';
   // Touch-first layout: a phone has no title bar at all, so its menu is shorter
   // (no 全屏 button; tablet keeps it). Phone and tablet are also the only forms
@@ -2680,8 +2733,17 @@ struct Remote {
    */
   private bubbleMenuEntries(): BubbleMenuEntry[] {
     if (this.bubbleMenuSubmenu === 'settings') {
-      return settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
+      const entries = settingsSubmenuEntries(this.sunshineProtocol, this.pcUi,
         this.sessionHasAudio(), this.showRotateEntry(), this.showTouchModeEntry());
+      // The 录屏 entry's label follows the live recording state (停止录制 while
+      // active); the fan itself renders icons only.
+      const recordLabel = recordingMenuLabel(this.recordingActive);
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].id === 'record') {
+          entries[i].label = recordLabel;
+        }
+      }
+      return entries;
     }
     return mainBubbleMenuEntries(this.pcUi, this.phoneUi, this.sunshineProtocol,
       this.sessionHasAudio(), this.showRotateEntry(), this.pcUi,
@@ -2742,6 +2804,9 @@ struct Remote {
     }
     if (action === 'touch-mode') {
       return this.rdpTouchMode;
+    }
+    if (action === 'record') {
+      return this.recordingActive;
     }
     return false;
   }
@@ -3002,6 +3067,10 @@ struct Remote {
     if (action === 'info-panel') {
       this.infoPanelVisible = !this.infoPanelVisible;
       this.persistInfoPanelVisible(this.infoPanelVisible);
+      return;
+    }
+    if (action === 'record') {
+      this.handleRecordingMenuAction();
       return;
     }
     if (action === 'touch-mode') {
@@ -3574,6 +3643,358 @@ struct Remote {
     }
     this.audioMuted = !this.audioMuted;
     this.persistAudioMuted(this.audioMuted);
+  }
+
+  // -------------------------------------------------------------------------
+  // 录屏 (session recording)
+  // -------------------------------------------------------------------------
+
+  /** Remote host audio is offered only for the protocols that carry audio. */
+  private recordingRemoteAudioAvailable(): boolean {
+    return recordingSourceAvailability(this.sessionProtocol()).remoteAudio;
+  }
+
+  /**
+   * 录屏 radial-menu action: while recording it is 停止录制 (stop flow);
+   * otherwise it opens the in-page 录制设置 panel with both switches off.
+   */
+  private handleRecordingMenuAction(): void {
+    if (this.recordingActive) {
+      this.closeBubbleMenu('action-record-stop');
+      this.stopRecordingFlow();
+      return;
+    }
+    this.closeBubbleMenu('action-record');
+    if (this.recordingFinalizing || this.recordingSaving) {
+      this.showCursorNotice('正在保存…');
+      return;
+    }
+    if (this.sessionId.length === 0) {
+      return;
+    }
+    this.recordingWantRemoteAudio = false;
+    this.recordingWantMicrophone = false;
+    this.recordingSetupVisible = true;
+  }
+
+  private closeRecordingSetup(): void {
+    this.recordingSetupVisible = false;
+  }
+
+  private recordingTokenId(): number {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      return info.appInfo.accessTokenId;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '录屏获取自身 tokenId 失败：%{public}s', String(error));
+      return -1;
+    }
+  }
+
+  /**
+   * checkAccessToken() first; when not granted, show the system permission
+   * dialog through requestPermissionsFromUser(). authResults[0] === 0 means
+   * granted. Any failure is treated as denied (the caller does not start).
+   */
+  private async ensureMicrophonePermission(): Promise<boolean> {
+    try {
+      const manager = abilityAccessCtrl.createAtManager();
+      const tokenId = this.recordingTokenId();
+      if (tokenId >= 0) {
+        let status: abilityAccessCtrl.GrantStatus =
+          abilityAccessCtrl.GrantStatus.PERMISSION_DENIED;
+        status = await manager.checkAccessToken(tokenId, RECORDING_MICROPHONE_PERMISSION);
+        if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+          return true;
+        }
+      }
+      const context = this.getUIContext().getHostContext();
+      if (context === undefined) {
+        return false;
+      }
+      const permissionList: Array<Permissions> = [RECORDING_MICROPHONE_PERMISSION];
+      const result: PermissionRequestResult =
+        await manager.requestPermissionsFromUser(context, permissionList);
+      const auth = result.authResults.length > 0 ? result.authResults[0] : -1;
+      return auth === 0;
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '录屏申请麦克风权限失败：%{public}s', String(error));
+      return false;
+    }
+  }
+
+  private parseRecordingReply(text: string): RecordingCommandReply | undefined {
+    if (text.length === 0) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(text) as RecordingCommandReply;
+      if (typeof parsed.ok !== 'boolean') {
+        return undefined;
+      }
+      return parsed;
+    } catch (error) {
+      return undefined;
+    }
+  }
+
+  /**
+   * 开始录制: clip the requested switches with the protocol/availability rules,
+   * request the microphone permission when needed, create the sandbox path and
+   * start the native recorder at the latest status's remote size.
+   */
+  private async startRecordingFromSetup(): Promise<void> {
+    if (this.recordingStarting || this.recordingSaving || this.recordingFinalizing ||
+        this.recordingActive || this.sessionId.length === 0 || this.disposed) {
+      return;
+    }
+    this.recordingStarting = true;
+    try {
+      const wantMic = this.recordingWantMicrophone;
+      let micGranted = false;
+      if (wantMic) {
+        micGranted = await this.ensureMicrophonePermission();
+        if (this.disposed) {
+          return;
+        }
+        if (!micGranted) {
+          this.recordingWantMicrophone = false;
+          this.showCursorNotice('需要麦克风权限');
+          return;
+        }
+      }
+      const sources = normalizeRecordingToggles(this.recordingWantRemoteAudio, wantMic,
+        this.sessionProtocol(), micGranted);
+      const context = this.getUIContext().getHostContext();
+      if (context === undefined) {
+        this.showCursorNotice('无法获取应用目录');
+        return;
+      }
+      const dir = context.filesDir + '/recordings';
+      try {
+        fs.mkdirSync(dir);
+      } catch (error) {
+        // Already exists: mkdirSync throws when the directory is present.
+      }
+      const path = dir + '/' + recordingFileName(new Date());
+      const latest = sessionStatus(this.sessionId);
+      let width = this.remoteDesktopW;
+      let height = this.remoteDesktopH;
+      if (latest !== undefined) {
+        if (typeof latest.width === 'number' && latest.width > 0) {
+          width = latest.width;
+        }
+        if (typeof latest.height === 'number' && latest.height > 0) {
+          height = latest.height;
+        }
+      }
+      const echoCancel = sources.microphone
+        ? recordingEchoCancelMode(this.deviceType) : 0;
+      const reply = startRecording(this.sessionId, path, width, height,
+        sources.remoteAudio, sources.microphone, echoCancel);
+      const parsed = this.parseRecordingReply(reply);
+      if (parsed === undefined || parsed.ok !== true) {
+        const message = parsed !== undefined && typeof parsed.error === 'string' &&
+          parsed.error.length > 0 ? parsed.error : '开始录制失败';
+        this.showCursorNotice(message);
+        return;
+      }
+      this.recordingActive = true;
+      this.recordingElapsedMs = 0;
+      this.recordingFinalizing = false;
+      this.recordingSaving = false;
+      this.recordingStopRequested = false;
+      this.recordingPath = path;
+      this.recordingNativeState = '';
+      this.recordingLastSavedPath = '';
+      this.recordingSetupVisible = false;
+      this.closeBubbleMenu('recording-started');
+    } finally {
+      this.recordingStarting = false;
+    }
+  }
+
+  /**
+   * 停止录制: ask the native side to finalize. On acceptance the indicator
+   * switches to 「正在保存…」 and the poll drives saved / error handling.
+   */
+  private stopRecordingFlow(): void {
+    if (this.sessionId.length === 0 || !this.recordingActive) {
+      return;
+    }
+    const reply = stopRecording(this.sessionId);
+    const parsed = this.parseRecordingReply(reply);
+    if (parsed === undefined || parsed.ok !== true) {
+      const message = parsed !== undefined && typeof parsed.error === 'string' &&
+        parsed.error.length > 0 ? parsed.error : '停止录制失败';
+      this.showCursorNotice(message);
+      return;
+    }
+    this.recordingActive = false;
+    this.recordingStopRequested = true;
+    this.recordingFinalizing = true;
+    this.recordingSetupVisible = false;
+    this.closeBubbleMenu('recording-stop');
+  }
+
+  /**
+   * status.recording from each poll: mirror recording/elapsed into the UI,
+   * keep 「正在保存…」 through finalizing, hand saved to the album flow and
+   * report error once. A stale "recording" poll after our stop is ignored.
+   */
+  private applyRecordingStatus(recording: RecordingStatusInfo | undefined): void {
+    if (recording === undefined) {
+      return;
+    }
+    const state = typeof recording.state === 'string' ? recording.state : '';
+    if (state.length === 0) {
+      return;
+    }
+    const previous = this.recordingNativeState;
+    this.recordingNativeState = state;
+    const statusPath = typeof recording.path === 'string' && recording.path.length > 0 ?
+      recording.path : this.recordingPath;
+    if (state === 'recording') {
+      if (this.recordingStopRequested) {
+        return;
+      }
+      this.recordingActive = true;
+      this.recordingFinalizing = false;
+      this.recordingSaving = false;
+      if (statusPath.length > 0) {
+        this.recordingPath = statusPath;
+      }
+      const elapsed = typeof recording.elapsedMs === 'number' && recording.elapsedMs >= 0 ?
+        recording.elapsedMs : 0;
+      if (elapsed !== this.recordingElapsedMs) {
+        this.recordingElapsedMs = elapsed;
+      }
+      return;
+    }
+    if (state === 'finalizing') {
+      this.recordingActive = false;
+      this.recordingFinalizing = true;
+      if (statusPath.length > 0) {
+        this.recordingPath = statusPath;
+      }
+      return;
+    }
+    if (state === 'saved') {
+      this.recordingActive = false;
+      if (statusPath.length > 0) {
+        this.recordingPath = statusPath;
+      }
+      if (statusPath.length > 0 && !this.recordingSaving &&
+          statusPath !== this.recordingLastSavedPath) {
+        this.recordingLastSavedPath = statusPath;
+        this.recordingStopRequested = false;
+        this.recordingFinalizing = true;
+        this.saveRecordingToAlbum(statusPath).catch((error: Error): void => {
+          hilog.warn(DOMAIN, TAG, '录屏保存流程异常：%{public}s', String(error));
+        });
+      }
+      return;
+    }
+    if (state === 'error') {
+      if (previous !== 'error') {
+        const message = typeof recording.error === 'string' && recording.error.length > 0 ?
+          recording.error : '录屏失败';
+        this.showCursorNotice(message);
+      }
+      this.clearRecordingState();
+      return;
+    }
+    if (state === 'idle') {
+      if (this.recordingActive || this.recordingFinalizing || this.recordingSaving ||
+          this.recordingStopRequested) {
+        this.clearRecordingState();
+      }
+    }
+  }
+
+  private clearRecordingState(): void {
+    this.recordingActive = false;
+    this.recordingElapsedMs = 0;
+    this.recordingFinalizing = false;
+    this.recordingSaving = false;
+    this.recordingSetupVisible = false;
+    this.recordingStopRequested = false;
+    this.recordingPath = '';
+  }
+
+  private deleteRecordingFile(path: string): void {
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      if (fs.accessSync(path)) {
+        fs.unlinkSync(path);
+      }
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '删除录屏临时文件失败：%{public}s', String(error));
+    }
+  }
+
+  /**
+   * 保存到相册 (async, re-entry guarded by recordingSaving): ask the system
+   * dialog for a destination URI with showAssetsCreationDialog(), copy the
+   * sandbox MP4 into that URI, then delete the sandbox file. Empty result or an
+   * exception (user cancel / dialog failure) deletes the temp file and shows
+   * 「已取消保存」; success shows 「已保存到相册」.
+   */
+  private async saveRecordingToAlbum(path: string): Promise<void> {
+    if (this.recordingSaving) {
+      return;
+    }
+    this.recordingSaving = true;
+    this.recordingFinalizing = true;
+    try {
+      if (this.disposed) {
+        return;
+      }
+      const context = this.getUIContext().getHostContext();
+      if (context === undefined) {
+        throw new Error('无法获取应用上下文');
+      }
+      const fileName = path.substring(path.lastIndexOf('/') + 1);
+      const dot = fileName.lastIndexOf('.');
+      const title = dot > 0 ? fileName.substring(0, dot) : fileName;
+      const extension = dot >= 0 && dot + 1 < fileName.length ?
+        fileName.substring(dot + 1) : 'mp4';
+      const srcUri = fileUri.getUriFromPath(path);
+      const helper = photoAccessHelper.getPhotoAccessHelper(context);
+      const configs: Array<photoAccessHelper.PhotoCreationConfig> = [{
+        title: title,
+        fileNameExtension: extension,
+        photoType: photoAccessHelper.PhotoType.VIDEO
+      }];
+      const destUris = await helper.showAssetsCreationDialog([srcUri], configs);
+      if (destUris.length === 0 || destUris[0].length === 0) {
+        this.deleteRecordingFile(path);
+        this.showCursorNotice('已取消保存');
+        return;
+      }
+      const destUri = destUris[0];
+      const srcFile = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        const dstFile = fs.openSync(destUri, fs.OpenMode.READ_WRITE);
+        try {
+          fs.copyFileSync(srcFile.fd, dstFile.fd);
+        } finally {
+          fs.closeSync(dstFile);
+        }
+      } finally {
+        fs.closeSync(srcFile);
+      }
+      this.deleteRecordingFile(path);
+      this.showCursorNotice('已保存到相册');
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, '录屏保存到相册失败：%{public}s', String(error));
+      this.showCursorNotice('保存失败，录像文件已保留在应用内');
+    } finally {
+      this.clearRecordingState();
+    }
   }
 
   /** (Re)starts the debounce; only a real area size change calls this. */
@@ -4676,6 +5097,10 @@ struct Remote {
   }
 
   private applyStatus(status: SessionStatus): void {
+    // 录屏 status is additive and independent of the session state machine;
+    // apply it before the early returns below so a saved/error recording during
+    // a reconnect, pairing or disconnect is still handled while the page lives.
+    this.applyRecordingStatus((status as SessionStatusWithRecording).recording);
     // 码率 / 网速 / 延迟 sampling for the info panel: the cumulative Sunshine
     // media counters are differenced over a ≥1 s window here — never in
     // build(). sampleInfoPanelPerf also toggles the row-visibility flags.
@@ -8374,6 +8799,9 @@ struct Remote {
     } else if (this.bubbleMenuSymbol(index) === 'speaker_slash') {
       SymbolGlyph($r('sys.symbol.speaker_slash'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
+    } else if (this.bubbleMenuSymbol(index) === 'record_circle') {
+      SymbolGlyph($r('sys.symbol.record_circle'))
+        .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
     } else if (this.bubbleMenuSymbol(index) === 'text_clipboard') {
       SymbolGlyph($r('sys.symbol.text_clipboard'))
         .fontSize(this.bubbleMenuIconVp()).fontColor(['#FFF2F2F2'])
@@ -9233,6 +9661,47 @@ struct Remote {
           if (this.infoPanelVisible) {
             this.infoPanel()
           }
+          // ---- 录屏 indicator ------------------------------------------------
+          // Small top-left chip: red dot + elapsed while recording, and only
+          // the chip itself is hit-testable (a tap on it stops the recording);
+          // the 「正在保存…」 chip never intercepts picture gestures.
+          if (this.recordingActive) {
+            Row({ space: 6 }) {
+              Row() {
+              }
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor($r('app.color.danger'))
+              Text(formatRecordingElapsed(this.recordingElapsedMs))
+                .fontSize(11)
+                .fontColor('#F2F2F2')
+                .fontFamily('monospace')
+                .fontFeature('"tnum" on')
+            }
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor('#B3202124')
+            .borderRadius(8)
+            .border({ width: 1, color: '#33FFFFFF' })
+            .shadow({ radius: 4, color: '#66000000', offsetY: 1 })
+            .position({ x: 8, y: 8 })
+            .focusable(false)
+            .onClick(() => { this.stopRecordingFlow(); })
+          } else if (this.recordingFinalizing || this.recordingSaving) {
+            Row() {
+              Text('正在保存…')
+                .fontSize(11)
+                .fontColor('#F2F2F2')
+            }
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor('#B3202124')
+            .borderRadius(8)
+            .border({ width: 1, color: '#33FFFFFF' })
+            .shadow({ radius: 4, color: '#66000000', offsetY: 1 })
+            .position({ x: 8, y: 8 })
+            .focusable(false)
+            .hitTestBehavior(HitTestMode.None)
+          }
           // ---- System soft keyboard anchor ----------------------------------
           // The IME client needs a focused node, and this page has no editable
           // component, so this invisible full-size node stands in for one: it
@@ -9350,6 +9819,88 @@ struct Remote {
                 this.bubbleMenuButton(4)
               }
             }
+          }
+          // ---- 录制设置 overlay ---------------------------------------------
+          // Page-drawn small panel in the same style as the info panel / menu,
+          // centred over a dim backdrop that swallows taps so a click cannot
+          // reach the remote picture while the panel is open.
+          if (this.recordingSetupVisible) {
+            Column() {
+              Column({ space: 14 }) {
+                Text('录屏')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Color.White)
+                if (this.recordingRemoteAudioAvailable()) {
+                  Row({ space: 8 }) {
+                    Checkbox()
+                      .select(this.recordingWantRemoteAudio)
+                      .selectedColor($r('app.color.brand'))
+                      .unselectedColor('#99FFFFFF')
+                      .onChange((checked: boolean) => {
+                        this.recordingWantRemoteAudio = checked;
+                      })
+                    Text('远程主机音频')
+                      .fontSize(14)
+                      .fontColor(Color.White)
+                  }
+                  .width('100%')
+                }
+                Row({ space: 8 }) {
+                  Checkbox()
+                    .select(this.recordingWantMicrophone)
+                    .selectedColor($r('app.color.brand'))
+                    .unselectedColor('#99FFFFFF')
+                    .onChange((checked: boolean) => {
+                      this.recordingWantMicrophone = checked;
+                    })
+                  Text('本地麦克风')
+                    .fontSize(14)
+                    .fontColor(Color.White)
+                }
+                .width('100%')
+                Row({ space: 12 }) {
+                  Button('开始录制')
+                    .fontSize(14)
+                    .fontColor(Color.White)
+                    .backgroundColor($r('app.color.brand'))
+                    .height(40)
+                    .borderRadius(12)
+                    .layoutWeight(1)
+                    .focusable(false)
+                    .onClick(() => {
+                      this.startRecordingFromSetup().catch((error: Error): void => {
+                        hilog.warn(DOMAIN, TAG, '录屏启动流程异常：%{public}s', String(error));
+                      });
+                    })
+                  Button('取消')
+                    .fontSize(14)
+                    .height(40)
+                    .borderRadius(12)
+                    .layoutWeight(1)
+                    .focusable(false)
+                    .onClick(() => { this.closeRecordingSetup(); })
+                }
+                .width('100%')
+              }
+              .width('86%')
+              .constraintSize({ maxWidth: 320 })
+              .padding(16)
+              .borderRadius(12)
+              .backgroundColor('#E6202124')
+              .border({ width: 1, color: '#33FFFFFF' })
+              .shadow({ radius: 6, color: '#66000000', offsetY: 2 })
+              .alignItems(HorizontalAlign.Start)
+              .focusable(false)
+              .onClick(() => {})
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .backgroundColor('rgba(0,0,0,0.55)')
+            .focusable(false)
+            .onClick(() => {})
           }
         }
         .width('100%')

@@ -24,6 +24,7 @@
 // frames/cursor through the RdpHost bridge, and every write is gated on
 // stop/generation so a superseded attempt can never touch the current mirror.
 #include "rdp_backend.h"
+#include "recorder.h"
 #include "text_input.h"
 
 #include <freerdp/addin.h>
@@ -130,6 +131,16 @@ void diagWarn(const std::string& line) {
 #endif
 }
 
+// Informational one-shot events (e.g. audio interrupt recovery).
+void diagInfo(const std::string& line) {
+#if defined(__MUSL__)
+  OH_LOG_Print(LOG_APP, LOG_INFO, 0, "TianguanDiag", "%{public}s", line.c_str());
+#else
+  std::fprintf(stderr, "I TianguanDiag %s\n", line.c_str());
+  std::fflush(stderr);
+#endif
+}
+
 // Periodic statistics lines use DEBUG: they are diagnostics, not errors, and
 // must not spam the default log level. One-shot and error lines stay WARN.
 void diagDebug(const std::string& line) {
@@ -139,6 +150,45 @@ void diagDebug(const std::string& line) {
   std::fprintf(stderr, "D TianguanDiag %s\n", line.c_str());
   std::fflush(stderr);
 #endif
+}
+
+// Recording tap: hand one chunk of interleaved S16LE PCM (bytes, at the
+// renderer's rate/channels) to the session recorder. recordingPushRemotePcm is
+// non-blocking (try_lock internally) and returns immediately when this session
+// is not being recorded; catch-all keeps recording failures from ever
+// unwinding through the audio callback thread.
+void tapRemotePcm(const std::string& sessionId, const uint8_t* data, size_t bytes,
+                  int sampleRate, int channels) {
+  if (sessionId.empty() || data == nullptr || sampleRate <= 0 || channels <= 0)
+    return;
+  const size_t frameBytes = static_cast<size_t>(channels) * 2u;
+  const size_t frames = bytes / frameBytes;
+  if (frames == 0) return;
+  try {
+    recordingPushRemotePcm(sessionId.c_str(),
+                           reinterpret_cast<const int16_t*>(data), frames,
+                           sampleRate, channels);
+  } catch (...) {
+  }
+}
+
+// Recording reference tap: hand the whole block the renderer actually wrote
+// (including zero padding / silence) to the recorder's software AEC reference.
+// recordingPushPlaybackPcm is non-blocking and returns immediately when this
+// session is not being recorded; catch-all keeps it out of the audio callback.
+void tapPlaybackPcm(const std::string& sessionId, const uint8_t* data,
+                    size_t bytes, int sampleRate, int channels) {
+  if (sessionId.empty() || data == nullptr || sampleRate <= 0 || channels <= 0)
+    return;
+  const size_t frameBytes = static_cast<size_t>(channels) * 2u;
+  const size_t frames = bytes / frameBytes;
+  if (frames == 0) return;
+  try {
+    recordingPushPlaybackPcm(sessionId.c_str(),
+                             reinterpret_cast<const int16_t*>(data), frames,
+                             sampleRate, channels);
+  } catch (...) {
+  }
 }
 
 // One connection attempt. The head must be the FreeRDP client context: every
@@ -687,7 +737,8 @@ OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
 // its call frame, so releasing the device can never free memory a callback is
 // still using.
 struct RdpsndPlayer {
-  explicit RdpsndPlayer(std::shared_ptr<std::atomic<bool>> mutedFlag)
+  explicit RdpsndPlayer(std::shared_ptr<std::atomic<bool>> mutedFlag,
+                        std::string sessionIdValue)
       : readPos(0),
         writePos(0),
         used(0),
@@ -712,7 +763,8 @@ struct RdpsndPlayer {
         discarded(0),
         lastDspLogMs(0),
         audioMuted(mutedFlag),
-        muteApplied(false) {}
+        muteApplied(false),
+        sessionId(sessionIdValue) {}
 
   ~RdpsndPlayer() {
     stop();
@@ -737,6 +789,10 @@ struct RdpsndPlayer {
   void push(const uint8_t* data, size_t size);
   // OHOS write callback: fill out[0,size) with PCM, silence when starved.
   size_t fill(uint8_t* out, size_t size);
+  // OHOS interrupt callback: restart the current renderer when the system
+  // allows playback to resume.
+  void handleRendererInterrupt(OH_AudioRenderer* renderer, int forceType,
+                               int hint);
 
  private:
   void startRenderer();
@@ -784,6 +840,9 @@ struct RdpsndPlayer {
   // renderer's single write-callback thread, so it only drives the transition
   // log; it is deliberately not part of the ring statistics.
   bool muteApplied;
+  // Session id for the recording audio tap (RdpOptions::sessionId). Fixed at
+  // construction; fill() reads it on the renderer's write-callback thread.
+  std::string sessionId;
 };
 
 OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
@@ -798,6 +857,56 @@ OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
   // Silence is valid data: never report AUDIO_DATA_CALLBACK_RESULT_INVALID,
   // which would make the framework skip the buffer and log its own errors.
   return AUDIO_DATA_CALLBACK_RESULT_VALID;
+}
+
+// OH_AudioRenderer interrupt callback (API 20+ dedicated callback). Runs on the
+// OH audio thread: never blocks; HINT_RESUME restarts the current renderer,
+// every other hint is only logged. No exception may cross the C boundary.
+void audioRendererInterrupt(OH_AudioRenderer* renderer, void* userData,
+                            OH_AudioInterrupt_ForceType type,
+                            OH_AudioInterrupt_Hint hint) {
+  if (userData == nullptr) return;
+  try {
+    static_cast<RdpsndPlayer*>(userData)->handleRendererInterrupt(
+        renderer, static_cast<int>(type), static_cast<int>(hint));
+  } catch (...) {
+  }
+}
+
+void RdpsndPlayer::handleRendererInterrupt(OH_AudioRenderer* renderer,
+                                           int forceType, int hint) {
+  char line[240];
+  if (hint != static_cast<int>(AUDIOSTREAM_INTERRUPT_HINT_RESUME)) {
+    std::snprintf(line, sizeof(line),
+                  "audio: interrupt forceType=%d hint=%d (no action)", forceType,
+                  hint);
+    diagInfo(line);
+    return;
+  }
+  OH_AudioStream_Result result = AUDIOSTREAM_SUCCESS;
+  bool attempted = false;
+  {
+    // stopLocked() detaches renderer under lock, then Stop/Release outside it.
+    // Holding lock across Start keeps stop from releasing the renderer while
+    // this callback uses it, without calling Stop under a lock.
+    std::lock_guard<std::mutex> guard(lock);
+    if (renderer != nullptr && renderer == this->renderer && started) {
+      result = OH_AudioRenderer_Start(renderer);
+      attempted = true;
+    }
+  }
+  if (attempted) {
+    std::snprintf(line, sizeof(line),
+                  "audio: interrupt RESUME forceType=%d hint=%d, "
+                  "OH_AudioRenderer_Start [%d]",
+                  forceType, hint, static_cast<int>(result));
+  } else {
+    std::snprintf(line, sizeof(line),
+                  "audio: interrupt RESUME forceType=%d hint=%d ignored "
+                  "(renderer not active)",
+                  forceType, hint);
+  }
+  diagInfo(line);
 }
 
 void RdpsndPlayer::start(const AUDIO_FORMAT& format) {
@@ -1007,11 +1116,31 @@ size_t RdpsndPlayer::fill(uint8_t* out, size_t size) {
     std::lock_guard<std::mutex> guard(lock);
     if (muted) {
       // User mute: Play()/the decoder keep filling the ring (the decoder state
-      // stays continuous), but every callback drops the whole backlog and
-      // outputs silence. Nothing is consumed, so bytesPlayed and underruns do
-      // not move, and dropped/discarded (packet loss / no renderer) are not
-      // touched either. readPos follows writePos so unmuting resumes with
-      // freshly received PCM instead of stale buffered audio.
+      // stays continuous), and the renderer still receives silence. The
+      // backlog is still cleared so unmuting resumes with freshly received PCM
+      // instead of stale buffered audio, but first it is read out chunk by
+      // chunk to the recorder: recording must not depend on the local mute.
+      // Nothing moves the playback statistics (bytesPlayed/underruns and
+      // dropped/discarded stay put).
+      const size_t frameBytes =
+          channels > 0 ? static_cast<size_t>(channels) * 2u : 0;
+      if (started && capacity > 0 && used > 0 && frameBytes > 0 &&
+          !sessionId.empty()) {
+        size_t remaining = used - (used % frameBytes);
+        size_t offset = 0;
+        while (remaining > 0) {
+          size_t take = std::min(remaining, size);
+          take -= take % frameBytes;
+          if (take == 0) break;
+          const size_t start = (readPos + offset) % capacity;
+          const size_t first = std::min(take, capacity - start);
+          std::memcpy(out, &ring[start], first);
+          if (take > first) std::memcpy(out + first, &ring[0], take - first);
+          tapRemotePcm(sessionId, out, take, rate, channels);
+          offset += take;
+          remaining -= take;
+        }
+      }
       used = 0;
       readPos = writePos;
     } else if (started && used > 0) {
@@ -1021,9 +1150,14 @@ size_t RdpsndPlayer::fill(uint8_t* out, size_t size) {
       if (real > first) std::memcpy(out + first, &ring[0], real - first);
       readPos = (readPos + real) % capacity;
       used -= real;
+      // Recording tap: the same PCM the renderer is about to play.
+      tapRemotePcm(sessionId, out, real, rate, channels);
       bytesPlayed.fetch_add(real);
     }
     if (real < size) std::memset(out + real, 0, size - real);
+    // Reference signal: the final renderer buffer content (zero padding and
+    // the muted path's silence included).
+    tapPlaybackPcm(sessionId, out, size, rate, channels);
   }
   if (muteChanged)
     diagWarn(muted ? "rdp audio: muted by user"
@@ -1084,6 +1218,17 @@ void RdpsndPlayer::startRenderer() {
     diagWarn(line);
     (void)OH_AudioStreamBuilder_Destroy(builder);
     return;
+  }
+  // Restart the renderer when the system allows playback to resume after
+  // another app took audio focus. Failure only costs interrupt recovery.
+  result = OH_AudioStreamBuilder_SetRendererInterruptCallback(
+      builder, audioRendererInterrupt, this);
+  if (result != AUDIOSTREAM_SUCCESS) {
+    std::snprintf(line, sizeof(line),
+                  "audio: SetRendererInterruptCallback failed [%d]; audio interrupt "
+                  "recovery disabled",
+                  static_cast<int>(result));
+    diagWarn(line);
   }
   OH_AudioRenderer* created = nullptr;
   result = OH_AudioStreamBuilder_GenerateRenderer(builder, &created);
@@ -1329,11 +1474,14 @@ extern "C" UINT VCAPITYPE tianguanRdpsndDeviceEntry(
   // sessions each get their own marker (shared_ptr keeps the atomic alive even
   // if the player outlives the session state; null = never muted).
   std::shared_ptr<std::atomic<bool>> audioMuted;
+  std::string sessionId;
   rdpContext* context = freerdp_rdpsnd_get_context(pEntryPoints->rdpsnd);
   if (context != nullptr) {
     const RdpAttemptContext* attempt = attemptOf(context);
-    if (attempt != nullptr && attempt->options != nullptr)
+    if (attempt != nullptr && attempt->options != nullptr) {
       audioMuted = attempt->options->audioMuted;
+      sessionId = attempt->options->sessionId;
+    }
   }
   RdpsndDevice* device = new (std::nothrow) RdpsndDevice();
   if (device == nullptr) return CHANNEL_RC_NO_MEMORY;
@@ -1348,7 +1496,7 @@ extern "C" UINT VCAPITYPE tianguanRdpsndDeviceEntry(
   device->base.DefaultFormat = rdpsndDefaultFormat;
   device->base.ServerFormatAnnounce = rdpsndServerFormatAnnounce;
   std::shared_ptr<RdpsndPlayer> player(
-      new (std::nothrow) RdpsndPlayer(audioMuted));
+      new (std::nothrow) RdpsndPlayer(audioMuted, sessionId));
   if (player == nullptr) {
     delete device;
     return CHANNEL_RC_NO_MEMORY;

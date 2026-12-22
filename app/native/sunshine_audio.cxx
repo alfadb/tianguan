@@ -20,6 +20,8 @@
 // 锁序固定为 decoder_lock_ -> lock_，stop 不会持 lock_ 调 Stop()/Release()。
 #include "sunshine_audio.h"
 
+#include "recorder.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -72,6 +74,15 @@ void logWarn(const std::string& line) {
 #endif
 }
 
+void logInfo(const std::string& line) {
+#if defined(__MUSL__)
+  OH_LOG_Print(LOG_APP, LOG_INFO, 0, "TianguanDiag", "%{public}s", line.c_str());
+#else
+  std::fprintf(stderr, "I TianguanDiag %s\n", line.c_str());
+  std::fflush(stderr);
+#endif
+}
+
 void logDebug(const std::string& line) {
 #if defined(__MUSL__)
   OH_LOG_Print(LOG_APP, LOG_DEBUG, 0, "TianguanDiag", "%{public}s", line.c_str());
@@ -94,6 +105,42 @@ uint64_t monotonicMillis() {
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+// 录制 tap：把一块 S16LE 交织 PCM（bytes 字节，rate/channels 与渲染器一致）
+// 送给会话录制。recordingPushRemotePcm 不阻塞（内部 try_lock）、无录制时直接
+// 返回；这里再兜住异常，音频回调线程绝不因录制失败而中断。
+void tapRemotePcm(const std::string& sessionId, const uint8_t* data, size_t bytes,
+                  int sampleRate, int channels) {
+  if (sessionId.empty() || data == nullptr || sampleRate <= 0 || channels <= 0)
+    return;
+  const size_t frameBytes = static_cast<size_t>(channels) * 2u;
+  const size_t frames = bytes / frameBytes;
+  if (frames == 0) return;
+  try {
+    recordingPushRemotePcm(sessionId.c_str(),
+                           reinterpret_cast<const int16_t*>(data), frames,
+                           sampleRate, channels);
+  } catch (...) {
+  }
+}
+
+// 参考信号 tap：把渲染器这一回调实际写出的整块 PCM（含补零/静音）送给会话
+// 录制的软件回声消除参考。recordingPushPlaybackPcm 同样不阻塞、无录制时直接
+// 返回；这里兜住异常，音频回调线程绝不因录制失败而中断。
+void tapPlaybackPcm(const std::string& sessionId, const uint8_t* data,
+                    size_t bytes, int sampleRate, int channels) {
+  if (sessionId.empty() || data == nullptr || sampleRate <= 0 || channels <= 0)
+    return;
+  const size_t frameBytes = static_cast<size_t>(channels) * 2u;
+  const size_t frames = bytes / frameBytes;
+  if (frames == 0) return;
+  try {
+    recordingPushPlaybackPcm(sessionId.c_str(),
+                             reinterpret_cast<const int16_t*>(data), frames,
+                             sampleRate, channels);
+  } catch (...) {
+  }
 }
 
 class OpusAudioSink;
@@ -148,6 +195,7 @@ class OpusAudioSink : public SunshineAudioSink {
            const POPUS_MULTISTREAM_CONFIGURATION opusConfig) override;
   void decodeAndPlaySample(char* sampleData, int sampleLength) override;
   void setMuted(bool muted) override;
+  void setSessionId(const std::string& sessionId) override;
   void stop() override;
   SunshineAudioStats stats() const override;
 
@@ -155,6 +203,9 @@ class OpusAudioSink : public SunshineAudioSink {
   size_t fill(uint8_t* out, size_t size);
   // OH_AudioRenderer 的错误回调：只把音频降级为静音，不触碰会话。
   void handleRendererError(int error);
+  // OH_AudioRenderer 的打断回调：系统允许恢复时重新 Start 当前渲染器。
+  void handleRendererInterrupt(OH_AudioRenderer* renderer, int forceType,
+                               int hint);
 
  private:
   // 建 OH_AudioRenderer 并 Start。失败时把原因写进 *error（供唯一的 W 日志引用）。
@@ -216,6 +267,8 @@ class OpusAudioSink : public SunshineAudioSink {
   // 保护只读计数（stats() 由后端的输入线程调用，与解码线程并发）。
   mutable std::mutex stats_mutex_;
   SunshineAudioStats stats_;
+  // 录制用的会话 id（启动前由后端设置）；写回调在 lock_ 下读取。
+  std::string sessionId_;
 };
 
 OH_AudioData_Callback_Result audioWriteData(OH_AudioRenderer* renderer,
@@ -238,6 +291,49 @@ void audioRendererError(OH_AudioRenderer* renderer, void* userData,
   if (userData == nullptr) return;
   static_cast<OpusAudioSink*>(userData)->handleRendererError(
       static_cast<int>(error));
+}
+
+// OH_AudioRenderer 的打断回调（API 20+ 的独立回调入口）。运行在 OH 音频线程，
+// 不阻塞；HINT_RESUME 时重新启动当前渲染器，其余 hint 只记日志。
+void audioRendererInterrupt(OH_AudioRenderer* renderer, void* userData,
+                            OH_AudioInterrupt_ForceType type,
+                            OH_AudioInterrupt_Hint hint) {
+  if (userData == nullptr) return;
+  try {
+    static_cast<OpusAudioSink*>(userData)->handleRendererInterrupt(
+        renderer, static_cast<int>(type), static_cast<int>(hint));
+  } catch (...) {
+    // 异常不得越过 C 回调边界。
+  }
+}
+
+void OpusAudioSink::handleRendererInterrupt(OH_AudioRenderer* renderer,
+                                            int forceType, int hint) {
+  if (hint != static_cast<int>(AUDIOSTREAM_INTERRUPT_HINT_RESUME)) {
+    logInfo(formatText("audio: interrupt forceType=%d hint=%d (no action)",
+                       forceType, hint));
+    return;
+  }
+  OH_AudioStream_Result result = AUDIOSTREAM_SUCCESS;
+  bool attempted = false;
+  {
+    // stopLocked 先在 lock_ 下摘掉 renderer_，再到锁外 Stop/Release。这里持
+    // lock_ 调 Start，不会和 stop 的回收并发（也不会持锁调 Stop 造成互等）。
+    std::lock_guard<std::mutex> guard(lock_);
+    if (renderer != nullptr && renderer == renderer_ && started_) {
+      result = OH_AudioRenderer_Start(renderer);
+      attempted = true;
+    }
+  }
+  if (attempted) {
+    logInfo(formatText(
+        "audio: interrupt RESUME forceType=%d hint=%d, OH_AudioRenderer_Start [%d]",
+        forceType, hint, static_cast<int>(result)));
+  } else {
+    logInfo(formatText(
+        "audio: interrupt RESUME forceType=%d hint=%d ignored (renderer not active)",
+        forceType, hint));
+  }
 }
 
 int OpusAudioSink::init(int audioConfiguration,
@@ -415,6 +511,11 @@ void OpusAudioSink::decodeAndPlaySample(char* sampleData, int sampleLength) {
               2u);
 }
 
+void OpusAudioSink::setSessionId(const std::string& sessionId) {
+  std::lock_guard<std::mutex> guard(lock_);
+  sessionId_ = sessionId;
+}
+
 void OpusAudioSink::setMuted(bool muted) {
   // 只翻转用户静音位并（置 true 时）清空积压数据；解码器与解码线程不动，所以
   // 恢复时 Opus 状态连续。只取 lock_：调用方此时不持有 lifecycle_/decoder_lock_
@@ -472,10 +573,30 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
     // 渲染器不可用时只吐静音：不再消费环形缓冲，也不假装在播放。
     if (started_ && !rendererMuted_.load()) {
       if (muted_.load()) {
-        // 用户静音：解码线程仍在向环里写（保持解码器状态连续），这里每个回调把
-        // 积压的数据丢掉并整块补静音——不消费、不累计 played/underrun，也**不**
-        // 算进 dropped_/discarded_（那两个是丢包与无渲染器的统计）。读指针与写
-        // 指针对齐，恢复播放时从新写入的数据开始。
+        // 用户静音：解码线程仍在向环里写（保持解码器状态连续），写给渲染器的仍
+        // 是整块静音，不消费、不累计 played/underrun，也**不**算进 dropped_/
+        // discarded_（那两个是丢包与无渲染器的统计）。但录制不能受本地静音影响，
+        // 所以把本来会被清掉的积压 PCM 分段读出送录制（借用 out 暂存，随后整块
+        // 清零），再像原来一样对齐读写指针、恢复播放时从新写入的数据开始。
+        const size_t frameBytes =
+            channels_ > 0 ? static_cast<size_t>(channels_) * 2u : 0;
+        if (started_ && capacity_ > 0 && used_ > 0 && frameBytes > 0 &&
+            !sessionId_.empty()) {
+          size_t remaining = used_ - (used_ % frameBytes);
+          size_t offset = 0;
+          while (remaining > 0) {
+            size_t take = std::min(remaining, size);
+            take -= take % frameBytes;
+            if (take == 0) break;
+            const size_t start = (readPos_ + offset) % capacity_;
+            const size_t first = std::min(take, capacity_ - start);
+            std::memcpy(out, &ring_[start], first);
+            if (take > first) std::memcpy(out + first, &ring_[0], take - first);
+            tapRemotePcm(sessionId_, out, take, rate_, channels_);
+            offset += take;
+            remaining -= take;
+          }
+        }
         used_ = 0;
         readPos_ = writePos_;
         primed_ = false;
@@ -497,6 +618,8 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
             if (real > first) std::memcpy(out + first, &ring_[0], real - first);
             readPos_ = (readPos_ + real) % capacity_;
             used_ -= real;
+            // 录制分一路「本应播放」的 PCM：与写给渲染器的是同一块数据。
+            tapRemotePcm(sessionId_, out, real, rate_, channels_);
             bytesPlayed_.fetch_add(real);
           } else {
             // 播放中取不满一个回调：整块补静音并退回预缓冲，环里剩下的数据
@@ -508,6 +631,8 @@ size_t OpusAudioSink::fill(uint8_t* out, size_t size) {
       }
     }
     if (real < size) std::memset(out + real, 0, size - real);
+    // 渲染器缓冲区里的最终内容（含补零；静音路径此时整块为零）作为 AEC 参考。
+    tapPlaybackPcm(sessionId_, out, size, rate_, channels_);
   }
   if (starved) underruns_.fetch_add(1);
   if (playbackStarted) {
@@ -575,6 +700,16 @@ bool OpusAudioSink::startRenderer(std::string* error) {
     logWarn(formatText(
         "audio: SetRendererErrorCallback failed [%d]; renderer errors will not be "
         "detected",
+        static_cast<int>(result)));
+  }
+  // 系统因其他应用抢占音频焦点而暂停/停止渲染器后，靠打断回调在允许恢复时
+  // 重新 Start。注册失败只意味着失去打断恢复，不阻止音频继续工作。
+  result = OH_AudioStreamBuilder_SetRendererInterruptCallback(
+      builder, audioRendererInterrupt, this);
+  if (result != AUDIOSTREAM_SUCCESS) {
+    logWarn(formatText(
+        "audio: SetRendererInterruptCallback failed [%d]; audio interrupt recovery "
+        "disabled",
         static_cast<int>(result)));
   }
   OH_AudioRenderer* created = nullptr;

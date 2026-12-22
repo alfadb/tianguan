@@ -6,6 +6,7 @@
 // allocation flat where Canvas + drawImage leaked one cached texture +
 // Vulkan buffer per frame into RenderService.
 #include "diagnostics.h"
+#include "recorder.h"
 #include "render.h"
 #include "sunshine_backend.h"
 #include "sunshine_video.h"
@@ -43,6 +44,8 @@ const unsigned int kDomain = 0x0000;
 // a few compares; 250 wakeups/s is negligible next to the 60 fps swap loop
 // the spike ran, and catches a new committed version within a few ms.
 const int kIdlePollMs = 4;
+// 录制期间无新帧时，原本无限期的等待最多等这么久就回来提交一次保底帧（/认领停止）。
+const int kRecordingIdleWaitMs = 500;
 // Present errors are retried a few times (a resize can transiently fail a
 // swap) before the thread gives up; ArkTS re-attaches when that happens.
 const int kMaxSwapFailures = 8;
@@ -289,6 +292,16 @@ struct Renderer {
   std::atomic<bool> viewDirty{false};
   std::mutex statsMutex;
   RenderStats stats;
+  // 录制：最近一次交给 recordingSubmitFrame 的帧参数（仅渲染线程读写）。空闲
+  // 重提上一帧与停止时补尾帧都从这里取；矩阵按值保存（调用方可能传栈上数组）。
+  unsigned int lastFrameTexture = 0;
+  bool lastFrameExternal = false;
+  float lastFrameMatrix[16] = {1.0f, 0.0f, 0.0f, 0.0f,
+                               0.0f, 1.0f, 0.0f, 0.0f,
+                               0.0f, 0.0f, 1.0f, 0.0f,
+                               0.0f, 0.0f, 0.0f, 1.0f};
+  int lastFrameWidth = 0;
+  int lastFrameHeight = 0;
   // --- Zero-copy surface source (Sunshine) --------------------------------
   // Control commands are executed on the render thread (it owns the GL
   // context); the caller blocks on taskDone. At most one command is in flight.
@@ -863,6 +876,23 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
     diagLastPresentUs = presentedAtUs;
     presented = true;
     presentPending = false;
+    // BGRA 镜像按自上而下上传（行 0 在 v=0），显示路径把顶部顶点映射到 v=0；
+    // 录制着色器的顶点 UV 是 GL 原生方向（顶部顶点 v=1），所以这里传等价的
+    // Y 翻转矩阵（列主序，原样传给 glUniformMatrix4fv），让录制方向与显示一致。
+    static const float kRecordingFlipY[16] = {
+        1.0f, 0.0f,  0.0f, 0.0f,
+        0.0f, -1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f,  1.0f, 0.0f,
+        0.0f, 1.0f,  0.0f, 1.0f};
+    renderer->lastFrameTexture = static_cast<unsigned>(texture);
+    renderer->lastFrameExternal = false;
+    renderer->lastFrameWidth = texWidth;
+    renderer->lastFrameHeight = texHeight;
+    std::memcpy(renderer->lastFrameMatrix, kRecordingFlipY,
+                sizeof(renderer->lastFrameMatrix));
+    tianguan::recordingSubmitFrame(renderer->sessionId.c_str(),
+                                    static_cast<unsigned>(texture), false,
+                                    kRecordingFlipY, texWidth, texHeight, true);
     return true;
   };
   // Refreshes the fps window and publishes a stats snapshot. Called at a low
@@ -1028,7 +1058,32 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
     diagLastPresentUs = presentedAtUs;
     presented = true;
     presentPending = false;
+    // GetTransformMatrixV2 的列主序矩阵拷贝到局部数组再交出，避免指针悬空。
+    float recordingMatrix[16];
+    std::memcpy(recordingMatrix, externalTransform, sizeof(recordingMatrix));
+    renderer->lastFrameTexture = static_cast<unsigned>(externalTexture);
+    renderer->lastFrameExternal = true;
+    renderer->lastFrameWidth = texWidth;
+    renderer->lastFrameHeight = texHeight;
+    std::memcpy(renderer->lastFrameMatrix, recordingMatrix,
+                sizeof(renderer->lastFrameMatrix));
+    tianguan::recordingSubmitFrame(renderer->sessionId.c_str(),
+                                    static_cast<unsigned>(externalTexture), true,
+                                    recordingMatrix, texWidth, texHeight, true);
     return true;
+  };
+  // 空闲保底帧：这一轮没有画新帧时把上一帧再交给录制层（newFrame=false，由
+  // 录制层按 1000 ms 节流），维持静止画面的时间轴，并让渲染线程在停止时能
+  // 认领 finalize。无录制时只多一次加锁查询（零分配）。
+  auto submitLastFrameIdle = [&]() {
+    if (renderer->lastFrameTexture == 0) return;
+    if (!tianguan::recordingActiveFor(renderer->sessionId.c_str())) return;
+    tianguan::recordingSubmitFrame(renderer->sessionId.c_str(),
+                                   renderer->lastFrameTexture,
+                                   renderer->lastFrameExternal,
+                                   renderer->lastFrameMatrix,
+                                   renderer->lastFrameWidth,
+                                   renderer->lastFrameHeight, false);
   };
   // 黑屏检测（Surface 模式没有可采样的 BGRA 镜像）：把外部纹理画进 32x32 的 FBO
   // 再 glReadPixels，按平均亮度判定，结果交给 sunshineNoteVideoLuma，与 Buffer 模式
@@ -2430,15 +2485,25 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
           // 没有重试目标、也没有挂起的换绑请求：纯事件等待，不再每 4ms 醒一次。
           // 会改变这些条件的写入方（attach / detach / release / 退出）都在
           // renderer->mutex 下或紧邻锁后 notify；hasPendingTask 是原子镜像，投递侧
-          // 已经在同一把锁内叫醒过本线程。
-          renderer->wake.wait(lock, [&]() {
+          // 已经在同一把锁内叫醒过本线程。录制期间改为最多等 kRecordingIdleWaitMs：
+          // 无新帧时也要定期回来提交保底帧并认领停止。
+          auto headlessPredicate = [&]() {
             return renderer->stopRequested || renderer->rebindRequested.load() ||
                    renderer->retrySurfaceId != 0 || renderer->releasePending ||
                    hasPendingTask();
-          });
+          };
+          if (tianguan::recordingActiveFor(renderer->sessionId.c_str())) {
+            renderer->wake.wait_for(
+                lock, std::chrono::milliseconds(kRecordingIdleWaitMs),
+                headlessPredicate);
+          } else {
+            renderer->wake.wait(lock, headlessPredicate);
+          }
         }
         if (renderer->stopRequested) break;
         resetDiagWindow();
+        lock.unlock();
+        submitLastFrameIdle();
         continue;
       }
       {
@@ -2450,19 +2515,30 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
             renderer->stats.state = "suspended";
             renderer->stats.suspended = true;
           }
-          // 无限等待：隐藏窗口的有表面会话（VNC/RDP 也走这一支）不会定时空转。
+          // 隐藏窗口的有表面会话（VNC/RDP 也走这一支）原本无限期等待，不会定时空转。
           // detach（surfaceLost）、换绑请求、释放请求、待处理的控制命令都要能叫醒它——
           // 这条线程此刻就在等待里，走不到前面的无窗分支，谓词不成立就会永远睡下去。
+          // 录制期间改为最多等 kRecordingIdleWaitMs：无新帧时也要定期回来提交保底帧并
+          // 认领停止；无录制时保持原来的无限等待。
           // 醒来后一律回循环顶部处理（请求/命令随即被取走），所以不会空转。
-          renderer->wake.wait(lock, [&]() {
+          auto suspendedPredicate = [&]() {
             return renderer->stopRequested || !renderer->suspended ||
                    renderer->rebindRequested.load() || renderer->surfaceLost.load() ||
                    renderer->releasePending || hasPendingTask();
-          });
+          };
+          if (tianguan::recordingActiveFor(renderer->sessionId.c_str())) {
+            renderer->wake.wait_for(
+                lock, std::chrono::milliseconds(kRecordingIdleWaitMs),
+                suspendedPredicate);
+          } else {
+            renderer->wake.wait(lock, suspendedPredicate);
+          }
           if (renderer->stopRequested) break;
           if (renderer->suspended) {
             // 被换绑请求叫醒、但仍在 park：回顶部去换绑（GL 调用不能在这个锁里做）。
             resetDiagWindow();
+            lock.unlock();
+            submitLastFrameIdle();
             continue;
           }
           // The surface may have changed size while nobody swapped.
@@ -2481,6 +2557,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
         // 无窗、不 setFailure，只跳过本轮绘制，尺寸恢复后自然继续。
         surfaceQueryFailures = 0;
         ++skips;
+        submitLastFrameIdle();
         publishStatsIfDue("running");
         std::this_thread::sleep_for(std::chrono::milliseconds(kIdlePollMs));
         continue;
@@ -2506,6 +2583,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
           setFailure("surface unusable (eglQuerySurface failed repeatedly)");
           break;
         }
+        submitLastFrameIdle();
         publishStatsIfDue("running");
         std::this_thread::sleep_for(std::chrono::milliseconds(kIdlePollMs));
         continue;
@@ -2672,6 +2750,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
           }
           publishStatsIfDue("running");
         } else {
+          submitLastFrameIdle();
           publishStatsIfDue("running");
           // 等帧：帧可用回调唤醒，4ms 兜底轮询（与 BGRA 路径的空闲节奏一致）。
           std::unique_lock<std::mutex> lock(renderer->mutex);
@@ -2739,6 +2818,7 @@ void RenderLoop(const std::shared_ptr<Renderer> renderer, uint64_t surfaceId,
             break;
           }
         }
+        submitLastFrameIdle();
         publishStatsIfDue("running");
         std::this_thread::sleep_for(std::chrono::milliseconds(kIdlePollMs));
         continue;

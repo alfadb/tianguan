@@ -16,7 +16,12 @@
       // the TianGuanDebugDevicesACLDebug signing profile.
       { name: 'ohos.permission.READ_PASTEBOARD',
         reason: '$string:module_desc',
-        usedScene: { abilities: ['EntryAbility','RemoteAbility'], when: 'inuse' } }
+        usedScene: { abilities: ['EntryAbility','RemoteAbility'], when: 'inuse' } },
+      // user_grant: requesting it at runtime prompts the user; only a remote
+      // session window records with the microphone.
+      { name: 'ohos.permission.MICROPHONE',
+        reason: '$string:microphone_reason',
+        usedScene: { abilities: ['RemoteAbility'], when: 'inuse' } }
     ],
     deliveryWithInstall: true,
     installationFree: false,

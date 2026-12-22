@@ -48,6 +48,9 @@ struct RdpOptions {
   // player keeps its own copy (it can outlive the SessionState) and reads the
   // atomic's latest value from the audio callback.
   std::shared_ptr<std::atomic<bool>> audioMuted;
+  // Session id (diagnostics.cxx's SessionState::id) for the recording audio
+  // tap in the rdpsnd fill callback. Empty means no recording is attached.
+  std::string sessionId;
 };
 
 // One rectangle of a decoded framebuffer update. `pixels` points at the first

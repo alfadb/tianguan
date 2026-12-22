@@ -34,6 +34,8 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 
 窗口宽度低于 600 vp 时（手机与较窄的 2in1 窗口）采用单列布局，旋转后重新排列，支持双指缩放。长按约 0.5 秒映射为右键；返回键断开会话（软键盘打开时第一次返回先收键盘）。在手机与平板上可用气泡菜单的「键盘」打开系统软键盘直接打字，上屏的整串文本经 `sendText` 发往远端，退格 / 删除 / 完成转发为按键；页面不渲染也不记录输入内容，PC（2in1）不显示该入口；PC 的 Sunshine 会话气泡菜单另有「粘贴到远端」（主环「全屏 / 粘贴到远端 / 设置 ▸」），点击后读取本机剪贴板纯文本经 `sendText` 发往远端，VNC / RDP 与手机 / 平板不显示该条目。键盘打开时悬浮球与菜单停在键盘上方，画面按最近 60 秒内最后一次远端点击上移，不改变布局与远端分辨率。
 
+会话页悬浮球「设置 ▸」二级菜单新增「录屏」（VNC / RDP / Sunshine 都显示；2026-12-22 实现，未发版）：点开后可选「远程主机音频」（VNC 没有远程音频，不显示）与「本地麦克风」，默认关，点「开始录制」后画面左上角显示红点与已录时长，点指示器或菜单项「停止录制」结束。渲染线程在每帧上屏后把同一帧按远端原分辨率再画进 H.264 硬件编码器（30 fps 上限，关键帧间隔 2 s），远端分辨率中途变化时按当前远端尺寸在编码画面内等比缩放并居中留黑边（编码尺寸保持开始录制时的远端分辨率），静止画面每 1 秒重提上一帧保底、停止时补最后一帧；远程音频与麦克风重采样后混成一条 AAC-LC 音轨，封装成 MP4 写到应用沙箱 `filesDir/recordings/`（文件名 `TG-yyyymmdd-hhmmss.mp4`），停止后经系统弹窗确认存入相册「视频」，成功后删除沙箱文件，取消则丢弃。同时录「远程主机音频」与「本地麦克风」且本机外放时做回声消除：手机 / 平板用系统回声消除（麦克风采集源 `AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION`），PC（2in1）用应用内软件回声消除（speexdsp MDF，采集源仍为普通 `MIC`）；`startRecording` 第 7 个参数 `echoCancel` 选模式（0 不处理 / 1 系统 / 2 软件），由 `RecordingControl.ets` 的 `recordingEchoCancelMode` 按 `deviceInfo.deviceType` 选择。
+
 ![RDP 会话：Windows 桌面](docs/store/screenshots/pc-02-rdp.png)
 
 ![VNC 会话：Linux 桌面](docs/store/screenshots/pc-03-vnc.png)
@@ -46,7 +48,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 - 一个会话一个 UIAbility（`launchType: "multiton"`）：窗口即会话，关窗即断开，避免窗口关闭后连接仍留在后台的状态。
 - 身份校验用 TOFU 指纹而不是证书链：VNC 侧上游只提供 64 位截断指纹，RDP 侧为 SHA-256。
 - 输入以按键转发为主、中文交给远端输入法：PC 上不实现 IME 组合输入，只按物理按键转发；手机 / 平板没有物理键盘，改为把系统输入法上屏的整串文本经 `sendText` 发往远端（VNC / RDP / Sunshine 各自拆成 keysym / Unicode 键盘事件 / UTF-8 文本事件），页面不渲染输入内容。
-- 上游不 vendor：TigerVNC 与 FreeRDP 按固定版本、moonlight-common-c 按固定提交（上游没有 tag）由脚本获取并交叉编译，libopus 同样由脚本按固定提交获取；仓库只保留脚本。
+- 上游不 vendor：TigerVNC 与 FreeRDP 按固定版本、moonlight-common-c 按固定提交（上游没有 tag）由脚本获取并交叉编译，libopus 同样由脚本按固定提交获取，libspeexdsp 1.2.1（录屏的软件回声消除，BSD-3）也由脚本按固定 sha256 获取；仓库只保留脚本。
 - 流媒体内核复用 moonlight-common-c，配对、HTTP 与证书层自写：RTSP/RTP 收流与音视频解包交给上游内核，nvhttp 端点、`/pair` 握手与服务端证书指纹固定由项目自己实现。
 
 ## 名字：天关
@@ -78,6 +80,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 - 多会话、多窗口、Dock 窗口选择器与 2in1 系统托盘可用；关窗即断开会话。
 - GL 呈现连续采样 3 分钟，显存平稳，无 GPU 错误。
 - 滚轮经 `onAxisEvent` 转发为 RFB 按钮 4 / 5，PC 真机实测滚动正常。
+- 会话录屏（2026-12-22，未发版；历史轮次 PC SLM-W32 四轮 `record1`–`record4`、手机 PLA-AL10 一轮 `record2`；最终代码为 `record7`，签名包 `.work/tianguan-signed/tianguan-1.1.0-debug-record7-signed.hap` sha256 `5db4bae45d17d96e46b51935b8f2cd5517d0befe41fe4905a955c6bf6e20e301`，已 `install -r` 到 PC SLM-W32 与手机 PLA-AL10，未签名 HAP sha256 `06badf3828490bdc0fff52a186e9680c952ce4add0b537b9add12a94d7343bdf`）：PC `record3` Sunshine 双开关 20 s 录得 H.264 1680×1050、`r_frame_rate=30/1`、420 帧、20.30 s、解码 0 告警、PTS 全部落在 1/30 s 网格，AAC 48 kHz 立体声 20.37 s；`record4` 录制中流 1680×1050→1280×960 时左右各留 140 px 纯黑边、居中无拉伸（与实时截图等比假设差 2.47、拉伸 8.54），文件仍 1680×1050 / 30 fps / 39.23 s、解码 0 告警；`record2` 静止画面 10 s→10.033 s / 12 帧、颜色正确、录制开销 in/out 22.675/22.600 → 22.475/22.500 fps（−0.9%/−0.4%）、`dropped=0`、60 s 长录 6,127,968 B / 1249 视频帧 / 2830 音频帧；手机 VNC 静止 10 s→H.264 892×1920、12 帧、10.03 s、解码 0 告警、允许后入相册且沙箱文件删除，VNC+麦克风录得 AAC LC 48 kHz 2 声道 127.9 kbps / 11.39 s（volumedetect mean −50.9 dB / max −27.4 dB，底噪非数字静音），录制中按返回键由原生自动收尾留下 4.96 s 可播放 MP4（无保存框，短约 1.3 s），画面 / 触摸 / 软键盘 / 音频开关 / 横竖屏回归正常、pid 不变。`record4` 之后的改动：麦克风回声消除（手机 / 平板系统模式、PC 软件模式）——`record5` 用户手测「手机效果还行，PC 上消除过度直接变杂音」，PC 改软件回声消除后 `record6` 用户手测「手机和 PC 基本都正常了」；播放器被打断后自动恢复（`record7`）用户手测「正常了」；最终构建 `cmake --build .work/hap-native-ohos --target tianguan_diag -j 4` 退出 0、`bash scripts/test.sh` ALL PASS（ctest 4/4：view_geometry、text_input、record_mixer、recorder_aec；ArkTS 81/81）、`bash app/build.sh` BUILD SUCCESSFUL。**最终用户手测结论（2026-12-22，PLA-AL10 与 SLM-W32，协议未逐项记录）**：远程真实发声能被录入；回声消除后手机与 PC 都基本正常；打断恢复后切回有声音。证据见 `app/README.md` 的「会话录屏（2026-12-22）」与 `.work/record-verify/`（不入库）。
 
 未实现：
 
@@ -90,6 +93,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 - Sunshine 的应用列表选择：当前手填应用名。
 - Sunshine 的手柄震动：鸿蒙侧没有把手柄震动语义传给手柄的接口，主机下发的震动回调只记日志。
 - Sunshine 手柄在手机与平板上的使用：未实现，目前只接了鸿蒙 PC 的键码与轴映射。
+- 录屏的双音轨、后台持续录制：只支持混成一条音轨，不保留两条独立音轨；应用退后台时系统可能挂起进程，录制会出现时间跳跃。
 
 未验证：
 
@@ -101,6 +105,7 @@ Sunshine 支持有线与蓝牙 Xbox Series 手柄，主机侧表现为虚拟 Xbo
 - 有线手柄的震动：客户端没有震动输出通道，未实测。
 - 平板上的软键盘与文本输入、横屏下的画面上移、软键盘打开时外接物理键盘、不同输入法的差异：三协议打字输入已由用户手动测试通过（2026-12-08，手动测试），其余未验证。
 - PC 上 RDP / Sunshine 的二级菜单项数：本轮 PC 运行态只核对了 VNC 的 1 项。
+- 录屏（2026-12-22，未发版）：远端真实发声的定量电平；PC 软件回声消除的定量 ERLE（只有合成信号宿主单测与用户听感）；手机上 `record2` 之后的 3 处修正（视频时间戳网格、麦克风采集器回调、录制视口随流尺寸）已含在 `record7` 最终包中，本轮手测未逐项定量复测；平板；横屏下录制；录制中会话页面重建导致 GL 上下文变化；停止时设备日志仍有 1 条 `AVCodecAudioCodecImpl ProduceInputBuffer isRunning_ false` E 级框架日志（不影响文件）；流重启 / 重连期间录到黑屏（与会话显示一致）；强杀或直接关窗时 MP4 可能无文件尾、退后台挂起时间跳跃、只支持一条音轨、保存到相册必须经系统弹窗。已有构建、单测与真机证据见 `app/README.md` 的「会话录屏（2026-12-22）」。
 
 构建通过不等于功能通过：已验证、未实现与未验证分开记录。逐项证据见[应用说明](app/README.md)的「验证边界」，VNC 内核实验的复现步骤见 [VNC 实验说明](experiments/vnc-core/README.md)，Sunshine/Moonlight 协议实验见 [实验说明](experiments/sunshine-core/README.md)。
 
@@ -120,7 +125,7 @@ bash app/build.sh                  # 未签名 HAP
 bash scripts/test.sh               # 原生 CTest + ArkTS 单测，不需要设备
 bash scripts/build-release.sh      # 未签名 .app
 ```
-原生库先由 `scripts/fetch-tigervnc.sh`、`scripts/build-vnc-deps.sh ohos`、`scripts/build-rdp-deps.sh ohos`、`scripts/fetch-moonlight.sh`、`scripts/build-sunshine-deps.sh ohos` 准备到 `.work/`，上游源码不入库。脚本内固定了本机命令行工具路径，换机器时需要修改。签名与上架流程见[发布构建与签名方案](docs/release-pipeline.md)。
+原生库先由 `scripts/fetch-tigervnc.sh`、`scripts/build-vnc-deps.sh ohos`、`scripts/build-rdp-deps.sh ohos`、`scripts/fetch-moonlight.sh`、`scripts/build-sunshine-deps.sh ohos` 准备到 `.work/`；录屏的软件回声消除另需 `bash scripts/fetch-speexdsp.sh && bash scripts/build-speexdsp-deps.sh ohos`（放在其它依赖脚本之后，libspeexdsp 1.2.1 按固定 sha256 `8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d` 获取，与 Xiph 官方 SHA256SUMS 一致）准备到 `.work/`，上游源码不入库。脚本内固定了本机命令行工具路径，换机器时需要修改。签名与上架流程见[发布构建与签名方案](docs/release-pipeline.md)。
 
 ## 许可与贡献
 

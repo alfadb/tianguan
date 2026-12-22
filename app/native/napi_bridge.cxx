@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "diagnostics.h"
+#include "recorder.h"
 #include "render.h"
 #include <napi/native_api.h>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -137,6 +139,32 @@ bool GetIntArg(napi_env env, napi_value value, int& out) {
 bool GetDoubleArg(napi_env env, napi_value value, double& out) {
   if (napi_get_value_double(env, value, &out) != napi_ok) return false;
   return true;
+}
+// JSON-escapes a native error string for the recording reply objects.
+std::string JsonEscape(const std::string& text) {
+  std::string out;
+  out.reserve(text.size() + 8);
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buffer[8];
+          std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+          out += buffer;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+    }
+  }
+  return out;
 }
 // logLine(tag, message): ArkTS-side W-level diagnostics through OH_LOG_Print.
 // ArkTS hilog.* is invisible on non-debug device builds. Validation/truncation is
@@ -494,6 +522,62 @@ napi_value SetAudioMuted(napi_env env, napi_callback_info info) {
   if (napi_get_boolean(env, accepted, &result) != napi_ok) return nullptr;
   return result;
 }
+// startRecording(sessionId, outPath, width, height, remoteAudio, microphone,
+// echoCancel): starts the native recorder for this session. echoCancel is
+// 0 none / 1 system / 2 software; anything else is rejected. Returns
+// {"ok":true} on success or {"ok":false,"error":"..."} (the error text from
+// recordingStart, JSON escaped); missing or mistyped arguments also return a
+// JSON error.
+napi_value StartRecording(napi_env env, napi_callback_info info) {
+  size_t argc = 7;
+  napi_value argv[7];
+  std::string sessionId;
+  std::string outPath;
+  int width = 0;
+  int height = 0;
+  bool remoteAudio = false;
+  bool microphone = false;
+  double echoCancelValue = 0;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+      argc < 7)
+    return MakeString(env, "{\"ok\":false,\"error\":\"缺少录制参数\"}");
+  if (!GetStringArg(env, argv[0], 256, sessionId))
+    return MakeString(env, "{\"ok\":false,\"error\":\"会话 id 参数无效\"}");
+  if (!GetStringArg(env, argv[1], 4096, outPath))
+    return MakeString(env, "{\"ok\":false,\"error\":\"录制路径参数无效\"}");
+  if (!GetIntArg(env, argv[2], width) || !GetIntArg(env, argv[3], height))
+    return MakeString(env, "{\"ok\":false,\"error\":\"录制尺寸参数无效\"}");
+  if (napi_get_value_bool(env, argv[4], &remoteAudio) != napi_ok ||
+      napi_get_value_bool(env, argv[5], &microphone) != napi_ok)
+    return MakeString(env, "{\"ok\":false,\"error\":\"音频开关参数无效\"}");
+  if (!GetDoubleArg(env, argv[6], echoCancelValue) ||
+      (echoCancelValue != 0 && echoCancelValue != 1 && echoCancelValue != 2))
+    return MakeString(
+        env, "{\"ok\":false,\"error\":\"回声消除模式参数无效（只接受 0/1/2）\"}");
+  tianguan::RecordingOptions options;
+  options.remoteAudio = remoteAudio;
+  options.microphone = microphone;
+  options.echoCancel = static_cast<int>(echoCancelValue);
+  std::string errorMsg;
+  if (tianguan::recordingStart(sessionId.c_str(), outPath.c_str(), width, height,
+                               options, &errorMsg) == 0)
+    return MakeString(env, "{\"ok\":true}");
+  if (errorMsg.empty()) errorMsg = "启动录制失败";
+  return MakeString(env, "{\"ok\":false,\"error\":\"" + JsonEscape(errorMsg) + "\"}");
+}
+// stopRecording(sessionId): asks the native recorder to finalize. Returns
+// {"ok":true} or {"ok":false,"error":"..."}.
+napi_value StopRecording(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  std::string sessionId;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+      argc < 1 || !GetStringArg(env, argv[0], 256, sessionId))
+    return MakeString(env, "{\"ok\":false,\"error\":\"缺少有效的会话 id\"}");
+  if (tianguan::recordingStop(sessionId.c_str()) != 0)
+    return MakeString(env, "{\"ok\":false,\"error\":\"该会话没有正在进行的录制\"}");
+  return MakeString(env, "{\"ok\":true}");
+}
 // syncRemoteLockState(sessionId, capsLock, numLock): absolute RDP lock-state
 // sync; VNC is a no-op. Returns "OK" or "INVALID_SESSION".
 napi_value SyncRemoteLockState(napi_env env, napi_callback_info info) {
@@ -739,9 +823,11 @@ napi_value Init(napi_env env, napi_value exports) {
     {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"renderStats", nullptr, RenderStats, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"setViewTransform", nullptr, SetViewTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
+    {"suspendRenderSurface", nullptr, SuspendRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"startRecording", nullptr, StartRecording, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"stopRecording", nullptr, StopRecording, nullptr, nullptr, nullptr, napi_default, nullptr}
   };
-  if (napi_define_properties(env, exports, 39, properties) != napi_ok) return nullptr;
+  if (napi_define_properties(env, exports, 41, properties) != napi_ok) return nullptr;
   return exports;
 }
 napi_module module = {1, 0, nullptr, Init, "tianguan_diag", nullptr, {0}};

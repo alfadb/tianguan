@@ -30,8 +30,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
   set(SUNSHINE_DEPS_PREFIX
     "${CMAKE_CURRENT_SOURCE_DIR}/../../.work/sunshine-deps/ohos/prefix"
     CACHE PATH "moonlight-common-c / enet / opus static prefix for OHOS")
+  # Xiph Speex DSP 1.2.1（录屏软件回声消除），由
+  # `scripts/build-speexdsp-deps.sh ohos` 构建到仓库内的 .work 前缀。
+  # 同样是 AArch64 静态 PIC 归档，只提供头文件与 libspeexdsp.a。
+  set(SPEEXDSP_DEPS_PREFIX
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../.work/speexdsp-ohos"
+    CACHE PATH "Speex DSP 1.2.1 static prefix for OHOS")
+  if(NOT EXISTS "${SPEEXDSP_DEPS_PREFIX}/lib/libspeexdsp.a"
+    OR NOT EXISTS "${SPEEXDSP_DEPS_PREFIX}/include/speex/speex_echo.h")
+    message(FATAL_ERROR
+      "缺少 Speex DSP 静态库前缀: ${SPEEXDSP_DEPS_PREFIX}（先运行 scripts/build-speexdsp-deps.sh ohos）")
+  endif()
   add_library(tianguan_diag SHARED
     diagnostics.cxx napi_bridge.cxx render.cxx rdp_backend.cxx
+    record_mixer.cxx recorder_video.cxx recorder.cxx recorder_audio.cxx
+    recorder_aec.cxx
     # Sunshine/Moonlight 会话后端：nvhttp 控制面 -> pairing -> launch ->
     # common-c 串流；视频是 AVCodec Buffer 模式硬解 -> libswscale 转 BGRA ->
     # 宿主帧镜像，音频是 libopus 多流解码 -> OH_AudioRenderer 拉模式 + 预缓冲。
@@ -47,7 +60,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     "${RDP_DEPS_PREFIX}/include/freerdp3"
     "${RDP_DEPS_PREFIX}/include/winpr3"
     "${RDP_DEPS_PREFIX}/include"
-    "${SUNSHINE_DEPS_PREFIX}/include")
+    "${SUNSHINE_DEPS_PREFIX}/include"
+    "${SPEEXDSP_DEPS_PREFIX}/include")
   target_link_directories(tianguan_diag PRIVATE "${RDP_DEPS_PREFIX}/lib")
   target_link_libraries(tianguan_diag PRIVATE tigervnc_client ace_napi.z hilog_ndk.z
     # ohaudio is the OHOS AudioRenderer NDK (libohaudio.so), used by
@@ -72,6 +86,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     #                            OES 外部纹理 -> render.cxx 直接采样）。
     native_media_vdec native_media_core native_media_codecbase native_buffer
     native_image
+    # 会话录制：OH_VideoEncoder（recorder_video.cxx，Surface 模式硬编 H.264）
+    # 与 OH_AVMuxer 混流。两条系统 NDK 库，共享对象新增两条 NEEDED：
+    #   native_media_venc      OH_VideoEncoder_* / OH_AVCodec_GetCapabilityByCategory
+    #   native_media_avmuxer   OH_AVMuxer_AddTrack / OH_AVMuxer_WriteSampleBuffer
+    native_media_venc native_media_avmuxer native_media_acodec
     # Static FreeRDP stack, in link order: client-common, core, WinPR, then the
     # static OpenSSL/zlib dependencies. No shared FreeRDP/OpenSSL.
     freerdp-client3 freerdp3 winpr3
@@ -81,6 +100,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     "${SUNSHINE_DEPS_PREFIX}/lib/libmoonlight-common-c.a"
     "${SUNSHINE_DEPS_PREFIX}/lib/libenet.a"
     "${SUNSHINE_DEPS_PREFIX}/lib/libopus.a"
+    # Xiph Speex DSP 1.2.1（录屏软件回声消除），AArch64 静态归档，不新增 .so。
+    "${SPEEXDSP_DEPS_PREFIX}/lib/libspeexdsp.a"
     ssl crypto z
     # Static FFmpeg 7.1.5 archives from the same prefix, last as the dependency
     # manifest orders them (FreeRDP was built WITH_FFMPEG/WITH_SWSCALE, but its
@@ -120,8 +141,35 @@ else()
   # geometry test: standard library only, no device.
   add_executable(tianguan_text_input_test tests/text_input_test.cxx)
   add_test(NAME tianguan_text_input_test COMMAND tianguan_text_input_test)
+
+  # Pure-logic host unit test for the record mixer (record_mixer.cxx). Same
+  # constraints as the tests above: standard library only, no device.
+  add_executable(tianguan_record_mixer_test
+    record_mixer.cxx tests/record_mixer_test.cxx)
+  add_test(NAME tianguan_record_mixer_test COMMAND tianguan_record_mixer_test)
   # scripts/test.sh builds only the tianguan_geometry_test target before it
-  # runs ctest, so make that build also produce this binary; otherwise ctest
-  # would report the new test as unbuilt/Not Run.
-  add_dependencies(tianguan_geometry_test tianguan_text_input_test)
+  # runs ctest, so make that build also produce these binaries; otherwise ctest
+  # would report the new tests as unbuilt/Not Run.
+  add_dependencies(tianguan_geometry_test tianguan_text_input_test
+    tianguan_record_mixer_test)
+
+  # Host unit test for the Speex DSP echo canceller (recorder_aec.cxx). Needs
+  # the host static prefix (scripts/build-speexdsp-deps.sh host); skip the
+  # target when that prefix is not installed so configuration still succeeds.
+  set(SPEEXDSP_HOST_PREFIX
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../.work/speexdsp-host")
+  if(EXISTS "${SPEEXDSP_HOST_PREFIX}/lib/libspeexdsp.a"
+    AND EXISTS "${SPEEXDSP_HOST_PREFIX}/include/speex/speex_echo.h")
+    add_executable(tianguan_recorder_aec_test
+      recorder_aec.cxx tests/recorder_aec_test.cxx)
+    target_include_directories(tianguan_recorder_aec_test PRIVATE
+      "${SPEEXDSP_HOST_PREFIX}/include")
+    target_link_libraries(tianguan_recorder_aec_test PRIVATE
+      "${SPEEXDSP_HOST_PREFIX}/lib/libspeexdsp.a" m)
+    add_test(NAME tianguan_recorder_aec_test COMMAND tianguan_recorder_aec_test)
+    add_dependencies(tianguan_geometry_test tianguan_recorder_aec_test)
+  else()
+    message(STATUS
+      "Skipping tianguan_recorder_aec_test: host Speex DSP prefix not found at ${SPEEXDSP_HOST_PREFIX}")
+  endif()
 endif()

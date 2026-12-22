@@ -80,6 +80,20 @@ export const setRemoteCursorHidden: (sessionId: string, hidden: boolean, force?:
 // only for an unknown / VNC session; a Sunshine/RDP session records the value and
 // returns true even while not connected (every later attempt uses it).
 export const setAudioMuted: (sessionId: string, muted: boolean) => boolean;
+// Session recording (docs/napi-contract.md): starts the native recorder for
+// this session. outPath is the output MP4 path, width/height are the remote
+// frame dimensions, remoteAudio/microphone select the audio sources.
+// echoCancel selects the echo-cancel mode: 0 none, 1 system (device), 2
+// software (in-app speexdsp; used on PC/2in1); any other value is rejected.
+// Synchronous string; the caller parses the JSON: {"ok":true} on success or
+// {"ok":false,"error":"..."} on failure (missing or mistyped arguments also
+// return a JSON error). The status is exposed as sessionStatus().recording.
+export const startRecording: (sessionId: string, outPath: string, width: number,
+  height: number, remoteAudio: boolean, microphone: boolean,
+  echoCancel: number) => string;
+// Asks the native recorder to stop and finalize the session's recording; same
+// {"ok":true} / {"ok":false,"error":"..."} JSON string result.
+export const stopRecording: (sessionId: string) => string;
 // Sunshine/Moonlight only: record that the application moved to the background
 // and pause a running stream. Mobile devices get a background network constraint
 // and are frozen by the OS a few seconds later, which kills the stream socket.

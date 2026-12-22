@@ -1,4 +1,5 @@
 { "string": [
   { "name": "app_name", "value": "天关" },
-  { "name": "module_desc", "value": "用于在本机复制内容后自动同步到远程会话" }
+  { "name": "module_desc", "value": "用于在本机复制内容后自动同步到远程会话" },
+  { "name": "microphone_reason", "value": "录制远程会话时录入本地麦克风的声音" }
 ] }

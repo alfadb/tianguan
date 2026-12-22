@@ -1993,6 +1993,8 @@ MediaOutcome runMediaStream(const SunshineHost& host, const SunshineOptions& opt
   media.generation = generation;
   media.video = video.get();
   media.audio = audio.get();
+  // 录制用的会话 id：写回调把本应播放的 PCM 按这个 id 送给录制。
+  audio->setSessionId(options.sessionId);
   // 会话级用户静音：拷贝标记并使新 sink 立刻按当前值静音（空指针 = 不静音）。
   // 运行中的切换由 audioDecodeCallback 按音频包应用。
   media.audioMuted = options.audioMuted;

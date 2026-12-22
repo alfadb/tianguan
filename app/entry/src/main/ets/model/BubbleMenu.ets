@@ -40,6 +40,7 @@ export const MENU_SYMBOL_NAMES: Record<string, string> = {
   'local-cursor': 'arrow_up_left', // the client's own pointer
   'remote-cursor': 'mouse_fill',   // the cursor the host draws into the video
   'audio': 'speaker_wave_2',       // 音频: ON is speaker_wave_2, muted is speaker_slash
+  'record': 'record_circle',       // 录屏 (recording source rules live in RecordingControl.ets)
   'paste-remote': 'text_clipboard' // 粘贴到远端 (PC Sunshine: send local clipboard text)
 };
 
@@ -64,7 +65,8 @@ export function menuSymbolName(action: string, fullscreen: boolean,
  * The settings sub-fan, opened by tapping the 设置 ▸ entry on the main fan.
  * 本地光标 is the client's own pointer; 远端光标 is the cursor the HOST draws
  * into the video (Sunshine sessions only); 音频 is the host audio switch
- * (Sunshine and RDP sessions only, VNC has no audio). There is no 返回 item:
+ * (Sunshine and RDP sessions only, VNC has no audio); 录屏 is shown for every
+ * protocol. There is no 返回 item:
  * tapping the bubble (always back to the main fan) or outside the menu closes
  * the menu. The page shows the on/off state by highlighting the button (the
  * menu renders icons only — no text labels, 2026-11-29 user request).
@@ -102,6 +104,7 @@ export function settingsSubmenuEntries(sunshine: boolean,
   if (audio) {
     entries.push({ id: 'audio', label: '音频' });
   }
+  entries.push({ id: 'record', label: '录屏' });
   entries.push({ id: 'info-panel', label: '信息面板' });
   if (showTouchMode) {
     entries.push({ id: 'touch-mode', label: '触控屏' });

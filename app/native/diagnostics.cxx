@@ -4,6 +4,7 @@
 // Keep upstream copyright/license files and the build-time OHOS Thread patch
 // with corresponding source when distributing the linked binary.
 #include "diagnostics.h"
+#include "recorder.h"
 #include "text_input.h"
 #if defined(TIANGUAN_WITH_RDP)
 // RDP backend bridge. Only the OHOS target builds FreeRDP; the host target
@@ -2979,6 +2980,8 @@ void runRdpSession(const std::shared_ptr<SessionState>& state) {
     // 会话级音频开关：只拷贝 shared_ptr（指针创建后不再改换），整个重连循环
     // 共用这一份；标记的最新值由 rdpsnd 播放器从原子量读到。空指针 = 不静音。
     options.audioMuted = state->audioMuted;
+    // 录制用的会话 id：rdpsnd 播放器把本应播放的 PCM 按这个 id 送给录制。
+    options.sessionId = state->id;
   }
   // The copies live only for this call; wipe them when it returns (the reaper
   // wipes the stored copies after the thread is joined).
@@ -4407,6 +4410,9 @@ std::string statusJson(const std::shared_ptr<SessionState>& state) {
   if (state->protocol == "sunshine" || state->protocol == "rdp")
     out += state->audioMuted->load() ? ",\"audioMuted\":true"
                                      : ",\"audioMuted\":false";
+  // Additive: the native recorder status for this session (always present;
+  // {"state":"idle"} when this session is not recording).
+  out += ",\"recording\":" + tianguan::recordingStatusJson(state->id.c_str());
   out += "}";
   return out;
 }
@@ -4557,6 +4563,8 @@ std::string tianguan::closeSession(const std::string& sessionId) {
   // thread join is not done here: a detached reaper owns it, so this call
   // returns even when the session thread is stuck in the uncancellable
   // getaddrinfo() (F7).
+  // Release the session's recorder before the state leaves the table.
+  tianguan::recordingRelease(sessionId.c_str());
   const std::shared_ptr<SessionState> state = g_sessions.take(sessionId);
   if (!state) return "INVALID_SESSION";
   state->stop = true;
