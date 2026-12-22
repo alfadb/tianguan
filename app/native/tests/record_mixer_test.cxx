@@ -34,6 +34,7 @@ int main() {
   using tianguan::record::kSourceCount;
   using tianguan::record::kSourceMic;
   using tianguan::record::kSourceRemote;
+  using tianguan::record::mixStereo;
   using tianguan::record::RecordMixer;
 
   // --- 1. Single source data passes through unchanged ---
@@ -172,6 +173,99 @@ int main() {
     CHECK(mixer.pull(out, 1) == 0);
     CHECK(out[0] == 0 && out[1] == 0);
     CHECK(kSourceCount == 2);
+  }
+
+  // --- 8. pullSource consumes only the requested source ---
+  {
+    RecordMixer mixer;
+    const int16_t remote[] = {11, 12, 21, 22, 31, 32};
+    const int16_t mic[] = {-11, -12, -21, -22, -31, -32};
+    mixer.push(kSourceRemote, remote, 3, 2);
+    mixer.push(kSourceMic, mic, 3, 2);
+
+    int16_t out[8];
+    for (int i = 0; i < 8; ++i) out[i] = 99;
+    CHECK(mixer.pullSource(kSourceRemote, out, 4) == 3);
+    for (int i = 0; i < 6; ++i) CHECK(out[i] == remote[i]);
+    CHECK(out[6] == 0 && out[7] == 0);
+
+    int16_t micOut[8];
+    for (int i = 0; i < 8; ++i) micOut[i] = 99;
+    CHECK(mixer.pullSource(kSourceMic, micOut, 4) == 3);
+    for (int i = 0; i < 6; ++i) CHECK(micOut[i] == mic[i]);
+    CHECK(micOut[6] == 0 && micOut[7] == 0);
+  }
+
+  // --- 9. pullSource on a disabled or out-of-range source yields silence ---
+  {
+    RecordMixer mixer;
+    const int16_t mic[] = {100, 200, 300, 400};
+    mixer.push(kSourceMic, mic, 2, 2);
+    mixer.setEnabled(kSourceMic, false);
+    int16_t out[6] = {7, 7, 7, 7, 7, 7};
+    CHECK(mixer.pullSource(kSourceMic, out, 3) == 0);
+    for (int i = 0; i < 6; ++i) CHECK(out[i] == 0);
+
+    int16_t bad[4] = {9, 9, 9, 9};
+    CHECK(mixer.pullSource(-1, bad, 2) == 0);
+    CHECK(bad[0] == 0 && bad[1] == 0 && bad[2] == 0 && bad[3] == 0);
+    int16_t badHigh[4] = {9, 9, 9, 9};
+    CHECK(mixer.pullSource(kSourceCount, badHigh, 2) == 0);
+    CHECK(badHigh[0] == 0 && badHigh[1] == 0 && badHigh[2] == 0 &&
+          badHigh[3] == 0);
+  }
+
+  // --- 10. mixStereo saturates and treats null inputs as silence ---
+  {
+    const int16_t high[] = {32767, -32768, 1000, -1000};
+    const int16_t low[] = {32767, -32768, -2000, 3000};
+    int16_t out[4] = {};
+    mixStereo(high, low, out, 2);
+    CHECK(out[0] == 32767);
+    CHECK(out[1] == -32768);
+    CHECK(out[2] == -1000);
+    CHECK(out[3] == 2000);
+
+    int16_t onlyA[4] = {};
+    mixStereo(high, nullptr, onlyA, 2);
+    for (int i = 0; i < 4; ++i) CHECK(onlyA[i] == high[i]);
+    int16_t onlyB[4] = {};
+    mixStereo(nullptr, low, onlyB, 2);
+    for (int i = 0; i < 4; ++i) CHECK(onlyB[i] == low[i]);
+  }
+
+  // --- 11. pull equals mixing the two pullSource results ---
+  {
+    const int16_t remote[] = {32767, 1, -32768, 2, 100, -100};
+    const int16_t mic[] = {32767, -1, -32768, 3, 200, -300};
+
+    RecordMixer mixed;
+    mixed.push(kSourceRemote, remote, 3, 2);
+    mixed.push(kSourceMic, mic, 3, 2);
+    int16_t pullOut[10];
+    for (int i = 0; i < 10; ++i) pullOut[i] = 77;
+    const size_t pulled = mixed.pull(pullOut, 5);
+
+    RecordMixer split;
+    split.push(kSourceRemote, remote, 3, 2);
+    split.push(kSourceMic, mic, 3, 2);
+    int16_t remoteOut[10];
+    int16_t micOut[10];
+    int16_t mixedOut[10];
+    for (int i = 0; i < 10; ++i) {
+      remoteOut[i] = 88;
+      micOut[i] = 88;
+      mixedOut[i] = 88;
+    }
+    const size_t remoteFrames = split.pullSource(kSourceRemote, remoteOut, 5);
+    const size_t micFrames = split.pullSource(kSourceMic, micOut, 5);
+    mixStereo(remoteOut, micOut, mixedOut, 5);
+
+    CHECK(pulled == 3);
+    CHECK(remoteFrames == 3);
+    CHECK(micFrames == 3);
+    CHECK(pulled == (remoteFrames > micFrames ? remoteFrames : micFrames));
+    for (int i = 0; i < 10; ++i) CHECK(pullOut[i] == mixedOut[i]);
   }
 
   if (gFailures == 0) {

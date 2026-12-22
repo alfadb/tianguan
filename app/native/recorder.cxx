@@ -349,6 +349,7 @@ int recordingStart(const char* sessionId, const char* outPath, int frameWidth,
     record::AudioTrackOptions audioOpts;
     audioOpts.remoteAudio = opts.remoteAudio;
     audioOpts.microphone = opts.microphone;
+    audioOpts.stems = opts.stems;
     switch (opts.echoCancel) {
       case 1:
         audioOpts.echoCancel = record::EchoCancelMode::System;
@@ -517,6 +518,12 @@ std::string recordingStatusJson(const char* sessionId) {
   out += ",\"path\":\"" + jsonEscape(rec->path) + "\"";
   out += ",\"width\":" + std::to_string(rec->width);
   out += ",\"height\":" + std::to_string(rec->height);
+  int audioTracks = 0;
+  {
+    std::lock_guard<std::mutex> audioLock(rec->audioMutex);
+    if (rec->audio) audioTracks = rec->audio->audioTrackCount();
+  }
+  if (audioTracks > 0) out += ",\"audioTracks\":" + std::to_string(audioTracks);
   out += ",\"error\":\"" + jsonEscape(rec->error) + "\"}";
   return out;
 }

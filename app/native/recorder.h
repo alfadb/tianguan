@@ -19,6 +19,7 @@ struct RecordingOptions {
   bool remoteAudio = false;
   bool microphone = false;
   int echoCancel = 0;  // 0 none / 1 system / 2 software
+  bool stems = false;  // false = one mixed track, true = mixed/remote/microphone
 };
 
 // Starts recording a session into outPath. frameWidth/frameHeight are the
@@ -36,7 +37,7 @@ void recordingRelease(const char* sessionId);
 
 // JSON status:
 // {"state":"idle|recording|finalizing|saved|error","elapsedMs":N,"path":"...",
-//  "width":W,"height":H,"error":"..."}
+//  "width":W,"height":H,"audioTracks":N,"error":"..."}
 // No recording for sessionId returns {"state":"idle"}.
 std::string recordingStatusJson(const char* sessionId);
 

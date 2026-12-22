@@ -85,12 +85,16 @@ export const setAudioMuted: (sessionId: string, muted: boolean) => boolean;
 // frame dimensions, remoteAudio/microphone select the audio sources.
 // echoCancel selects the echo-cancel mode: 0 none, 1 system (device), 2
 // software (in-app speexdsp; used on PC/2in1); any other value is rejected.
+// stems (boolean, default false) selects separate audio tracks: false writes
+// one mixed track, true writes mixed / remote / microphone tracks (when a
+// source is available). The resulting track count is reported as
+// status.recording.audioTracks.
 // Synchronous string; the caller parses the JSON: {"ok":true} on success or
 // {"ok":false,"error":"..."} on failure (missing or mistyped arguments also
 // return a JSON error). The status is exposed as sessionStatus().recording.
 export const startRecording: (sessionId: string, outPath: string, width: number,
   height: number, remoteAudio: boolean, microphone: boolean,
-  echoCancel: number) => string;
+  echoCancel: number, stems: boolean) => string;
 // Asks the native recorder to stop and finalize the session's recording; same
 // {"ok":true} / {"ok":false,"error":"..."} JSON string result.
 export const stopRecording: (sessionId: string) => string;

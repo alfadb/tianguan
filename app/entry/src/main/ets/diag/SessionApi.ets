@@ -605,16 +605,18 @@ export function setAudioMuted(sessionId: string, muted: boolean): boolean {
  * Starts the native session recorder (docs/napi-contract.md). outPath is the
  * output MP4 path, width/height are the remote frame dimensions,
  * remoteAudio/microphone select the audio sources, echoCancel is 0 none /
- * 1 system / 2 software. Returns the native JSON string unparsed — the page
+ * 1 system / 2 software, stems keeps separate mixed / remote / microphone
+ * audio tracks (default false = one mixed track). Returns the native JSON
+ * string unparsed — the page
  * parses {"ok":true} / {"ok":false,"error":"..."}. '' when the native call
  * throws (missing symbol).
  */
 export function startRecording(sessionId: string, outPath: string, width: number,
   height: number, remoteAudio: boolean, microphone: boolean,
-  echoCancel: number = 0): string {
+  echoCancel: number = 0, stems: boolean = false): string {
   try {
     return diag.startRecording(sessionId, outPath, width, height, remoteAudio,
-      microphone, echoCancel);
+      microphone, echoCancel, stems);
   } catch (error) {
     warn('startRecording', error);
     return '';

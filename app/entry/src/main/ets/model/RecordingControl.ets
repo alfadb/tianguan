@@ -20,6 +20,16 @@ export function recordingSourceAvailability(protocol: string): RecordingSources 
   return { remoteAudio: remoteAudio, microphone: true };
 }
 
+/**
+ * Whether 分轨录音 is in effect: both remote host audio and local microphone
+ * must be selected (the source switches already enforce protocol availability).
+ */
+export function recordingStemsAvailable(protocol: string, wantRemote: boolean,
+  wantMic: boolean): boolean {
+  const sources = recordingSourceAvailability(protocol);
+  return wantRemote && wantMic && sources.remoteAudio && sources.microphone;
+}
+
 /** Label of the 录屏 entry: 录屏 while idle, 停止录制 while recording. */
 export function recordingMenuLabel(active: boolean): string {
   return active ? '停止录制' : '录屏';

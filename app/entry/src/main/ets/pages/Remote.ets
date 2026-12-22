@@ -133,7 +133,8 @@ import { bubbleMenuAnglesFor, bubbleMenuSpanFor,
   settingsSubmenuEntries } from '../model/BubbleMenu';
 import type { BubbleMenuEntry } from '../model/BubbleMenu';
 import { recordingSourceAvailability, recordingMenuLabel, formatRecordingElapsed,
-  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode } from '../model/RecordingControl';
+  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode,
+  recordingStemsAvailable } from '../model/RecordingControl';
 import { isGamepadIdentifyKey, isGamepadKeyCode, isGamepadProbeKey,
   shouldUnmarkGamepadDevice } from '../model/GamepadKeys';
 import { applyGamepadAxis, applyGamepadKey, emptyGamepadRaw, gamepadOutOf,
@@ -1033,11 +1034,12 @@ struct Remote {
   @State private recordingFinalizing: boolean = false;
   // Re-entry guard and visible state of saveRecordingToAlbum().
   @State private recordingSaving: boolean = false;
-  // 录制设置 overlay visibility and its two audio-source switches (both reset
-  // to off every time the overlay opens).
+  // 录制设置 overlay visibility and its audio-source switches plus the
+  // 分轨录音 switch (all reset to off every time the overlay opens).
   @State private recordingSetupVisible: boolean = false;
   @State private recordingWantRemoteAudio: boolean = false;
   @State private recordingWantMicrophone: boolean = false;
+  @State private recordingWantStems: boolean = false;
   // Sandbox output path of the current/last recording, last native state seen
   // in status.recording.state, last path already handed to the album flow,
   // stop requested (a stale "recording" poll must not flip back to active),
@@ -3654,6 +3656,19 @@ struct Remote {
     return recordingSourceAvailability(this.sessionProtocol()).remoteAudio;
   }
 
+  /** 分轨录音 takes effect only when remote host audio and microphone are both selected. */
+  private recordingStemsAvailable(): boolean {
+    return recordingStemsAvailable(this.sessionProtocol(),
+      this.recordingWantRemoteAudio, this.recordingWantMicrophone);
+  }
+
+  /** Drop 分轨录音 once either audio source is off (or otherwise unavailable). */
+  private syncRecordingStemsAvailability(): void {
+    if (!this.recordingStemsAvailable()) {
+      this.recordingWantStems = false;
+    }
+  }
+
   /**
    * 录屏 radial-menu action: while recording it is 停止录制 (stop flow);
    * otherwise it opens the in-page 录制设置 panel with both switches off.
@@ -3674,6 +3689,7 @@ struct Remote {
     }
     this.recordingWantRemoteAudio = false;
     this.recordingWantMicrophone = false;
+    this.recordingWantStems = false;
     this.recordingSetupVisible = true;
   }
 
@@ -3791,8 +3807,10 @@ struct Remote {
       }
       const echoCancel = sources.microphone
         ? recordingEchoCancelMode(this.deviceType) : 0;
+      const stems = this.recordingWantStems && this.recordingStemsAvailable();
       const reply = startRecording(this.sessionId, path, width, height,
-        sources.remoteAudio, sources.microphone, echoCancel);
+        sources.remoteAudio, sources.microphone, echoCancel,
+        stems);
       const parsed = this.parseRecordingReply(reply);
       if (parsed === undefined || parsed.ok !== true) {
         const message = parsed !== undefined && typeof parsed.error === 'string' &&
@@ -9839,6 +9857,7 @@ struct Remote {
                       .unselectedColor('#99FFFFFF')
                       .onChange((checked: boolean) => {
                         this.recordingWantRemoteAudio = checked;
+                        this.syncRecordingStemsAvailability();
                       })
                     Text('远程主机音频')
                       .fontSize(14)
@@ -9853,12 +9872,28 @@ struct Remote {
                     .unselectedColor('#99FFFFFF')
                     .onChange((checked: boolean) => {
                       this.recordingWantMicrophone = checked;
+                      this.syncRecordingStemsAvailability();
                     })
                   Text('本地麦克风')
                     .fontSize(14)
                     .fontColor(Color.White)
                 }
                 .width('100%')
+                Row({ space: 8 }) {
+                  Checkbox()
+                    .select(this.recordingWantStems)
+                    .selectedColor($r('app.color.brand'))
+                    .unselectedColor('#99FFFFFF')
+                    .enabled(this.recordingStemsAvailable())
+                    .onChange((checked: boolean) => {
+                      this.recordingWantStems = checked;
+                    })
+                  Text('分轨录音（远程 / 麦克风 / 混轨）')
+                    .fontSize(14)
+                    .fontColor(Color.White)
+                }
+                .width('100%')
+                .opacity(this.recordingStemsAvailable() ? 1 : 0.4)
                 Row({ space: 12 }) {
                   Button('开始录制')
                     .fontSize(14)

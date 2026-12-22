@@ -5,9 +5,9 @@
 // Pipeline: remote PCM (converted to 48 kHz stereo S16LE with libswresample
 // when the input format differs) and the optional microphone are mixed by
 // RecordMixer. A feeder thread paces one 1024-frame AAC block every
-// 1024/48000 s, pulls from the mixer into an OH_AudioCodec input buffer and
-// submits it. Encoded output buffers are written to the shared OH_AVMuxer and
-// returned to the encoder.
+// 1024/48000 s, pulls the mixed/stem PCM into each OH_AudioCodec input buffer
+// and submits it. Encoded output buffers are written to the shared OH_AVMuxer
+// and returned to their encoder.
 //
 // Threading:
 //   * OnNeedInputBuffer/OnNewOutputBuffer/OnError run on AVCodec callback
@@ -17,8 +17,8 @@
 //   * pushRemotePcm runs on the remote audio callback thread; the matching
 //     format fast path goes straight to the mixer, the conversion path
 //     serializes on swrMutex_.
-//   * inputQueue_, stop_, eos_ and error_ are protected by mutex_; cv_ wakes
-//     the feeder and waitEos().
+//   * Each encoder's input queue, eos and error are protected by mutex_; cv_
+//     wakes the feeder and waitEos().
 #include "recorder_audio.h"
 
 #include "record_mixer.h"
@@ -63,6 +63,8 @@ namespace {
 const char* kTag = "TianguanRecord";
 const unsigned int kDomain = 0x0000;
 const int32_t kAacBitrate = 128000;
+const int32_t kRemoteStemBitrate = 96000;
+const int32_t kMicStemBitrate = 64000;
 const int kAacFrameSamples = 1024;
 // 1024 stereo S16LE frames = 4096 bytes, the encoder input request size.
 const size_t kPcmBytesPerBlock = 4096;
@@ -87,6 +89,15 @@ void LogInfo(const char* format, ...) {
   OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag, "%{public}s", line);
 }
 
+void LogError(const char* format, ...) {
+  char line[512];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(line, sizeof(line), format, args);
+  va_end(args);
+  OH_LOG_Print(LOG_APP, LOG_ERROR, kDomain, kTag, "%{public}s", line);
+}
+
 void SetError(std::string* errorMsg, const std::string& message) {
   if (errorMsg != nullptr) *errorMsg = message;
 }
@@ -97,6 +108,9 @@ class AudioTrackImpl : public AudioTrack {
   ~AudioTrackImpl() override { destroy(); }
 
   bool attach(OH_AVMuxer* muxer, int32_t* trackIndex, std::string* errorMsg) override;
+  int audioTrackCount() const override {
+    return static_cast<int>(encoders_.size());
+  }
   bool start(std::string* errorMsg) override;
   void pushRemotePcm(const int16_t* data, size_t frames, int sampleRate,
                      int channels) override;
@@ -110,6 +124,20 @@ class AudioTrackImpl : public AudioTrack {
   struct InputSlot {
     uint32_t index;
     OH_AVBuffer* buffer;
+  };
+
+  struct AacEncoder {
+    enum class Kind { Mixed, Remote, Mic };
+    OH_AVCodec* codec = nullptr;
+    int32_t trackIndex = -1;
+    int channels = 0;
+    int64_t bitrate = 0;
+    Kind kind = Kind::Mixed;
+    std::deque<InputSlot> inputs;
+    bool eos = false;
+    bool error = false;
+    bool started = false;
+    bool loggedNoInput = false;
   };
 
   static void OnError(OH_AVCodec* codec, int32_t errorCode, void* userData);
@@ -126,7 +154,8 @@ class AudioTrackImpl : public AudioTrack {
   static void OnSensitiveRecordPermit(OH_AudioCapturer* capturer,
                                       void* userData, bool isPermitted);
 
-  bool startEncoder(std::string* errorMsg);
+  AacEncoder* findEncoderLocked(OH_AVCodec* codec);
+  bool startEncoder(AacEncoder* encoder, std::string* errorMsg);
   bool startCapturer(std::string* errorMsg);
   void releaseCapturer();
   void feederLoop();
@@ -138,12 +167,10 @@ class AudioTrackImpl : public AudioTrack {
 
   AudioTrackOptions options_;
   OH_AVMuxer* muxer_ = nullptr;
-  int32_t trackIndex_ = -1;
   bool attached_ = false;
   bool started_ = false;
 
-  OH_AVCodec* codec_ = nullptr;
-  bool codecStarted_ = false;
+  std::vector<std::unique_ptr<AacEncoder>> encoders_;
   OH_AudioCapturer* capturer_ = nullptr;
   bool capturerStarted_ = false;
 
@@ -157,11 +184,7 @@ class AudioTrackImpl : public AudioTrack {
 
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::deque<InputSlot> inputQueue_;
   bool stop_ = false;
-  bool eos_ = false;
-  bool error_ = false;
-  int32_t errorCode_ = 0;
   // Written only by the feeder thread; read by endOfStream() after join().
   int64_t framesFed_ = 0;
 
@@ -189,40 +212,109 @@ bool AudioTrackImpl::attach(OH_AVMuxer* muxer, int32_t* trackIndex,
     SetError(errorMsg, "音频轨已添加");
     return false;
   }
-  OH_AVFormat* format = OH_AVFormat_Create();
-  if (format == nullptr) {
-    SetError(errorMsg, "音频格式创建失败");
-    return false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    encoders_.clear();
   }
-  OH_AVFormat_SetStringValue(format, OH_MD_KEY_CODEC_MIME,
-                             OH_AVCODEC_MIMETYPE_AUDIO_AAC);
-  OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_SAMPLE_RATE, kSampleRate);
-  OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_CHANNEL_COUNT, kChannels);
-  OH_AVFormat_SetIntValue(format, OH_MD_KEY_PROFILE,
-                          static_cast<int32_t>(AAC_PROFILE_LC));
-  int32_t index = -1;
-  const OH_AVErrCode result = OH_AVMuxer_AddTrack(muxer, &index, format);
-  OH_AVFormat_Destroy(format);
-  if (result != AV_ERR_OK) {
-    SetError(errorMsg, "添加音频轨失败: " +
-                           std::to_string(static_cast<int>(result)));
+  struct Spec {
+    AacEncoder::Kind kind;
+    int channels;
+    int64_t bitrate;
+    bool stem;
+  };
+  std::vector<Spec> specs;
+  const bool stems =
+      options_.stems && options_.remoteAudio && options_.microphone;
+  if (options_.stems && !stems) {
+    LogInfo("audio: stems requested but needs both remote and microphone; using "
+            "single mixed track");
+  }
+  specs.push_back({AacEncoder::Kind::Mixed, kChannels, kAacBitrate, false});
+  if (stems) {
+    specs.push_back({AacEncoder::Kind::Remote, kChannels, kRemoteStemBitrate,
+                     true});
+    specs.push_back({AacEncoder::Kind::Mic, 1, kMicStemBitrate, true});
+  }
+  for (const Spec& spec : specs) {
+    OH_AVFormat* format = OH_AVFormat_Create();
+    if (format == nullptr) {
+      if (!spec.stem) {
+        SetError(errorMsg, "音频格式创建失败");
+        return false;
+      }
+      LogError("audio: audio stem format create failed; dropping track");
+      continue;
+    }
+    OH_AVFormat_SetStringValue(format, OH_MD_KEY_CODEC_MIME,
+                               OH_AVCODEC_MIMETYPE_AUDIO_AAC);
+    OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_SAMPLE_RATE, kSampleRate);
+    OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_CHANNEL_COUNT,
+                            spec.channels);
+    OH_AVFormat_SetIntValue(format, OH_MD_KEY_PROFILE,
+                            static_cast<int32_t>(AAC_PROFILE_LC));
+    int32_t index = -1;
+    const OH_AVErrCode result = OH_AVMuxer_AddTrack(muxer, &index, format);
+    OH_AVFormat_Destroy(format);
+    if (result != AV_ERR_OK) {
+      if (!spec.stem) {
+        SetError(errorMsg, "添加音频轨失败: " +
+                               std::to_string(static_cast<int>(result)));
+        return false;
+      }
+      LogError("audio: audio stem AddTrack failed (%d); dropping track",
+               static_cast<int>(result));
+      continue;
+    }
+    std::unique_ptr<AacEncoder> encoder(new AacEncoder());
+    encoder->trackIndex = index;
+    encoder->channels = spec.channels;
+    encoder->bitrate = spec.bitrate;
+    encoder->kind = spec.kind;
+    int position = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      encoders_.push_back(std::move(encoder));
+      position = static_cast<int>(encoders_.size()) - 1;
+    }
+    LogInfo("audio: track %d: index=%d channels=%d bitrate=%lld", position,
+            static_cast<int>(index), spec.channels,
+            static_cast<long long>(spec.bitrate));
+  }
+  int count = 0;
+  int32_t mixedTrackIndex = -1;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    count = static_cast<int>(encoders_.size());
+    if (count > 0) mixedTrackIndex = encoders_[0]->trackIndex;
+  }
+  if (count <= 0) {
+    SetError(errorMsg, "添加音频轨失败");
     return false;
   }
   muxer_ = muxer;
-  trackIndex_ = index;
   attached_ = true;
-  *trackIndex = index;
+  *trackIndex = mixedTrackIndex;
+  LogInfo("audio: %d audio track(s)", count);
   return true;
 }
 
-bool AudioTrackImpl::startEncoder(std::string* errorMsg) {
+AudioTrackImpl::AacEncoder* AudioTrackImpl::findEncoderLocked(
+    OH_AVCodec* codec) {
+  if (codec == nullptr) return nullptr;
+  for (auto& encoder : encoders_) {
+    if (encoder->codec == codec) return encoder.get();
+  }
+  return nullptr;
+}
+
+bool AudioTrackImpl::startEncoder(AacEncoder* encoder,
+                                  std::string* errorMsg) {
   OH_AVCodec* codec =
       OH_AudioCodec_CreateByMime(OH_AVCODEC_MIMETYPE_AUDIO_AAC, true);
   if (codec == nullptr) {
     SetError(errorMsg, "音频编码器创建失败");
     return false;
   }
-  codec_ = codec;
 
   OH_AVCodecCallback callbacks;
   std::memset(&callbacks, 0, sizeof(callbacks));
@@ -230,50 +322,60 @@ bool AudioTrackImpl::startEncoder(std::string* errorMsg) {
   callbacks.onStreamChanged = &AudioTrackImpl::OnStreamChanged;
   callbacks.onNeedInputBuffer = &AudioTrackImpl::OnNeedInputBuffer;
   callbacks.onNewOutputBuffer = &AudioTrackImpl::OnNewOutputBuffer;
-  OH_AVErrCode result = OH_AudioCodec_RegisterCallback(codec_, callbacks, this);
+  OH_AVErrCode result = OH_AudioCodec_RegisterCallback(codec, callbacks, this);
   if (result != AV_ERR_OK) {
     SetError(errorMsg, "音频编码器注册回调失败: " +
                            std::to_string(static_cast<int>(result)));
+    (void)OH_AudioCodec_Destroy(codec);
     return false;
   }
 
   OH_AVFormat* format = OH_AVFormat_Create();
   if (format == nullptr) {
     SetError(errorMsg, "音频编码格式创建失败");
+    (void)OH_AudioCodec_Destroy(codec);
     return false;
   }
-  OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_CHANNEL_COUNT, kChannels);
+  OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_CHANNEL_COUNT,
+                          encoder->channels);
   OH_AVFormat_SetIntValue(format, OH_MD_KEY_AUD_SAMPLE_RATE, kSampleRate);
   OH_AVFormat_SetLongValue(format, OH_MD_KEY_BITRATE,
-                           static_cast<int64_t>(kAacBitrate));
+                           static_cast<int64_t>(encoder->bitrate));
   OH_AVFormat_SetIntValue(
       format, OH_MD_KEY_AUDIO_SAMPLE_FORMAT,
       static_cast<int32_t>(OH_BitsPerSample::SAMPLE_S16LE));
   OH_AVFormat_SetLongValue(
       format, OH_MD_KEY_CHANNEL_LAYOUT,
-      static_cast<int64_t>(OH_AudioChannelLayout::CH_LAYOUT_STEREO));
-  result = OH_AudioCodec_Configure(codec_, format);
+      static_cast<int64_t>(encoder->channels == 1
+                               ? OH_AudioChannelLayout::CH_LAYOUT_MONO
+                               : OH_AudioChannelLayout::CH_LAYOUT_STEREO));
+  result = OH_AudioCodec_Configure(codec, format);
   OH_AVFormat_Destroy(format);
   if (result != AV_ERR_OK) {
     SetError(errorMsg, "音频编码器配置失败: " +
                            std::to_string(static_cast<int>(result)));
+    (void)OH_AudioCodec_Destroy(codec);
     return false;
   }
 
-  result = OH_AudioCodec_Prepare(codec_);
+  result = OH_AudioCodec_Prepare(codec);
   if (result != AV_ERR_OK) {
     SetError(errorMsg, "音频编码器准备失败: " +
                            std::to_string(static_cast<int>(result)));
+    (void)OH_AudioCodec_Destroy(codec);
     return false;
   }
 
-  result = OH_AudioCodec_Start(codec_);
+  encoder->codec = codec;
+  result = OH_AudioCodec_Start(codec);
   if (result != AV_ERR_OK) {
     SetError(errorMsg, "音频编码器启动失败: " +
                            std::to_string(static_cast<int>(result)));
+    encoder->codec = nullptr;
+    (void)OH_AudioCodec_Destroy(codec);
     return false;
   }
-  codecStarted_ = true;
+  encoder->started = true;
   return true;
 }
 
@@ -359,20 +461,34 @@ bool AudioTrackImpl::start(std::string* errorMsg) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stop_ = false;
-    eos_ = false;
-    error_ = false;
-    errorCode_ = 0;
     framesFed_ = 0;
-    inputQueue_.clear();
+    for (auto& encoder : encoders_) {
+      encoder->inputs.clear();
+      encoder->eos = false;
+      encoder->error = false;
+      encoder->started = false;
+      encoder->loggedNoInput = false;
+    }
   }
   loggedWriteFailure_.store(false);
   loggedSmallBuffer_.store(false);
   loggedPushFailure_.store(false);
   loggedSetAttrFailure_.store(false);
 
-  if (!startEncoder(errorMsg)) {
-    destroy();
-    return false;
+  for (size_t i = 0; i < encoders_.size(); ++i) {
+    AacEncoder* encoder = encoders_[i].get();
+    std::string encodeError;
+    if (startEncoder(encoder, &encodeError)) continue;
+    if (i == 0) {
+      if (errorMsg != nullptr) *errorMsg = encodeError;
+      destroy();
+      return false;
+    }
+    LogError("audio: stem encoder start failed (track %d): %s",
+             static_cast<int>(encoder->trackIndex), encodeError.c_str());
+    std::lock_guard<std::mutex> lock(mutex_);
+    encoder->codec = nullptr;
+    encoder->error = true;
   }
   if (options_.microphone &&
       options_.echoCancel == EchoCancelMode::Software) {
@@ -495,7 +611,10 @@ void AudioTrackImpl::pushPlaybackPcm(const int16_t* data, size_t frames,
 void AudioTrackImpl::feederLoop() {
   const std::chrono::steady_clock::time_point t0 =
       std::chrono::steady_clock::now();
-  int16_t pcm[kAacFrameSamples * kChannels];
+  int16_t remoteStereo[kAacFrameSamples * kChannels];
+  int16_t micStereo[kAacFrameSamples * kChannels];
+  int16_t mixedStereo[kAacFrameSamples * kChannels];
+  int16_t micMono[kAacFrameSamples];
   while (true) {
     {
       std::unique_lock<std::mutex> lock(mutex_);
@@ -507,51 +626,99 @@ void AudioTrackImpl::feederLoop() {
       if (stop_) break;
     }
 
-    InputSlot slot;
+    std::vector<AacEncoder*> active;
+    std::vector<InputSlot> slots;
+    int32_t missingTrack = -1;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      if (!cv_.wait_for(lock, std::chrono::milliseconds(kInputWaitMs),
-                        [this]() { return !inputQueue_.empty() || stop_; })) {
-        // No input buffer within 20 ms: keep the schedule and retry.
-        continue;
-      }
+      auto allReady = [this]() {
+        for (const auto& encoder : encoders_) {
+          if (encoder->codec == nullptr || encoder->error) continue;
+          if (encoder->inputs.empty()) return false;
+        }
+        return true;
+      };
+      const bool gotInput =
+          cv_.wait_for(lock, std::chrono::milliseconds(kInputWaitMs),
+                       [&]() { return stop_ || allReady(); });
       if (stop_) break;
-      if (inputQueue_.empty()) continue;
-      slot = inputQueue_.front();
-      inputQueue_.pop_front();
+      if (!gotInput || !allReady()) {
+        for (const auto& encoder : encoders_) {
+          if (encoder->codec == nullptr || encoder->error) continue;
+          if (encoder->inputs.empty() && !encoder->loggedNoInput) {
+            encoder->loggedNoInput = true;
+            missingTrack = encoder->trackIndex;
+            break;
+          }
+        }
+      } else {
+        for (const auto& encoder : encoders_) {
+          if (encoder->codec == nullptr || encoder->error) continue;
+          active.push_back(encoder.get());
+          slots.push_back(encoder->inputs.front());
+          encoder->inputs.pop_front();
+        }
+      }
+    }
+    if (missingTrack >= 0) {
+      LogWarn("audio: no input buffer for track %d; skipping tick",
+              static_cast<int>(missingTrack));
+      continue;
+    }
+    if (active.empty()) continue;
+
+    (void)mixer_.pullSource(kSourceRemote, remoteStereo, kAacFrameSamples);
+    (void)mixer_.pullSource(kSourceMic, micStereo, kAacFrameSamples);
+    mixStereo(remoteStereo, micStereo, mixedStereo, kAacFrameSamples);
+    for (int i = 0; i < kAacFrameSamples; ++i) {
+      const int32_t sum = static_cast<int32_t>(micStereo[2 * i]) +
+                          static_cast<int32_t>(micStereo[2 * i + 1]);
+      micMono[i] = static_cast<int16_t>(sum / 2);
     }
 
-    mixer_.pull(pcm, kAacFrameSamples);
-    OH_AVCodecBufferAttr attr;
-    std::memset(&attr, 0, sizeof(attr));
-    attr.size = 0;
-    attr.offset = 0;
-    attr.pts = framesFed_ * 1000000LL / kSampleRate;
-    attr.flags = 0;
-    uint8_t* addr = OH_AVBuffer_GetAddr(slot.buffer);
-    const int32_t capacity = OH_AVBuffer_GetCapacity(slot.buffer);
-    if (addr != nullptr &&
-        capacity >= static_cast<int32_t>(kPcmBytesPerBlock)) {
-      std::memcpy(addr, pcm, kPcmBytesPerBlock);
-      attr.size = static_cast<int32_t>(kPcmBytesPerBlock);
-    } else if (!loggedSmallBuffer_.exchange(true)) {
-      LogWarn("audio: encoder input buffer too small (%d < %zu bytes)",
-              static_cast<int>(capacity), kPcmBytesPerBlock);
-    }
-    const OH_AVErrCode attrResult = OH_AVBuffer_SetBufferAttr(slot.buffer, &attr);
-    if (attrResult != AV_ERR_OK && !loggedSetAttrFailure_.exchange(true)) {
-      LogWarn("audio: OH_AVBuffer_SetBufferAttr failed: %d",
-              static_cast<int>(attrResult));
-    }
-    OH_AVCodec* codec = codec_;
-    if (codec != nullptr) {
-      // Still push when the buffer was too small (size=0) so the codec never
-      // stalls waiting for this index to come back.
-      const OH_AVErrCode pushResult =
-          OH_AudioCodec_PushInputBuffer(codec, slot.index);
-      if (pushResult != AV_ERR_OK && !loggedPushFailure_.exchange(true)) {
-        LogWarn("audio: OH_AudioCodec_PushInputBuffer failed: %d",
-                static_cast<int>(pushResult));
+    const int64_t pts = framesFed_ * 1000000LL / kSampleRate;
+    for (size_t i = 0; i < active.size(); ++i) {
+      AacEncoder* encoder = active[i];
+      const InputSlot& slot = slots[i];
+      const int16_t* source = mixedStereo;
+      size_t bytes = kPcmBytesPerBlock;
+      if (encoder->kind == AacEncoder::Kind::Remote) {
+        source = remoteStereo;
+      } else if (encoder->kind == AacEncoder::Kind::Mic) {
+        source = micMono;
+        bytes = static_cast<size_t>(kAacFrameSamples) * sizeof(int16_t);
+      }
+      OH_AVCodecBufferAttr attr;
+      std::memset(&attr, 0, sizeof(attr));
+      attr.size = 0;
+      attr.offset = 0;
+      attr.pts = pts;
+      attr.flags = 0;
+      uint8_t* addr = OH_AVBuffer_GetAddr(slot.buffer);
+      const int32_t capacity = OH_AVBuffer_GetCapacity(slot.buffer);
+      if (addr != nullptr && capacity >= static_cast<int32_t>(bytes)) {
+        std::memcpy(addr, source, bytes);
+        attr.size = static_cast<int32_t>(bytes);
+      } else if (!loggedSmallBuffer_.exchange(true)) {
+        LogWarn("audio: encoder input buffer too small (%d < %zu bytes)",
+                static_cast<int>(capacity), bytes);
+      }
+      const OH_AVErrCode attrResult =
+          OH_AVBuffer_SetBufferAttr(slot.buffer, &attr);
+      if (attrResult != AV_ERR_OK && !loggedSetAttrFailure_.exchange(true)) {
+        LogWarn("audio: OH_AVBuffer_SetBufferAttr failed: %d",
+                static_cast<int>(attrResult));
+      }
+      OH_AVCodec* codec = encoder->codec;
+      if (codec != nullptr) {
+        // Still push when the buffer was too small (size=0) so the codec never
+        // stalls waiting for this index to come back.
+        const OH_AVErrCode pushResult =
+            OH_AudioCodec_PushInputBuffer(codec, slot.index);
+        if (pushResult != AV_ERR_OK && !loggedPushFailure_.exchange(true)) {
+          LogWarn("audio: OH_AudioCodec_PushInputBuffer failed: %d",
+                  static_cast<int>(pushResult));
+        }
       }
     }
     framesFed_ += kAacFrameSamples;
@@ -585,50 +752,71 @@ void AudioTrackImpl::endOfStream() {
   if (feeder_.joinable()) feeder_.join();
   releaseCapturer();
   aec_.reset();
-  if (codec_ == nullptr) return;
-
-  InputSlot slot;
-  bool haveSlot = false;
+  std::vector<AacEncoder*> encoders;
+  int64_t pts = 0;
   {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (cv_.wait_for(lock, std::chrono::milliseconds(kEosInputWaitMs),
-                     [this]() { return !inputQueue_.empty(); })) {
-      slot = inputQueue_.front();
-      inputQueue_.pop_front();
-      haveSlot = true;
+    std::lock_guard<std::mutex> lock(mutex_);
+    pts = framesFed_ * 1000000LL / kSampleRate;
+    for (auto& encoder : encoders_) encoders.push_back(encoder.get());
+  }
+  for (AacEncoder* encoder : encoders) {
+    if (encoder->codec == nullptr) continue;
+    InputSlot slot;
+    bool haveSlot = false;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      if (cv_.wait_for(
+              lock, std::chrono::milliseconds(kEosInputWaitMs),
+              [encoder]() { return !encoder->inputs.empty(); })) {
+        slot = encoder->inputs.front();
+        encoder->inputs.pop_front();
+        haveSlot = true;
+      }
     }
-  }
-  if (!haveSlot) {
-    LogWarn("audio: no input buffer available for EOS");
-    return;
-  }
-  OH_AVCodecBufferAttr attr;
-  std::memset(&attr, 0, sizeof(attr));
-  attr.size = 0;
-  attr.offset = 0;
-  attr.pts = framesFed_ * 1000000LL / kSampleRate;
-  attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
-  const OH_AVErrCode attrResult = OH_AVBuffer_SetBufferAttr(slot.buffer, &attr);
-  if (attrResult != AV_ERR_OK) {
-    LogWarn("audio: EOS OH_AVBuffer_SetBufferAttr failed: %d",
-            static_cast<int>(attrResult));
-  }
-  const OH_AVErrCode result = OH_AudioCodec_PushInputBuffer(codec_, slot.index);
-  if (result != AV_ERR_OK) {
-    LogWarn("audio: EOS OH_AudioCodec_PushInputBuffer failed: %d",
-            static_cast<int>(result));
+    if (!haveSlot) {
+      LogWarn("audio: no input buffer available for EOS (track %d)",
+              static_cast<int>(encoder->trackIndex));
+      continue;
+    }
+    OH_AVCodecBufferAttr attr;
+    std::memset(&attr, 0, sizeof(attr));
+    attr.size = 0;
+    attr.offset = 0;
+    attr.pts = pts;
+    attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
+    const OH_AVErrCode attrResult =
+        OH_AVBuffer_SetBufferAttr(slot.buffer, &attr);
+    if (attrResult != AV_ERR_OK) {
+      LogWarn("audio: EOS OH_AVBuffer_SetBufferAttr failed: %d",
+              static_cast<int>(attrResult));
+    }
+    const OH_AVErrCode result =
+        OH_AudioCodec_PushInputBuffer(encoder->codec, slot.index);
+    if (result != AV_ERR_OK) {
+      LogWarn("audio: EOS OH_AudioCodec_PushInputBuffer failed: %d",
+              static_cast<int>(result));
+    }
   }
 }
 
 bool AudioTrackImpl::waitEos(int timeoutMs) {
   std::unique_lock<std::mutex> lock(mutex_);
-  auto done = [this]() { return eos_ || error_; };
+  if (encoders_.empty()) return false;
+  auto done = [this]() {
+    for (const auto& encoder : encoders_) {
+      if (!encoder->eos && !encoder->error) return false;
+    }
+    return true;
+  };
   if (timeoutMs < 0) {
     cv_.wait(lock, done);
   } else {
     cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), done);
   }
-  return eos_ && !error_;
+  for (const auto& encoder : encoders_) {
+    if (!encoder->eos || encoder->error) return false;
+  }
+  return true;
 }
 
 void AudioTrackImpl::destroy() {
@@ -640,21 +828,27 @@ void AudioTrackImpl::destroy() {
   if (feeder_.joinable()) feeder_.join();
   releaseCapturer();
   aec_.reset();
-  if (codec_ != nullptr) {
-    if (codecStarted_) {
-      const OH_AVErrCode stopResult = OH_AudioCodec_Stop(codec_);
+  std::vector<std::unique_ptr<AacEncoder>> encoders;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    encoders.swap(encoders_);
+  }
+  for (auto& encoder : encoders) {
+    if (encoder->codec == nullptr) continue;
+    if (encoder->started) {
+      const OH_AVErrCode stopResult = OH_AudioCodec_Stop(encoder->codec);
       if (stopResult != AV_ERR_OK) {
         LogWarn("audio: OH_AudioCodec_Stop failed: %d",
                 static_cast<int>(stopResult));
       }
-      codecStarted_ = false;
+      encoder->started = false;
     }
-    const OH_AVErrCode destroyResult = OH_AudioCodec_Destroy(codec_);
+    const OH_AVErrCode destroyResult = OH_AudioCodec_Destroy(encoder->codec);
     if (destroyResult != AV_ERR_OK) {
       LogWarn("audio: OH_AudioCodec_Destroy failed: %d",
               static_cast<int>(destroyResult));
     }
-    codec_ = nullptr;
+    encoder->codec = nullptr;
   }
   {
     std::lock_guard<std::mutex> lock(swrMutex_);
@@ -666,28 +860,22 @@ void AudioTrackImpl::destroy() {
   mixer_.reset();
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    inputQueue_.clear();
-    eos_ = false;
-    error_ = false;
-    errorCode_ = 0;
     stop_ = false;
     framesFed_ = 0;
   }
   started_ = false;
   attached_ = false;
   muxer_ = nullptr;
-  trackIndex_ = -1;
 }
 
 void AudioTrackImpl::OnError(OH_AVCodec* codec, int32_t errorCode,
                              void* userData) {
-  (void)codec;
   AudioTrackImpl* self = static_cast<AudioTrackImpl*>(userData);
   if (self == nullptr) return;
   {
     std::lock_guard<std::mutex> lock(self->mutex_);
-    self->error_ = true;
-    self->errorCode_ = errorCode;
+    AacEncoder* encoder = self->findEncoderLocked(codec);
+    if (encoder != nullptr) encoder->error = true;
   }
   LogWarn("audio: encoder error code=%d", static_cast<int>(errorCode));
   self->cv_.notify_all();
@@ -702,16 +890,18 @@ void AudioTrackImpl::OnStreamChanged(OH_AVCodec* codec, OH_AVFormat* format,
 
 void AudioTrackImpl::OnNeedInputBuffer(OH_AVCodec* codec, uint32_t index,
                                        OH_AVBuffer* buffer, void* userData) {
-  (void)codec;
   AudioTrackImpl* self = static_cast<AudioTrackImpl*>(userData);
   if (self == nullptr || buffer == nullptr) return;
   try {
     {
       std::lock_guard<std::mutex> lock(self->mutex_);
-      InputSlot slot;
-      slot.index = index;
-      slot.buffer = buffer;
-      self->inputQueue_.push_back(slot);
+      AacEncoder* encoder = self->findEncoderLocked(codec);
+      if (encoder != nullptr) {
+        InputSlot slot;
+        slot.index = index;
+        slot.buffer = buffer;
+        encoder->inputs.push_back(slot);
+      }
     }
     self->cv_.notify_all();
   } catch (...) {
@@ -740,18 +930,24 @@ void AudioTrackImpl::handleOutputBuffer(OH_AVCodec* codec, uint32_t index,
     OH_AudioCodec_FreeOutputBuffer(codec, index);
     return;
   }
-  if ((attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      eos_ = true;
+  const bool eos = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+  int32_t trackIndex = -1;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    AacEncoder* encoder = findEncoderLocked(codec);
+    if (encoder != nullptr) {
+      trackIndex = encoder->trackIndex;
+      if (eos) encoder->eos = true;
     }
+  }
+  if (eos) {
     cv_.notify_all();
     OH_AudioCodec_FreeOutputBuffer(codec, index);
     return;
   }
-  if (attr.size > 0 && muxer_ != nullptr && trackIndex_ >= 0) {
+  if (attr.size > 0 && muxer_ != nullptr && trackIndex >= 0) {
     result = OH_AVMuxer_WriteSampleBuffer(muxer_,
-                                          static_cast<uint32_t>(trackIndex_),
+                                          static_cast<uint32_t>(trackIndex),
                                           buffer);
     if (result != AV_ERR_OK && !loggedWriteFailure_.exchange(true)) {
       LogWarn("audio: OH_AVMuxer_WriteSampleBuffer failed: %d",

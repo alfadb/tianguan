@@ -348,7 +348,7 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 
 ## 会话录屏（2026-12-22，未发版）
 
-会话页把远程画面与可选声音录成 MP4。功能于 2026-12-22 实现，尚未发版；真机验证已完成（PC SLM-W32 四轮 `record1`–`record4`、手机 PLA-AL10 一轮 `record2`，以及最终包 `record7` 的用户手测），范围与证据见本节「验证边界」。
+会话页把远程画面与可选声音录成 MP4。功能于 2026-12-22 实现，尚未发版；真机验证已完成（PC SLM-W32 四轮 `record1`–`record4`、手机 PLA-AL10 一轮 `record2`、`record7` 的用户手测，以及 `record9` / `record10` / `record11` 在手机上的分轨录音验证），范围与证据见本节「验证边界」。
 
 ### 入口与交互
 
@@ -370,7 +370,7 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - 远程音频在 RDP rdpsnd 与 Sunshine Opus 解码后的 S16LE PCM 两路「送系统播放器的填充回调」处分路，不受本地「音频」静音开关影响。
 - 音频编码器回调补全 `onStreamChanged`（此前启动报 `Callback onStreamChanged is nullptr`、音频编码器启动失败，2026-12-22 第一轮真机暴露后修正）；麦克风采集器注册 `FastStatusChange` / `SensitiveRecordPermit` 回调（消除 `SetCapturerFastStatusChangeCallback ... is nullptr` 等 E 级日志，2026-12-22 第三轮修正）。
 - 本地麦克风用原生 OH_AudioCapturer（48 kHz 单声道，采集源由回声消除模式决定，见下节；需 `ohos.permission.MICROPHONE`；勾选「本地麦克风」并点「开始录制」时检查权限，未授权则弹系统授权框）。
-- 两路都重采样到 48 kHz 立体声后混成一条 AAC-LC 128 kbps 音轨；VNC 会话没有远程音频，只能录麦克风。
+- 两路都重采样到 48 kHz 立体声后混成一条 AAC-LC 128 kbps 音轨（默认；两路都开且勾选「分轨录音」后另写分轨，见下节）；VNC 会话没有远程音频，只能录麦克风。
 - 视频时间戳按上述 1/30 s 网格归一化，音频按累计采样数打微秒时间戳，音画对齐。
 
 ### 回声消除
@@ -381,6 +381,16 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - **软件回声消除实现**：`app/native/recorder_aec.h` / `.cxx`（`record::EchoCanceller`：帧长 480、滤波器 14400 样本 ≈300 ms；参考信号 = 渲染器实际写出的 PCM，两路音频的 fill 回调在填完渲染器缓冲后调用 `recordingPushPlaybackPcm`；静音时参考就是零；参考队列积压超过滤波器长度丢最旧）。
 - **依赖与脚本**：新依赖 libspeexdsp 1.2.1（BSD-3，与 libopus 同类，不 vendor）——`scripts/fetch-speexdsp.sh`（固定 sha256 `8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d`，与 Xiph 官方 `SHA256SUMS` 一致）与 `scripts/build-speexdsp-deps.sh ohos|host`（上游无 CMake，用 autotools configure 交叉编译；OHOS 产物为 AArch64 静态库，`DT_NEEDED` 不新增 `.so`）。
 - **宿主单测**：`tianguan_recorder_aec_test` 5 个用例——无参考透传 0 LSB 偏差、合成回声（延迟 100 ms ×0.8）ERLE 18.65 dB、参考不足透传、任意分块、积压裁剪。
+
+### 分轨录音
+
+- **开关**：录屏弹层新增 Checkbox「分轨录音（远程 / 麦克风 / 混轨）」，默认关（关 = 单轨混轨，与之前完全一致）；Checkbox 始终显示（VNC 只有麦克风时也显示）并绑定 `.enabled(recordingStemsAvailable())`；仅当「远程主机音频」与「本地麦克风」同时勾选时该 Checkbox 才可用，不满足时 `opacity 0.4` 置灰；可用性由 `RecordingControl.ets` 的纯函数 `recordingStemsAvailable(protocol, wantRemote, wantMic)` 决定；分轨已勾选时，取消「远程主机音频」或「本地麦克风」任一，分轨自动变为未勾选并置灰，重新勾回音频源不会自动勾回（`Remote.ets` 的 `syncRecordingStemsAvailability()`，两个音频源 Checkbox 的 `onChange` 调用）。
+- **轨道顺序与码率**：只有「远程主机音频」与「本地麦克风」同时勾选且勾选分轨时才产生三条 AAC 48 kHz 音轨，顺序固定：混轨（128 kbps 立体声，必有）→ 远程分轨（96 kbps 立体声）→ 麦克风分轨（64 kbps 单声道）；其它任何情况都只有一条混轨（128 kbps 立体声），不会出现只选一路也产生两条重复轨（旧规则曾如此，已改）。混轨 = 远程 + 回声消除后的麦克风；远程分轨 = 远程原始音频；麦克风分轨 = 回声消除后的麦克风。绝大多数播放器默认播第一条，即混轨；ffmpeg 默认选轨也是混轨（按声道数→码率）。文件体积比单轨每分钟约多 1.2 MB。
+- **实现**：`app/native/record_mixer.h` / `.cxx` 新增 `pullSource(source, out, frames)`（只消费指定源）与 `mixStereo(a, b, out, frames)`；`recorder_audio.cxx` 改为多编码器结构（AacEncoder 列表，各自输入队列 / 输出 / EOS；混轨 `AddTrack` 失败则启动失败，分轨失败只丢弃该轨继续）；`RecordingOptions` / NAPI `startRecording` 新增第 8 个参数 `stems: boolean`（`docs/napi-contract.md` 已更新），`sessionStatus` 的 `recording` 新增 `audioTracks` 字段；`RecordingControl.ets` 新增 `recordingStemsAvailable(protocol, wantRemote, wantMic)`，Checkbox 恒显示并绑定 `.enabled(recordingStemsAvailable())`，不满足时 `opacity 0.4` 置灰；原生侧 `stems = opts.stems && opts.remoteAudio && opts.microphone`，分轨请求但未满足时记 info 日志 `audio: stems requested but needs both remote and microphone; using single mixed track`；`pages/Remote.ets` 新增 `syncRecordingStemsAvailability()`，两个音频源 Checkbox 的 `onChange` 调用，音频源不满足时把分轨自动清为未勾选（置灰仍由 `recordingStemsAvailable()` 驱动），重新勾回不会自动勾回。
+- **验证证据（2026-12-22/23，手机 PLA-AL10，`record9`（已被 `record10` 取代），证据 `.work/record-verify/stems/INDEX.md`，不入库）**：构建 `cmake --build .work/hap-native-ohos --target tianguan_diag -j 4` 退出 0、`bash scripts/test.sh` ALL PASS（ctest 4/4，`record_mixer` 104 checks；ArkTS 82/82）、`bash app/build.sh` BUILD SUCCESSFUL，未签名 HAP sha256 `2d41a95a3fb10b2bfc08af3f6ec55867f236bcefa18a76c3db0ad9fafb111002`；签名包 `.work/tianguan-signed/tianguan-1.1.0-debug-record9-signed.hap` sha256 `d4a9dee3f14629e38f28e9654837cb65ac8d46a5afa720711af6dcef96549d1a`，仅 `install -r` 到手机（PC SLM-W32 当时离线未装）；中间 `record8` 包因原生编译失败打成旧库，作废。S1 RDP 18 远程 + 麦克风 + 分轨 12.6 s → 1 视频（h264 892×1920 30/1）+ 3 音频（index1 aac 48000 stereo 127785 bps、index2 stereo 95839 bps、index3 mono 63959 bps，三轨均 12.608 s），`ffmpeg -v error -map 0 -f null -` 0 行，ffmpeg 默认选 index1 混轨，hilog `audio: 3 audio track(s)`、无 AddTrack 失败，远程轨数字静音（远端未发声）、麦克风轨与混轨非静音（max ≈ −52 dB）；S2 VNC 62 麦克风 + 分轨 10.6 s（旧规则）→ 1 视频 + 2 音频（混轨 / 麦克风 mono 63963 bps），0 告警，默认混轨，旧规则下曾出现混轨与麦克风轨重复、已改为仅一路时不出分轨，新规则下 VNC + 麦克风只有一条混轨（已由 `record10` 的 N2 复测通过）；S3 RDP 仅远程、分轨不勾 10.5 s → 1 视频 + 1 音频，与旧版一致；收尾回主列表、hilog 恢复、沙箱清空、三文件入相册。
+- **验证证据（2026-12-23，手机 PLA-AL10，`record10`（已被 `record11` 取代），证据 `.work/record-verify/stems2/INDEX.md`，不入库）**：N1 VNC 62 仅勾本地麦克风 → 分轨 Checkbox `enabled=false`（置灰）；RDP 18 仅勾麦克风 → `enabled=false`，再勾远程主机音频 → `enabled=true`（dumpLayout 原文 + 截图 `N1-*.jpeg`）；N2 RDP 18 两路 + 分轨全勾后取消远程主机音频 → Checkbox 保持 checked 但置灰，录 10.56 s → 1 视频 + 1 音频（aac stereo 127744 bps），`audio: 1 audio track(s)`，解码 0 告警，默认混轨；N3 RDP 18 两路 + 分轨 → 1 视频 + 3 音频（混轨 stereo 127742 / 远程 stereo 95807 / 麦克风 mono 63955 bps），各 10.517 s，`audio: 3 audio track(s)`，解码 0 告警，ffmpeg 默认选混轨；收尾正常。
+- **验证证据（2026-12-23，手机 PLA-AL10，`record11`（最终），证据 `.work/record-verify/stems3/INDEX.md`，不入库）**：分轨联动取消 L1–L4 全部通过——L1 依次勾选远程主机音频、本地麦克风、分轨后 dumpLayout 三项 `enabled=true`、`checked=true`；L2 取消「远程主机音频」→ 分轨 `enabled=false`、`checked=false`（截图 `L2-remote-off.jpeg`）；L3 重新勾回远程主机音频 → 分轨 `enabled=true`、`checked=false`（不自动勾回）；L4 两路 + 分轨勾上后取消「本地麦克风」→ 分轨 `enabled=false`、`checked=false`（截图 `L4b-mic-off.jpeg`）；L5 取消关闭弹层、回主列表、沙箱无新文件、pid 不变。
+- **未验证**：PC 上的分轨（`record11` 未装到 PC）；相册播放器实际默认播哪一轨（只验证了轨道顺序与 ffmpeg 的选轨）；远端真实发声时的分轨内容；三条音轨对音画同步无影响未单独测（三轨时间戳同源）。
 
 ### 封装与保存
 
@@ -395,22 +405,22 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 
 ### NAPI 契约变化
 
-- 新增 `startRecording(sessionId, outPath, width, height, remoteAudio, microphone, echoCancel)` 与 `stopRecording(sessionId)`；`sessionStatus` 新增 `recording` 字段（`state`: `idle` / `recording` / `finalizing` / `saved` / `error`）；会话关闭前原生自动收尾。契约已写入 [docs/napi-contract.md](../docs/napi-contract.md)。
+- 新增 `startRecording(sessionId, outPath, width, height, remoteAudio, microphone, echoCancel, stems)` 与 `stopRecording(sessionId)`；第 8 参数 `stems: boolean` 选择是否分轨（缺省 / 非分轨为 `false`；仅当 `remoteAudio` 与 `microphone` 同时为 `true` 且 `stems` 为 `true` 时写三条轨，否则只写一条混轨，见「分轨录音」）；`sessionStatus` 新增 `recording` 字段（`state`: `idle` / `recording` / `finalizing` / `saved` / `error`；`audioTracks` 为实际写入的音频轨数量）；会话关闭前原生自动收尾。契约已写入 [docs/napi-contract.md](../docs/napi-contract.md)。
 
 ### 文件清单
 
-- 原生：`app/native/recorder.h` / `recorder.cxx`（生命周期、混流器、状态）、`recorder_video.cxx`（H.264 Surface 编码 + EGL 绘制）、`recorder_audio.cxx`（AAC、麦克风、swresample 重采样）、`record_mixer.cxx`（混音器，宿主可单测）、`recorder_aec.h` / `recorder_aec.cxx`（`record::EchoCanceller`，speexdsp MDF，宿主可单测）、`tests/record_mixer_test.cxx`、`tests/recorder_aec_test.cxx`；挂接在 `render.cxx`（两条呈现路径 swap 之后）、`sunshine_audio.cxx` 与 `rdp_backend.cxx`（音频填充回调；填完渲染器缓冲后调用 `recordingPushPlaybackPcm` 提供回声参考）。
+- 原生：`app/native/recorder.h` / `recorder.cxx`（生命周期、混流器、状态）、`recorder_video.cxx`（H.264 Surface 编码 + EGL 绘制）、`recorder_audio.cxx`（AAC、麦克风、swresample 重采样）、`record_mixer.cxx`（混音 / 多源拉取，宿主可单测）、`recorder_aec.h` / `recorder_aec.cxx`（`record::EchoCanceller`，speexdsp MDF，宿主可单测）、`tests/record_mixer_test.cxx`、`tests/recorder_aec_test.cxx`；挂接在 `render.cxx`（两条呈现路径 swap 之后）、`sunshine_audio.cxx` 与 `rdp_backend.cxx`（音频填充回调；填完渲染器缓冲后调用 `recordingPushPlaybackPcm` 提供回声参考）。
 - 链接库新增 `libnative_media_venc.so`、`libnative_media_avmuxer.so`、`libnative_media_acodec.so`；OHOS 产物静态链接 libspeexdsp（AArch64 静态库，`DT_NEEDED` 不新增 `.so`）。
-- ArkTS：`model/RecordingControl.ets`（纯逻辑）、`model/BubbleMenu.ets` 菜单项、`pages/Remote.ets` 交互、`module.json5` 新增 MICROPHONE 权限。
+- ArkTS：`model/RecordingControl.ets`（纯逻辑，含分轨开关可用性）、`model/BubbleMenu.ets` 菜单项、`pages/Remote.ets` 交互、`module.json5` 新增 MICROPHONE 权限。
 
 ### 验证边界
 
 #### 已验证（真机）
 
-最终代码构建 / 单测证据（2026-12-22）：
+最终代码构建 / 单测证据（2026-12-23）：
 
-- `cmake --build .work/hap-native-ohos --target tianguan_diag -j 4` 退出 0；`bash scripts/test.sh` ALL PASS（ctest 4/4：`view_geometry`、`text_input`、`record_mixer`、`recorder_aec`；ArkTS `connection_codec` 81/81）；`bash app/build.sh` BUILD SUCCESSFUL；未签名 HAP `app/entry/build/default/outputs/default/entry-default-unsigned.hap`，sha256 `06badf3828490bdc0fff52a186e9680c952ce4add0b537b9add12a94d7343bdf`；`module.json5` 已用 json5 解析器真实加载，`requestPermissions` 含 `MICROPHONE`。
-- 调试签名包 `.work/tianguan-signed/tianguan-1.1.0-debug-record7-signed.hap`（ACL 调试 profile，sha256 `5db4bae45d17d96e46b51935b8f2cd5517d0befe41fe4905a955c6bf6e20e301`）已 `install -r` 到 PC SLM-W32（`192.168.50.183:43833`）与手机 PLA-AL10（`192.168.50.199:37193`）；最终代码为 `record7`，此前 PC 验证用 `record4`（sha256 `e0d1ec0f4b928257de06fcbdf063225ed8233e185341f499e9cd0ddd2ad1a29d`）、手机验证用 `record2`（sha256 `4363484d…`）。
+- `cmake --build .work/hap-native-ohos --target tianguan_diag -j 4` 退出 0；`bash scripts/test.sh` ALL PASS（ctest 4/4：`view_geometry`、`text_input`、`record_mixer`（104 checks）、`recorder_aec`；ArkTS `connection_codec` 82/82）；`bash app/build.sh` BUILD SUCCESSFUL；未签名 HAP `app/entry/build/default/outputs/default/entry-default-unsigned.hap`，sha256 `5a5d022812b14f4bd5aa043255029224881b3dd34a13250e11f33231af543608`；`module.json5` 已用 json5 解析器真实加载，`requestPermissions` 含 `MICROPHONE`。
+- 调试签名包 `.work/tianguan-signed/tianguan-1.1.0-debug-record11-signed.hap`（ACL 调试 profile，sha256 `fd4d3678d321d25b641f605e2559eb946cbb42fdc159d8a30990b4b3731f9c98`）已 `install -r` 到手机 PLA-AL10（`192.168.50.199:37193`；PC SLM-W32 离线未装）；最终代码为 `record11`。上一版为 `record10`（`tianguan-1.1.0-debug-record10-signed.hap`，sha256 `744ca352ba414ee62e39115a17b46a61473584e01f7e4001c3761a54eb7c5766`，未签名 HAP sha256 `4a64609de7a53b63eb06dd922c71f1c835b67246991495f3bdcb1e4d393f5fbd`，已被 `record11` 取代）；更早的 `record9`（`tianguan-1.1.0-debug-record9-signed.hap`，sha256 `d4a9dee3f14629e38f28e9654837cb65ac8d46a5afa720711af6dcef96549d1a`，未签名 HAP sha256 `2d41a95a3fb10b2bfc08af3f6ec55867f236bcefa18a76c3db0ad9fafb111002`，已被 `record10` 取代），曾 `install -r` 到手机 PLA-AL10（PC 当时离线未装）；更早的 `record7` 包（`tianguan-1.1.0-debug-record7-signed.hap`，sha256 `5db4bae45d17d96e46b51935b8f2cd5517d0befe41fe4905a955c6bf6e20e301`，未签名 HAP sha256 `06badf3828490bdc0fff52a186e9680c952ce4add0b537b9add12a94d7343bdf`，已被 `record9` 取代）曾 `install -r` 到 PC SLM-W32（`192.168.50.183:43833`）与手机 PLA-AL10；更早 PC 验证用 `record4`（sha256 `e0d1ec0f4b928257de06fcbdf063225ed8233e185341f499e9cd0ddd2ad1a29d`）、手机验证用 `record2`（sha256 `4363484d…`）。中间 `record8` 包因原生编译失败打成旧库，作废。
 
 真机证据（目录均不入库，各目录有 `INDEX.md`）：
 
@@ -420,15 +430,22 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - **PC SLM-W32，`record4`（sha256 `e0d1ec0f…`，证据 `.work/record-verify/pc4/INDEX.md`）**：录制中流 1680×1050 → 1280×960，hilog `video: frame 1280x960 -> viewport 1400x1050 in 1680x1050`，抽帧左右各 140 px 纯黑边、居中无拉伸（等比假设像素差 2.47 vs 拉伸 8.54）；ffprobe 仍 1680×1050、30/1、39.23 s、解码 0 告警；基础回归（双开关 15 s）AAC 48 kHz 立体声 15.55 s、0 告警。
 - **手机 PLA-AL10，`record2`（sha256 `4363484d…`，证据 `.work/record-verify/phone/INDEX.md`）**：之后的 3 处修正未在手机上复测。VNC 纯视频竖屏静止 10 s：H.264 892×1920、12 帧、10.03 s、解码 0 告警；抽帧与实时截图颜色方向一致（direct 1.56 vs R-B 互换 1.88）；保存对话框允许后入相册（`file://media/Photo/8875/VID_1797940306_695/…`），沙箱文件删除。VNC + 本地麦克风：首次弹麦克风权限，允许后 AAC LC 48000 Hz 2 声道 127.9 kbps、11.39 s；volumedetect mean −50.9 dB / max −27.4 dB（环境底噪，非数字静音；人声未验证）。RDP + 远程主机音频：AAC 音轨存在、11.22 s；远端未发声（volumedetect −91 dB 数字静音），「有声音」未验证。录制中按返回键结束会话：原生自动收尾（`recorder: stop requested` → `finalize start`），沙箱留下 4.96 s 可播放 MP4（无保存框；比实际约短 1.3 s）。回归：画面、触摸、软键盘、音频开关、横竖屏切换正常，pid 不变、无崩溃。
 
+- **手机 PLA-AL10，`record9`（已被 `record10` 取代，sha256 `d4a9dee3…`，证据 `.work/record-verify/stems/INDEX.md`）**：分轨录音 S1（RDP 18 两路 + 分轨三轨）/ S3（RDP 仅远程、分轨不勾单轨回归）通过；S2（VNC 62 麦克风 + 分轨两轨）为旧规则下的结果：旧规则下曾出现混轨与麦克风轨重复，已改为仅一路时不出分轨，新规则下 VNC + 麦克风只有一条混轨（已由 `record10` 的 N2 复测通过）。关键数字见「分轨录音」一节；收尾回主列表、hilog 恢复 W 级、沙箱清空、三文件入相册。
+- **手机 PLA-AL10，`record10`（已被 `record11` 取代，sha256 `744ca352…`，证据 `.work/record-verify/stems2/INDEX.md`）**：分轨录音 N1（VNC 62 仅本地麦克风 → 分轨 Checkbox `enabled=false`，置灰；RDP 18 仅麦克风 → `enabled=false`，再勾远程主机音频 → `enabled=true`，dumpLayout 原文 + 截图 `N1-*.jpeg`）/ N2（RDP 18 两路 + 分轨全勾后取消远程主机音频 → Checkbox 保持 checked 但置灰，录 10.56 s → 1 视频 + 1 音频（aac stereo 127744 bps），`audio: 1 audio track(s)`，解码 0 告警，默认混轨）/ N3（RDP 18 两路 + 分轨 → 1 视频 + 3 音频（混轨 stereo 127742 / 远程 stereo 95807 / 麦克风 mono 63955 bps），各 10.517 s，`audio: 3 audio track(s)`，解码 0 告警，ffmpeg 默认选混轨）全部通过；收尾正常。
+- **手机 PLA-AL10，`record11`（最终，sha256 `fd4d3678…`，证据 `.work/record-verify/stems3/INDEX.md`）**：分轨联动取消 L1–L4 全部通过——L1 依次勾选远程主机音频、本地麦克风、分轨后 dumpLayout 三项 `enabled=true`、`checked=true`；L2 取消「远程主机音频」→ 分轨 `enabled=false`、`checked=false`（截图 `L2-remote-off.jpeg`）；L3 重新勾回远程主机音频 → 分轨 `enabled=true`、`checked=false`（不自动勾回）；L4 两路 + 分轨勾上后取消「本地麦克风」→ 分轨 `enabled=false`、`checked=false`（截图 `L4b-mic-off.jpeg`）；L5 取消关闭弹层、回主列表、沙箱无新文件、pid 不变。
 - **用户手测（2026-12-22，PLA-AL10 与 SLM-W32，协议未逐项记录）**：`record5` 全量切到系统回声消除后用户手测「手机效果还行，PC 上消除过度直接变杂音」；`record6` PC 改软件回声消除后用户手测「手机和 PC 基本都正常了」；`record7` 补齐音频被打断后自动恢复，用户手测「正常了」。手机 hilog 22:30–23:24：应用 pid 不变、崩溃关键字 0、天关无 E 级日志。结论：远程真实发声能被录入；回声消除后手机与 PC 都基本正常；打断恢复后切回有声音。
 
 #### 仍未验证
 
 - 远端真实发声的定量电平；PC 软件回声消除的定量 ERLE（只有合成信号宿主单测与用户听感）。
-- 手机上 `record2` 之后的 3 处修正（视频时间戳网格、麦克风采集器回调、录制视口随流尺寸）已含在 `record7` 最终包中，本轮手测未逐项定量复测。
+- 手机上 `record2` 之后的 3 处修正（视频时间戳网格、麦克风采集器回调、录制视口随流尺寸）已含在 `record7` 包中，本轮手测未逐项定量复测。
 - 平板。
 - 横屏下录制。
 - 录制中会话页面重建导致 GL 上下文变化。
+- 分轨录音的 PC 端：`record11` 未装到 PC，PC 上的分轨未验证。
+- 分轨录音的相册播放器实际默认播哪一轨：只验证了轨道顺序与 ffmpeg 的选轨。
+- 分轨录音的远端真实发声内容：真机 S1/S3 的远端轨为数字静音（远端当时未发声）。
+- 三条音轨对音画同步无影响未单独测（三轨时间戳同源）。
 
 #### 已知限制
 
@@ -436,7 +453,7 @@ PC 上的会话窗口可以进入 / 退出全屏，画面里还悬浮一个可�
 - 流重启 / 重连期间录到的是黑屏（与会话显示一致）。
 - 进程被强杀或会话窗口被直接关闭时，正在写的 MP4 可能没有文件尾；关窗路径已验证原生自动收尾，但文件留在沙箱、没有入口再取出（静止画面下末尾最多短约 1 s）。
 - 应用退后台时系统可能挂起进程，录制会出现时间跳跃。
-- 只支持混成一条音轨，不保留两条独立音轨。
+- 默认只写一条混轨；分轨录音仅在远程与麦克风两路都开时可用，开启后最多三条音轨（见「分轨录音」）。
 - 保存到相册必须经过系统弹窗，不能静默写入（普通应用不能申请 `WRITE_IMAGEVIDEO`）；保存失败保留在沙箱的录像没有入口再取出。
 
 ## 手机 / 平板软键盘与文本输入（2026-12-08）

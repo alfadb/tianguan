@@ -523,23 +523,26 @@ napi_value SetAudioMuted(napi_env env, napi_callback_info info) {
   return result;
 }
 // startRecording(sessionId, outPath, width, height, remoteAudio, microphone,
-// echoCancel): starts the native recorder for this session. echoCancel is
-// 0 none / 1 system / 2 software; anything else is rejected. Returns
+// echoCancel, stems): starts the native recorder for this session. echoCancel
+// is 0 none / 1 system / 2 software; anything else is rejected. stems is a
+// boolean (false = one mixed audio track, true = mixed / remote / microphone
+// stems). Returns
 // {"ok":true} on success or {"ok":false,"error":"..."} (the error text from
 // recordingStart, JSON escaped); missing or mistyped arguments also return a
 // JSON error.
 napi_value StartRecording(napi_env env, napi_callback_info info) {
-  size_t argc = 7;
-  napi_value argv[7];
+  size_t argc = 8;
+  napi_value argv[8];
   std::string sessionId;
   std::string outPath;
   int width = 0;
   int height = 0;
   bool remoteAudio = false;
   bool microphone = false;
+  bool stems = false;
   double echoCancelValue = 0;
   if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
-      argc < 7)
+      argc < 8)
     return MakeString(env, "{\"ok\":false,\"error\":\"缺少录制参数\"}");
   if (!GetStringArg(env, argv[0], 256, sessionId))
     return MakeString(env, "{\"ok\":false,\"error\":\"会话 id 参数无效\"}");
@@ -554,10 +557,13 @@ napi_value StartRecording(napi_env env, napi_callback_info info) {
       (echoCancelValue != 0 && echoCancelValue != 1 && echoCancelValue != 2))
     return MakeString(
         env, "{\"ok\":false,\"error\":\"回声消除模式参数无效（只接受 0/1/2）\"}");
+  if (napi_get_value_bool(env, argv[7], &stems) != napi_ok)
+    return MakeString(env, "{\"ok\":false,\"error\":\"分轨录音参数无效\"}");
   tianguan::RecordingOptions options;
   options.remoteAudio = remoteAudio;
   options.microphone = microphone;
   options.echoCancel = static_cast<int>(echoCancelValue);
+  options.stems = stems;
   std::string errorMsg;
   if (tianguan::recordingStart(sessionId.c_str(), outPath.c_str(), width, height,
                                options, &errorMsg) == 0)

@@ -1519,7 +1519,8 @@ test('text typing: only dash repeats are real keys; duplicate gap is 150 ms', ()
 
 const {
   recordingSourceAvailability, recordingMenuLabel, formatRecordingElapsed,
-  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode
+  recordingFileName, normalizeRecordingToggles, recordingEchoCancelMode,
+  recordingStemsAvailable
 } = recording;
 
 test('recording source availability follows the protocol audio support', () => {
@@ -1534,6 +1535,17 @@ test('recording source availability follows the protocol audio support', () => {
     { remoteAudio: false, microphone: true });
   assert.deepEqual(recordingSourceAvailability(''),
     { remoteAudio: false, microphone: true });
+});
+
+test('recording stems is available only when remote audio and microphone are both wanted', () => {
+  // Stems takes effect only when both sources are selected; every other
+  // combination falls back to the single mixed track.
+  for (const protocol of ['rdp', 'sunshine']) {
+    assert.equal(recordingStemsAvailable(protocol, true, true), true);
+    assert.equal(recordingStemsAvailable(protocol, true, false), false);
+    assert.equal(recordingStemsAvailable(protocol, false, true), false);
+    assert.equal(recordingStemsAvailable(protocol, false, false), false);
+  }
 });
 
 test('recording elapsed formats mm:ss below an hour and h:mm:ss at one hour', () => {

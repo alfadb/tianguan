@@ -88,6 +88,39 @@ size_t RecordMixer::pull(int16_t* out, size_t frames) {
   return activeFrames;
 }
 
+size_t RecordMixer::pullSource(int source, int16_t* out, size_t frames) {
+  if (out == nullptr || frames == 0) return 0;
+  if (source < 0 || source >= kSourceCount) {
+    for (size_t i = 0; i < frames * 2; ++i) out[i] = 0;
+    return 0;
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  Source& src = sources_[source];
+  size_t produced = 0;
+  if (src.enabled) {
+    while (produced < frames && src.frameCount > 0) {
+      const size_t index = src.readFrame * 2;
+      out[produced * 2] = src.ring[index];
+      out[produced * 2 + 1] = src.ring[index + 1];
+      src.readFrame = (src.readFrame + 1) % kBufferFrames;
+      --src.frameCount;
+      ++produced;
+    }
+  }
+  for (size_t i = produced * 2; i < frames * 2; ++i) out[i] = 0;
+  return produced;
+}
+
+void mixStereo(const int16_t* a, const int16_t* b, int16_t* out, size_t frames) {
+  if (out == nullptr) return;
+  for (size_t i = 0; i < frames * 2; ++i) {
+    const int32_t left = a != nullptr ? a[i] : 0;
+    const int32_t right = b != nullptr ? b[i] : 0;
+    out[i] = Saturate(left + right);
+  }
+}
+
 void RecordMixer::reset() {
   std::lock_guard<std::mutex> lock(mutex_);
   for (int i = 0; i < kSourceCount; ++i) {
